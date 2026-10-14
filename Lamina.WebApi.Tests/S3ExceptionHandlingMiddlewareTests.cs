@@ -1,14 +1,52 @@
 using Lamina.WebApi.Middleware;
+using Lamina.Storage.Core;
+using System.Xml.Linq;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.DependencyInjection;
 using Moq;
 
 namespace Lamina.WebApi.Tests;
 
 public class S3ExceptionHandlingMiddlewareTests
 {
+    [Theory]
+    [InlineData("GET")]
+    [InlineData("HEAD")]
+    public async Task StorageOverload_ReturnsRetryableSlowDown_NotInternalError(string method)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddControllers().AddXmlSerializerFormatters();
+        await using var provider = services.BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = provider };
+        context.Request.Method = method;
+        context.Request.Path = "/bucket";
+        context.Request.Headers.Accept = "application/json";
+        context.Items["S3RequestId"] = "test-request";
+        context.Response.Body = new MemoryStream();
+        var middleware = new S3ExceptionHandlingMiddleware(
+            _ => throw new StorageOverloadedException("Private storage queue /private/storage is full"),
+            NullLogger<S3ExceptionHandlingMiddleware>.Instance);
+
+        await middleware.InvokeAsync(context);
+
+        Assert.Equal(StatusCodes.Status503ServiceUnavailable, context.Response.StatusCode);
+        Assert.Equal("1", context.Response.Headers.RetryAfter.ToString());
+        context.Response.Body.Position = 0;
+        var body = await new StreamReader(context.Response.Body).ReadToEndAsync();
+        if (method == "HEAD") Assert.Empty(body);
+        else
+        {
+            var xml = XDocument.Parse(body);
+            Assert.Equal("SlowDown", xml.Descendants().Single(e => e.Name.LocalName == "Code").Value);
+            Assert.Equal("test-request", xml.Descendants().Single(e => e.Name.LocalName == "RequestId").Value);
+            Assert.DoesNotContain("/private/storage", body);
+        }
+    }
+
     [Fact]
     public async Task RequestScope_IsStructuredAndPrintableForConsoleDiagnostics()
     {

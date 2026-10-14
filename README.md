@@ -81,7 +81,7 @@ Lamina uses a **data-first architecture** where:
 - **Data is the source of truth** - object existence is determined by data presence
 - **Metadata is optional** - automatically generated when missing
 - **Content-Type detection** - intelligent MIME type detection based on file extensions
-- **Optimized storage** - metadata only stored when it differs from defaults
+- **Retained integrity** - API uploads and copies persist their already-calculated ETag, avoiding full-content hashing on later listings
 - **Direct filesystem modification safe** - Lamina handles files being added, modified, or deleted directly on the filesystem and regenerates metadata on-the-fly as needed
 
 ### Storage Options
@@ -225,6 +225,28 @@ queue, which remains disabled by default. Set `ListingIndex:Enabled` to `false`
 (environment variable `ListingIndex__Enabled=false`) to opt out of the name index;
 bounded filesystem page reads work without it. Multi-replica background persistence
 requires shared Redis publication locks.
+
+Partial prefixes in the same directory share a name index. All object-listing
+scans, including uncached fallbacks, use bounded admission (`FilesystemScans`:
+`MaxConcurrency=2`, `QueueCapacity=64`, `MaxBackgroundConcurrency=1`). Cleanup
+shares that budget with foreground priority. Integrity rereads have a separate
+bounded budget (`IntegrityHashing`: `MaxConcurrency=4`, `QueueCapacity=64`);
+concurrent reads of the same observed version share hashing. Streaming uploads
+do not consume this reread budget. Exhausted admission returns S3 `503 SlowDown`
+with `Retry-After: 1`, rather than starting more storage work.
+
+PUT and Copy retain minimal integrity metadata even when user metadata is default.
+Missing or externally modified files still use data-first regeneration; a LIST
+retries a detected version conflict at most twice for that object, not the whole
+page. Persistent conflicts and genuine I/O failures remain errors.
+
+`/health` is liveness only. `/health/ready` reports admission saturation without
+performing filesystem scans or Redis probes; it is **not** proof of NAS availability
+or S3 latency. When deploying an image containing these changes, set
+`readinessProbe.httpGet.path=/health/ready`; keep liveness at `/health`.
+The chart's existing default image version predates this endpoint, so its default
+probe remains backward compatible until the image is explicitly updated.
+See the detailed settings and diagnostic meters in the linked section above.
 
 #### SQL Metadata Storage
 

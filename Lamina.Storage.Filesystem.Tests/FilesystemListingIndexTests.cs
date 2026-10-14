@@ -18,6 +18,149 @@ public sealed class FilesystemListingIndexTests : IDisposable
         Assert.True(index.Enabled);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DiscardedBuild_IdenticalWaitersReuseDetachedBoundedFallback(bool symlinks)
+    {
+        await using var index = NewIndex(sizeLimit: symlinks ? 128 * 1024 * 1024 : 1024);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scans = 0;
+        (ListingCandidates, bool) Scan(ListingEntryObserver? observer, CancellationToken token)
+        {
+            Interlocked.Increment(ref scans);
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            observer?.Invoke(new string('x', 1024), false); // Exceed cache budget only after waiters join.
+            return (new ListingCandidates(new List<ListingEntry> { new("x", false) }, new ListingStatistics { ScannedEntries = 7 }), symlinks);
+        }
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose, "x", maxKeys: 1),
+            Scan, _ => true, CancellationToken.None);
+        var first = Read();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reads = new[] { first, Read(), Read(), Read(), Read() };
+        release.SetResult();
+        var results = await Task.WhenAll(reads);
+        Assert.Equal(1, scans);
+        for (var i = 1; i < results.Length; i++)
+        {
+            Assert.Equal(results[0].Entries, results[i].Entries);
+            Assert.NotSame(results[0], results[i]);
+            Assert.NotSame(results[0].Entries, results[i].Entries);
+            Assert.NotSame(results[0].Statistics, results[i].Statistics);
+        }
+        results[0].Statistics.ScannedEntries = 99;
+        Assert.All(results.Skip(1), result => Assert.Equal(7, result.Statistics.ScannedEntries));
+    }
+
+    [Fact]
+    public async Task DiscardedBuild_DifferentPageDoesNotReuseOwnerFallback()
+    {
+        await using var index = NewIndex();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scans = 0;
+        (ListingCandidates, bool) Scan(ListingEntryObserver? observer, CancellationToken token)
+        {
+            Interlocked.Increment(ref scans);
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            return (new ListingCandidates([new("a", false)], new()), true);
+        }
+        var first = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), Scan, _ => true, CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var next = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose,
+            after: new ListingPosition(ListingOrder.Lexicographical, "a")), (_, _) =>
+        {
+            Interlocked.Increment(ref scans);
+            return (new ListingCandidates([new("b", false)], new()), true);
+        }, _ => true, CancellationToken.None);
+        release.SetResult();
+        Assert.Equal("a", Assert.Single((await first).Entries).Name);
+        Assert.Equal("b", Assert.Single((await next).Entries).Name);
+        Assert.Equal(2, scans);
+    }
+
+    [Fact]
+    public async Task ConcurrentPartialPrefixes_ShareOneAdmittedDirectoryScan()
+    {
+        var gate = new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings { MaxConcurrency = 1 }));
+        await using var index = new FilesystemListingIndex(Options.Create(new FilesystemListingIndexSettings()), scans: gate);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scans = 0;
+        (ListingCandidates, bool) Scan(ListingEntryObserver? observer, CancellationToken token)
+        {
+            Interlocked.Increment(ref scans);
+            observer?.Invoke("xa", false);
+            observer?.Invoke("ya", false);
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            return (new ListingCandidates([], new()), false);
+        }
+        var canonical = new ListingQuery(BucketType.GeneralPurpose);
+        var first = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose, "x"), Scan,
+            _ => true, CancellationToken.None, canonical, Scan);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var second = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose, "y"), Scan,
+            _ => true, CancellationToken.None, canonical, Scan);
+        try
+        {
+            Assert.Equal(1, scans);
+            Assert.Equal(1, gate.ActiveScans);
+            Assert.Equal(0, gate.WaitingScans);
+        }
+        finally { release.SetResult(); }
+        Assert.Equal("xa", Assert.Single((await first).Entries).Name);
+        Assert.Equal("ya", Assert.Single((await second).Entries).Name);
+    }
+
+    [Fact]
+    public async Task OversizedSharedPrefixIndex_SelectsOwnerFallbackWithoutSecondScan()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "bucket"));
+        foreach (var key in new[] { "xa", "xb", "ya" })
+            File.WriteAllText(Path.Combine(_root, "bucket", key), key);
+        using var activity = new System.Diagnostics.Activity("oversized-prefix-test").Start();
+        var scans = 0;
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, meterListener) =>
+        {
+            if (instrument.Name == "listing.scan.duration") meterListener.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<double>((_, _, _, _) =>
+        {
+            if (System.Diagnostics.Activity.Current?.Id == activity.Id) Interlocked.Increment(ref scans);
+        });
+        listener.Start();
+        var storage = CreateStorage(sizeLimit: 1);
+        var result = await storage.ListDataCandidatesAsync("bucket", new ListingQuery(BucketType.GeneralPurpose, "x", maxKeys: 1));
+        Assert.Equal(new[] { "xa", "xb" }, result.Entries.Select(x => x.Name));
+        Assert.Equal(1, scans);
+    }
+
+    [Fact]
+    public async Task LastCancelledWaiter_CancelsSharedScan()
+    {
+        await using var index = NewIndex();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellation = new CancellationTokenSource();
+        var read = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), (_, token) =>
+        {
+            entered.SetResult();
+            token.WaitHandle.WaitOne();
+            cancelled.SetResult();
+            token.ThrowIfCancellationRequested();
+            return (new ListingCandidates([], new()), false);
+        }, _ => true, cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     [Fact]
     public async Task ConsecutivePages_ScanOnlyOnce()
     {
@@ -218,7 +361,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
     }
 
     [Fact]
-    public async Task SaturatedBuilders_UseScannerWithoutQueuingAnotherIndexBuild()
+    public async Task SaturatedBuilders_QueueFallbackUntilScanCapacityAvailable()
     {
         await using var index = NewIndex();
         var entered = new SemaphoreSlim(0);
@@ -234,16 +377,35 @@ public sealed class FilesystemListingIndexTests : IDisposable
         var second = index.GetAsync("b", new ListingQuery(BucketType.GeneralPurpose), Block, _ => true, CancellationToken.None);
         await entered.WaitAsync(TimeSpan.FromSeconds(5));
         await entered.WaitAsync(TimeSpan.FromSeconds(5));
+        Task<ListingCandidates>? third = null;
         try
         {
-            await index.GetAsync("c", new ListingQuery(BucketType.GeneralPurpose), (observer, _) =>
+            third = index.GetAsync("c", new ListingQuery(BucketType.GeneralPurpose), (observer, _) =>
             {
                 Assert.Null(observer);
                 return (new ListingCandidates([], new()), false);
             }, _ => true, CancellationToken.None);
+            Assert.False(third.IsCompleted);
         }
         finally { release.SetResult(); }
         await Task.WhenAll(first, second);
+        await third!;
+    }
+
+    [Theory]
+    [InlineData(BucketType.GeneralPurpose, null)]
+    [InlineData(BucketType.Directory, null)]
+    [InlineData(BucketType.GeneralPurpose, "/")]
+    public async Task DifferentPartialPrefixes_ShareDirectoryScan(BucketType type, string? delimiter)
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "bucket", "repo"));
+        foreach (var key in new[] { "xa", "xb", "ya" })
+            File.WriteAllText(Path.Combine(_root, "bucket", "repo", key), key);
+        var storage = CreateStorage();
+        await storage.ListDataCandidatesAsync("bucket", new ListingQuery(type, "repo/x", delimiter));
+        var next = await storage.ListDataCandidatesAsync("bucket", new ListingQuery(type, "repo/y", delimiter));
+        Assert.Equal("repo/ya", Assert.Single(next.Entries).Name);
+        Assert.Equal(0, next.Statistics.ScannedEntries);
     }
 
     [Fact]
@@ -430,14 +592,14 @@ public sealed class FilesystemListingIndexTests : IDisposable
     private static FilesystemListingIndex NewIndex(long sizeLimit = 128 * 1024 * 1024, TimeProvider? time = null) =>
         new(Options.Create(new FilesystemListingIndexSettings { Enabled = true, SizeLimit = sizeLimit }), time);
 
-    private FilesystemObjectDataStorage CreateStorage(bool enabled = true, MetadataStorageMode metadataMode = MetadataStorageMode.Inline)
+    private FilesystemObjectDataStorage CreateStorage(bool enabled = true, MetadataStorageMode metadataMode = MetadataStorageMode.Inline, long sizeLimit = 128 * 1024 * 1024)
     {
         var settings = Options.Create(new FilesystemStorageSettings { DataDirectory = _root, MetadataMode = metadataMode });
         return new FilesystemObjectDataStorage(settings,
             new NetworkFileSystemHelper(settings, NullLogger<NetworkFileSystemHelper>.Instance),
             new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance),
             NullLogger<FilesystemObjectDataStorage>.Instance,
-            new FilesystemListingIndex(Options.Create(new FilesystemListingIndexSettings { Enabled = enabled })));
+            new FilesystemListingIndex(Options.Create(new FilesystemListingIndexSettings { Enabled = enabled, SizeLimit = sizeLimit })));
     }
 
     public void Dispose() { if (Directory.Exists(_root)) Directory.Delete(_root, true); }

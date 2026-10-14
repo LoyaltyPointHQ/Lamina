@@ -4,7 +4,7 @@ public interface IFileSystemLockManager
 {
     Task<T?> ReadFileAsync<T>(string filePath, Func<string, Task<T>> readOperation, CancellationToken cancellationToken = default);
     Task WriteFileAsync(string filePath, string content, CancellationToken cancellationToken = default);
-    Task<bool> DeleteFile(string filePath);
+    Task<bool> DeleteFile(string filePath, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Atomically reads, transforms, and writes back file contents under a writer lock.

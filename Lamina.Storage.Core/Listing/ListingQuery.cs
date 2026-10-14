@@ -45,6 +45,7 @@ public sealed class ListingQuery
 
 public sealed class ListingStatistics
 {
+    public string IndexOutcome { get; set; } = "not_used";
     public long ScannedEntries { get; set; }
     public long ExcludedEntries { get; set; }
     public long ExcludedSubtrees { get; set; }

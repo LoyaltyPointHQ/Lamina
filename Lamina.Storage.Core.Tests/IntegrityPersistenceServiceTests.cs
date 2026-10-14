@@ -91,7 +91,7 @@ public class IntegrityPersistenceServiceTests
         var settings = new IntegrityPersistenceSettings { Enabled = true, Workers = 2 };
         var queue = new IntegrityPersistenceQueue(settings);
         var data = new Mock<IObjectDataStorage>();
-        data.Setup(x => x.GetDataInfoAsync("b", "k", It.IsAny<CancellationToken>()))
+        data.Setup(x => x.GetDataInfoAsync("b", It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((changed ? 4L : 3L, DateTime.UnixEpoch));
         var metadata = new Mock<IObjectMetadataStorage>();
         var conditional = metadata.As<IConditionalObjectIntegrityStorage>();
@@ -102,7 +102,7 @@ public class IntegrityPersistenceServiceTests
         using var service = new IntegrityPersistenceService(queue, settings, services.GetRequiredService<IServiceScopeFactory>(),
             new InMemoryObjectPublicationLock(), NullLogger<IntegrityPersistenceService>.Instance);
         for (var i = 0; i < 5; i++)
-            await queue.EnqueueAsync(new("b", "k", 3, DateTime.UnixEpoch, null, "etag", new Dictionary<string, string>(), "text/plain"), default);
+            await queue.EnqueueAsync(new("b", $"k{i}", 3, DateTime.UnixEpoch, null, "etag", new Dictionary<string, string>(), "text/plain"), default);
         await service.StartAsync(default);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         await service.StopAsync(deadline.Token);

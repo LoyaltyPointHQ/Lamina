@@ -66,8 +66,9 @@ public class NetworkFileSystemHelper
             .Build();
     }
 
-    public async Task<T> ExecuteWithRetryAsync<T>(Func<Task<T>> operation, string operationName)
+    public async Task<T> ExecuteWithRetryAsync<T>(Func<Task<T>> operation, string operationName, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (_resiliencePipeline == null)
         {
             // No network mode, execute directly
@@ -76,8 +77,9 @@ public class NetworkFileSystemHelper
 
         try
         {
-            return await _resiliencePipeline.ExecuteAsync(async ct => await operation(), CancellationToken.None);
+            return await _resiliencePipeline.ExecuteAsync(async ct => { ct.ThrowIfCancellationRequested(); return await operation(); }, cancellationToken);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Network filesystem operation {OperationName} failed after all retries", operationName);
@@ -85,13 +87,13 @@ public class NetworkFileSystemHelper
         }
     }
 
-    public async Task ExecuteWithRetryAsync(Func<Task> operation, string operationName)
+    public async Task ExecuteWithRetryAsync(Func<Task> operation, string operationName, CancellationToken cancellationToken = default)
     {
         await ExecuteWithRetryAsync(async () =>
         {
             await operation();
             return true;
-        }, operationName);
+        }, operationName, cancellationToken);
     }
 
     /// <summary>
@@ -128,7 +130,7 @@ public class NetworkFileSystemHelper
     /// <param name="directoryPath">The path to the directory to create.</param>
     /// <param name="operationName">Optional operation name for logging (defaults to "EnsureDirectory").</param>
     /// <exception cref="InvalidOperationException">Thrown when a file exists at the directory path.</exception>
-    public async Task EnsureDirectoryExistsAsync(string directoryPath, string operationName = "EnsureDirectory")
+    public async Task EnsureDirectoryExistsAsync(string directoryPath, string operationName = "EnsureDirectory", CancellationToken cancellationToken = default)
     {
         await ExecuteWithRetryAsync(() =>
         {
@@ -152,7 +154,7 @@ public class NetworkFileSystemHelper
             Directory.CreateDirectory(directoryPath);
 
             return Task.CompletedTask;
-        }, operationName);
+        }, operationName, cancellationToken);
     }
 
     public async Task<bool> AtomicMoveAsync(string sourcePath, string destPath, bool overwrite = false)
@@ -231,8 +233,9 @@ public class NetworkFileSystemHelper
         }
     }
 
-    public async Task<bool> DeleteDirectoryIfEmptyAsync(string directoryPath, string? stopAtDirectory = null)
+    public async Task<bool> DeleteDirectoryIfEmptyAsync(string directoryPath, string? stopAtDirectory = null, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (!Directory.Exists(directoryPath))
         {
             return false;
@@ -247,6 +250,7 @@ public class NetworkFileSystemHelper
             {
                 try
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (!TryDeleteEmptyDirectory(directory))
                         break;
 
@@ -260,7 +264,7 @@ public class NetworkFileSystemHelper
             }
 
             return Task.FromResult(true);
-        }, "DirectoryCleanup");
+        }, "DirectoryCleanup", cancellationToken);
     }
 
     /// <summary>
@@ -302,6 +306,7 @@ public class NetworkFileSystemHelper
                 var directory = directories[i];
                 try
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (!TryDeleteEmptyDirectory(directory))
                         return Task.FromResult(false);
                 }
@@ -313,7 +318,7 @@ public class NetworkFileSystemHelper
             }
 
             return Task.FromResult(true);
-        }, "DirectoryTreeCleanup");
+        }, "DirectoryTreeCleanup", cancellationToken);
     }
 
     private static bool TryDeleteEmptyDirectory(string directory)

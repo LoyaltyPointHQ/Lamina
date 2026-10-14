@@ -116,7 +116,7 @@ public class MetadataCacheVersionTests : IDisposable
             }
         }
 
-        public Task<bool> DeleteFile(string path) => _inner.DeleteFile(path);
+        public Task<bool> DeleteFile(string path, CancellationToken cancellationToken = default) => _inner.DeleteFile(path, cancellationToken);
 
         public async Task<bool> UpdateFileAsync(string path, Func<string?, Task<string?>> transform, CancellationToken ct = default)
         {

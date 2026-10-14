@@ -47,7 +47,7 @@ public class FilesystemMultipartUploadDataStorage : IMultipartUploadDataStorage,
     {
         cancellationToken.ThrowIfCancellationRequested();
         var directory = GetUploadDirectory(uploadId);
-        await _networkHelper.EnsureDirectoryExistsAsync(directory, $"StorePart-{uploadId}/{partNumber}");
+        await _networkHelper.EnsureDirectoryExistsAsync(directory, $"StorePart-{uploadId}/{partNumber}", cancellationToken);
         var path = Path.Combine(directory, $".lamina-tmp-{Guid.NewGuid():N}");
         var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true);
         void Cleanup() => File.Delete(path);

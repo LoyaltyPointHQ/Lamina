@@ -38,7 +38,10 @@ public class DefaultOverwriteMetadataTests
             Assert.NotNull(await facade.CopyObjectAsync("b", "source", "b", "target", "REPLACE", new(), "REPLACE"));
         }
         else Assert.True((await facade.PutObjectAsync("b", "target", PipeReader.Create(new MemoryStream([1, 2, 3])))).IsSuccess);
-        Assert.Null(await metadata.GetMetadataAsync("b", "target"));
+        var persisted = await metadata.GetMetadataAsync("b", "target");
+        Assert.NotNull(persisted);
+        Assert.Empty(persisted.Metadata.Tags);
+        Assert.Equal((await data.GetDataInfoAsync("b", "target"))!.Value.lastModified, persisted.DataLastModified);
         var result = await facade.GetObjectInfoAsync("b", "target");
         Assert.NotNull(result);
         Assert.NotEqual("old", result.ETag);

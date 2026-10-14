@@ -48,7 +48,7 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
                 return false;
             }
 
-            await _networkHelper.EnsureDirectoryExistsAsync(bucketPath, $"CreateBucket-{bucketName}");
+            await _networkHelper.EnsureDirectoryExistsAsync(bucketPath, $"CreateBucket-{bucketName}", cancellationToken);
             _listingIndex?.InvalidateBucket(bucketPath);
             return true;
         }

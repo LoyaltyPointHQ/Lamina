@@ -58,19 +58,106 @@ public class TempFileCleanupServiceTests : IDisposable
     }
 
     [Fact]
-    public void Enumeration_DirectoryDeletedBeforeMoveNext_IsSkipped()
+    public async Task Enumeration_DescendsBeforeReadingSiblingDirectoryBacklog()
+    {
+        for (var i = 0; i < 128; i++)
+        {
+            var child = Directory.CreateDirectory(Path.Combine(_testDataDirectory, $"child-{i}"));
+            await File.WriteAllTextAsync(Path.Combine(child.FullName, ".lamina-tmp-old"), "old");
+        }
+        var coordinator = new Lamina.Storage.Filesystem.FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings()));
+        using var service = new TempFileCleanupService(_mockLogger.Object, _configuration, Options.Create(_filesystemSettings), coordinator);
+        // Count admission only in this test's execution context, not concurrent test classes.
+        var measuring = new AsyncLocal<bool> { Value = true };
+        var admissions = 0;
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, meterListener) =>
+        {
+            if (instrument.Meter.Name == "Lamina.Storage.Listing" && instrument.Name == "listing.scan.active")
+                meterListener.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, value, _, _) =>
+        {
+            if (measuring.Value && value == 1) admissions++;
+        });
+        listener.Start();
+        var method = typeof(TempFileCleanupService).GetMethod("EnumerateFilesRecursivelyAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var files = (IAsyncEnumerable<string>)method.Invoke(service,
+            new object[] { _testDataDirectory, ".lamina-tmp-*", CancellationToken.None })!;
+        await using var iterator = files.GetAsyncEnumerator();
+        Assert.True(await iterator.MoveNextAsync());
+        // Root constructor + first entry, then child constructor + first file.
+        Assert.Equal(4, admissions);
+        Assert.Equal(0, coordinator.ActiveScans);
+        measuring.Value = false;
+    }
+
+    [Fact]
+    public async Task Cleanup_PreCancelled_DoesNotStartStorageWork()
+    {
+        using var service = new TempFileCleanupService(_mockLogger.Object, _configuration, Options.Create(_filesystemSettings));
+        var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => (Task)method.Invoke(service,
+            new object[] { new CancellationToken(true) })!);
+    }
+
+    [Fact]
+    public async Task Cleanup_WaitsForSharedScanAdmission_AndCancelsWithoutDeleting()
+    {
+        var path = Path.Combine(_testDataDirectory, ".lamina-tmp-old");
+        await File.WriteAllTextAsync(path, "old");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-2));
+        var coordinator = new Lamina.Storage.Filesystem.FilesystemScanCoordinator(Options.Create(
+            new FilesystemScanSettings { MaxConcurrency = 1, MaxBackgroundConcurrency = 1 }));
+        using var occupied = await coordinator.AcquireAsync();
+        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, Options.Create(_filesystemSettings), coordinator);
+        using var cancellation = new CancellationTokenSource();
+        var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var cleanup = (Task)method.Invoke(service, new object[] { cancellation.Token })!;
+        Assert.False(cleanup.IsCompleted);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cleanup.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.True(File.Exists(path));
+    }
+
+    [Fact]
+    public async Task Cleanup_DoesNotFollowDirectorySymlinks()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var outside = Path.Combine(Path.GetTempPath(), $"lamina-outside-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(outside);
+        try
+        {
+            var path = Path.Combine(outside, ".lamina-tmp-old");
+            await File.WriteAllTextAsync(path, "preserve");
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-2));
+            Directory.CreateSymbolicLink(Path.Combine(_testDataDirectory, "link"), outside);
+            var service = new TempFileCleanupService(_mockLogger.Object, _configuration, Options.Create(_filesystemSettings));
+            var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            await (Task)method.Invoke(service, new object[] { CancellationToken.None })!;
+            Assert.True(File.Exists(path));
+        }
+        finally { Directory.Delete(outside, true); }
+    }
+
+    [Fact]
+    public async Task Enumeration_DirectoryDeletedBeforeMoveNext_IsSkipped()
     {
         var service = new TempFileCleanupService(_mockLogger.Object, _configuration, Options.Create(_filesystemSettings));
         var method = typeof(TempFileCleanupService).GetMethod("EnumerateFilesRecursivelyAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
-        var files = (IEnumerable<string>)method.Invoke(service,
+        var files = (IAsyncEnumerable<string>)method.Invoke(service,
             new object[] { _testDataDirectory, ".lamina-tmp-*", CancellationToken.None })!;
         Directory.Delete(_testDataDirectory, true);
-        Assert.Empty(files);
+        await foreach (var file in files) Assert.Fail($"Unexpected file: {file}");
     }
 
     [Fact]
-    public void Enumeration_DeletedCurrentDirectory_ContinuesOtherSubdirectories()
+    public async Task Enumeration_DeletedCurrentDirectory_ContinuesOtherSubdirectories()
     {
         var first = Path.Combine(_testDataDirectory, "one");
         var second = Path.Combine(_testDataDirectory, "two");
@@ -81,10 +168,10 @@ public class TempFileCleanupServiceTests : IDisposable
         var service = new TempFileCleanupService(_mockLogger.Object, _configuration, Options.Create(_filesystemSettings));
         var method = typeof(TempFileCleanupService).GetMethod("EnumerateFilesRecursivelyAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
-        var files = (IEnumerable<string>)method.Invoke(service,
+        var files = (IAsyncEnumerable<string>)method.Invoke(service,
             new object[] { _testDataDirectory, ".lamina-tmp-*", CancellationToken.None })!;
         var count = 0;
-        foreach (var file in files)
+        await foreach (var file in files)
         {
             count++;
             Directory.Delete(Path.GetDirectoryName(file)!, true);
@@ -114,7 +201,7 @@ public class TempFileCleanupServiceTests : IDisposable
         // Act - Use reflection to call the private method
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        method!.Invoke(service, new object[] { CancellationToken.None });
+        await (Task)method!.Invoke(service, new object[] { CancellationToken.None })!;
 
         // Assert
         Assert.False(File.Exists(oldTempFile), "Old temp file should be deleted");
@@ -143,7 +230,7 @@ public class TempFileCleanupServiceTests : IDisposable
         // Act
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        method!.Invoke(service, new object[] { CancellationToken.None });
+        await (Task)method!.Invoke(service, new object[] { CancellationToken.None })!;
 
         // Assert
         Assert.False(File.Exists(oldTempFile), "Old temp file in subdirectory should be deleted");
@@ -151,7 +238,7 @@ public class TempFileCleanupServiceTests : IDisposable
     }
 
     [Fact]
-    public void CleanupStaleTempFilesAsync_HandlesNonExistentDirectory()
+    public async Task CleanupStaleTempFilesAsync_HandlesNonExistentDirectory()
     {
         // Arrange
         var nonExistentDir = Path.Combine(Path.GetTempPath(), $"non-existent-{Guid.NewGuid():N}");
@@ -167,7 +254,7 @@ public class TempFileCleanupServiceTests : IDisposable
         // Act - Should not throw
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        method!.Invoke(service, new object[] { CancellationToken.None });
+        await (Task)method!.Invoke(service, new object[] { CancellationToken.None })!;
 
         // Assert - Should log warning about non-existent directory
         _mockLogger.Verify(
@@ -199,7 +286,7 @@ public class TempFileCleanupServiceTests : IDisposable
         // Act
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        method!.Invoke(service, new object[] { CancellationToken.None });
+        await (Task)method!.Invoke(service, new object[] { CancellationToken.None })!;
 
         // Assert
         foreach (var filePath in oldFiles)
@@ -253,7 +340,7 @@ public class TempFileCleanupServiceTests : IDisposable
             // Act
             var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-            method!.Invoke(service, new object[] { CancellationToken.None });
+            await (Task)method!.Invoke(service, new object[] { CancellationToken.None })!;
 
             // Assert - Should report an incomplete cleanup on access failure, not silently skip it
             _mockLogger.Verify(
@@ -333,7 +420,7 @@ public class TempFileCleanupServiceTests : IDisposable
         // Act
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        method!.Invoke(service, new object[] { CancellationToken.None });
+        await (Task)method!.Invoke(service, new object[] { CancellationToken.None })!;
 
         // Assert
         Assert.True(File.Exists(regularFile), "Regular file should be preserved");
@@ -375,7 +462,7 @@ public class TempFileCleanupServiceTests : IDisposable
             // Act
             var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-            method!.Invoke(service, new object[] { CancellationToken.None });
+            await (Task)method!.Invoke(service, new object[] { CancellationToken.None })!;
 
             // Assert - both temp files should be cleaned up
             Assert.False(File.Exists(dataTempFile), "Stale temp file in data directory should be deleted");
@@ -413,7 +500,7 @@ public class TempFileCleanupServiceTests : IDisposable
         // Act
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        method!.Invoke(service, new object[] { CancellationToken.None });
+        await (Task)method!.Invoke(service, new object[] { CancellationToken.None })!;
 
         // Assert - temp file in .lamina-meta/ should be cleaned up (already scanned as part of DataDirectory)
         Assert.False(File.Exists(inlineMetaTempFile), "Stale temp file in inline metadata directory should be deleted");
@@ -441,7 +528,7 @@ public class TempFileCleanupServiceTests : IDisposable
         // Act
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        method!.Invoke(service, new object[] { CancellationToken.None });
+        await (Task)method!.Invoke(service, new object[] { CancellationToken.None })!;
 
         // Assert - file should be cleaned up (scanned once, not twice)
         Assert.False(File.Exists(tempFile), "Stale temp file should be deleted");

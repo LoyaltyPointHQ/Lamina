@@ -146,7 +146,7 @@ public class IntegrityPersistenceTests
         var queue = new IntegrityPersistenceQueue(new() { Enabled = true, Capacity = 1 });
         await queue.EnqueueAsync(Job(), default);
         using var cancellation = new CancellationTokenSource();
-        var blocked = queue.EnqueueAsync(Job(), cancellation.Token).AsTask();
+        var blocked = queue.EnqueueAsync(Job() with { Key = "other" }, cancellation.Token).AsTask();
         Assert.False(blocked.IsCompleted);
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => blocked);
@@ -154,6 +154,27 @@ public class IntegrityPersistenceTests
         var count = 0;
         await foreach (var job in queue.ReadAllAsync(default)) count++;
         Assert.Equal(1, count);
+    }
+
+    [Fact]
+    public async Task IdenticalQueuedWritesAreCoalescedWithoutBlocking()
+    {
+        var queue = new IntegrityPersistenceQueue(new() { Enabled = true, Capacity = 1 });
+        await queue.EnqueueAsync(Job(), default);
+        await queue.EnqueueAsync(Job(), default).AsTask().WaitAsync(TimeSpan.FromSeconds(1));
+        queue.Complete();
+        var writes = new List<ObjectIntegrityWrite>();
+        await foreach (var write in queue.ReadAllAsync(default)) writes.Add(write);
+        Assert.Single(writes);
+    }
+
+    [Fact]
+    public async Task CompletionRejectsEvenDuplicateWrites()
+    {
+        var queue = new IntegrityPersistenceQueue(new() { Enabled = true });
+        await queue.EnqueueAsync(Job(), default);
+        queue.Complete();
+        await Assert.ThrowsAsync<System.Threading.Channels.ChannelClosedException>(() => queue.EnqueueAsync(Job(), default).AsTask());
     }
 
     [Fact]

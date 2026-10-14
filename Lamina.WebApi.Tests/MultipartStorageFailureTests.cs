@@ -16,6 +16,29 @@ namespace Lamina.WebApi.Tests.Controllers;
 
 public class MultipartStorageFailureTests
 {
+    [Fact]
+    public async Task UploadPartCopy_StorageOverload_ReachesSlowDownMiddleware()
+    {
+        using var host = new FailureHost();
+        using var client = host.Factory.CreateClient();
+        (await client.PutAsync("/test-bucket", null)).EnsureSuccessStatusCode();
+        (await client.PutAsync("/test-bucket/source", new ByteArrayContent([1, 2, 3]))).EnsureSuccessStatusCode();
+        using var initiated = await client.PostAsync("/test-bucket/object?uploads", null);
+        initiated.EnsureSuccessStatusCode();
+        var uploadId = XDocument.Parse(await initiated.Content.ReadAsStringAsync()).Descendants()
+            .Single(e => e.Name.LocalName == "UploadId").Value;
+        host.FailureFactory = () => new StorageOverloadedException("Private admission state");
+        host.FailingOperation = "read";
+
+        using var response = await CopyPartAsync(client, uploadId);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal("1", response.Headers.RetryAfter?.Delta?.TotalSeconds.ToString());
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("<Code>SlowDown</Code>", body);
+        Assert.DoesNotContain("Private admission state", body);
+    }
+
     public static IEnumerable<object[]> Failures =>
         from operation in new[] { "initiate", "update", "read", "head", "list", "delete", "complete", "copy", "copy-update" }
         from failure in new[] { "lock", "io", "invalid-operation" }

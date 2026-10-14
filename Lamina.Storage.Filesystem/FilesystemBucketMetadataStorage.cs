@@ -190,7 +190,7 @@ public class FilesystemBucketMetadataStorage : IBucketMetadataStorage
         var metadataFile = GetBucketMetadataPath(bucketName);
         if (File.Exists(metadataFile))
         {
-             var metadata = await _lockManager.ReadFileAsync(metadataFile, content => Task.FromResult(JsonSerializer.Deserialize<BucketMetadata>(content)), cancellationToken);
+            var metadata = await _lockManager.ReadFileAsync(metadataFile, content => Task.FromResult(JsonSerializer.Deserialize<BucketMetadata>(content)), cancellationToken);
 
             if (metadata != null)
             {
@@ -236,7 +236,7 @@ public class FilesystemBucketMetadataStorage : IBucketMetadataStorage
             var metadataFile = GetBucketMetadataPath(bucketName);
             if (File.Exists(metadataFile))
             {
-                return _lockManager.DeleteFile(metadataFile);
+                return _lockManager.DeleteFile(metadataFile, cancellationToken);
             }
 
             return Task.FromResult(true);

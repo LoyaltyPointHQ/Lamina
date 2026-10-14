@@ -18,6 +18,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
     private readonly string _dataDirectory;
     private readonly FilesystemListingIndex? _listingIndex;
     private readonly FilesystemListingReadLimiter _listingReads;
+    private readonly FilesystemScanCoordinator _scans;
     private readonly MetadataStorageMode _metadataMode;
     private readonly string _inlineMetadataDirectoryName;
     private readonly string _tempFilePrefix;
@@ -32,11 +33,13 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
         LinuxZeroCopyHelper zeroCopyHelper,
         ILogger<FilesystemObjectDataStorage> logger,
         FilesystemListingIndex? listingIndex = null,
-        FilesystemListingReadLimiter? listingReads = null
+        FilesystemListingReadLimiter? listingReads = null,
+        FilesystemScanCoordinator? scans = null
     )
     {
         var settings = settingsOptions.Value;
         _listingIndex = listingIndex;
+        _scans = scans ?? FilesystemScanCoordinator.Shared;
         _listingReads = listingReads ?? FilesystemListingReadLimiter.Shared;
         _dataDirectory = settings.DataDirectory;
         _metadataMode = settings.MetadataMode;
@@ -56,7 +59,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
         if (FilesystemStorageHelper.IsKeyForbidden(key, _tempFilePrefix, _metadataMode, _inlineMetadataDirectoryName))
             throw new InvalidOperationException($"Cannot store data with key '{key}' as it conflicts with temporary file pattern '{_tempFilePrefix}' or metadata directory '{_inlineMetadataDirectoryName}'");
         var directory = Path.GetDirectoryName(GetDataPath(bucketName, key))!;
-        await _networkHelper.EnsureDirectoryExistsAsync(directory, $"StoreObject-{bucketName}/{key}");
+        await _networkHelper.EnsureDirectoryExistsAsync(directory, $"StoreObject-{bucketName}/{key}", cancellationToken);
         var path = Path.Combine(directory, $"{_tempFilePrefix}{Guid.NewGuid():N}");
         var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true);
         void Cleanup() => File.Delete(path);
@@ -117,7 +120,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
 
             var dataPath = GetDataPath(bucketName, key);
             var dataDir = Path.GetDirectoryName(dataPath)!;
-            await _networkHelper.EnsureDirectoryExistsAsync(dataDir, $"StoreMultipartObject-{bucketName}/{key}");
+            await _networkHelper.EnsureDirectoryExistsAsync(dataDir, $"StoreMultipartObject-{bucketName}/{key}", cancellationToken);
 
             var tempPath = Path.Combine(dataDir, $"{_tempFilePrefix}{Guid.NewGuid():N}");
             long totalBytesWritten = 0;
@@ -189,7 +192,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
 
         var dataPath = GetDataPath(bucketName, key);
         var dataDir = Path.GetDirectoryName(dataPath)!;
-        await _networkHelper.EnsureDirectoryExistsAsync(dataDir, $"StoreMultipartObject-{bucketName}/{key}");
+        await _networkHelper.EnsureDirectoryExistsAsync(dataDir, $"StoreMultipartObject-{bucketName}/{key}", cancellationToken);
 
         var tempPath = Path.Combine(dataDir, $"{_tempFilePrefix}{Guid.NewGuid():N}");
         long totalBytesWritten = 0;
@@ -305,7 +308,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
 
         var destPath = GetDataPath(destBucketName, destKey);
         var destDir = Path.GetDirectoryName(destPath)!;
-        await _networkHelper.EnsureDirectoryExistsAsync(destDir, $"CopyObject-{destBucketName}/{destKey}");
+        await _networkHelper.EnsureDirectoryExistsAsync(destDir, $"CopyObject-{destBucketName}/{destKey}", cancellationToken);
 
         var tempPath = Path.Combine(destDir, $"{_tempFilePrefix}{Guid.NewGuid():N}");
         try
@@ -340,7 +343,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
                     }
                     return true;
                 },
-                "CopyFile");
+                "CopyFile", cancellationToken);
 
             var fileInfo = new FileInfo(tempPath);
 
@@ -467,7 +470,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
                 File.Delete(dataPath);
                 return Task.FromResult(true);
             },
-            "DeleteFile");
+            "DeleteFile", cancellationToken);
 
         try
         {
@@ -479,15 +482,18 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
                 directory != _dataDirectory &&
                 directory != bucketDirectory)
             {
-                await _networkHelper.DeleteDirectoryIfEmptyAsync(directory, bucketDirectory);
+                await _networkHelper.DeleteDirectoryIfEmptyAsync(directory, bucketDirectory, cancellationToken);
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning(ex, "Failed to clean up empty directories for path: {DataPath}", dataPath);
         }
-
-        NotifyListingChange(bucketName, key, aliasesDirectory);
+        finally
+        {
+            // Publication already happened even if optional directory cleanup was cancelled.
+            NotifyListingChange(bucketName, key, aliasesDirectory);
+        }
         return true;
     }
 
@@ -549,30 +555,43 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
         return candidates.ToDataPage(query.MaxKeys);
     }
 
-    public Task<ListingCandidates> ListDataCandidatesAsync(string bucketName, ListingQuery query,
+    public async Task<ListingCandidates> ListDataCandidatesAsync(string bucketName, ListingQuery query,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        (ListingCandidates Page, bool HasSymlinks) Scan(ListingEntryObserver? observer, CancellationToken token)
+        (ListingCandidates Page, bool HasSymlinks) Scan(ListingQuery scanQuery, ListingEntryObserver? observer, CancellationToken token)
         {
             var started = Stopwatch.GetTimestamp();
-            var selector = new ListingPageSelector(query, observer: observer);
-            var symlinks = false;
-            if (!FilesystemStorageHelper.IsKeyForbidden(bucketName, _tempFilePrefix, _metadataMode, _inlineMetadataDirectoryName))
+            var sharedPrefixScan = scanQuery.Prefix != query.Prefix;
+            var selector = new ListingPageSelector(query, observer: sharedPrefixScan ? null : observer);
+            try
             {
-                using var walker = new FilesystemListingWalker(Path.Combine(_dataDirectory, bucketName),
-                    _inlineMetadataDirectoryName, _tempFilePrefix, query, selector, token, detectSymlinks: observer != null);
-                walker.Walk();
-                symlinks = walker.HasSymlinks;
+                var symlinks = false;
+                if (!FilesystemStorageHelper.IsKeyForbidden(bucketName, _tempFilePrefix, _metadataMode, _inlineMetadataDirectoryName))
+                {
+                    using var walker = new FilesystemListingWalker(Path.Combine(_dataDirectory, bucketName),
+                        _inlineMetadataDirectoryName, _tempFilePrefix, scanQuery, selector, token, detectSymlinks: observer != null,
+                        rawObserver: sharedPrefixScan ? observer : null);
+                    walker.Walk();
+                    symlinks = walker.HasSymlinks;
+                }
+                return (selector.Finish(), symlinks);
             }
-            FilesystemListingIndex.RecordScan(selector.Statistics, started);
-            return (selector.Finish(), symlinks);
+            finally { FilesystemListingIndex.RecordScan(selector.Statistics, started); }
         }
-        if (_listingIndex is not { Enabled: true })
-            return Task.FromResult(Scan(null, cancellationToken).Page);
-        return _listingIndex.GetAsync(Path.Combine(_dataDirectory, bucketName), query, Scan,
+        if (_listingIndex == null)
+        {
+            using var admission = await _scans.AcquireAsync(cancellationToken);
+            return Scan(query, null, cancellationToken).Page;
+        }
+        var prefix = query.Delimiter is null or "/" ? query.Prefix[..(query.Prefix.LastIndexOf('/') + 1)] : query.Prefix;
+        var indexQuery = new ListingQuery(query.Order == ListingOrder.DirectoryHashV1 ? BucketType.Directory : BucketType.GeneralPurpose,
+            prefix, query.Delimiter);
+        return await _listingIndex.GetAsync(Path.Combine(_dataDirectory, bucketName), query,
+            (observer, token) => Scan(query, observer, token),
             entry => entry.IsCommonPrefix ? Directory.Exists(GetDataPath(bucketName, entry.Name))
-                : File.Exists(GetDataPath(bucketName, entry.Name)), cancellationToken);
+                : File.Exists(GetDataPath(bucketName, entry.Name)), cancellationToken, indexQuery,
+            prefix == query.Prefix ? null : (observer, token) => Scan(indexQuery, observer, token));
     }
 
     private bool HasIndexedDirectoryAlias(string dataPath)

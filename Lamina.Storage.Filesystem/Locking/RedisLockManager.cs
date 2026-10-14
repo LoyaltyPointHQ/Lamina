@@ -56,12 +56,12 @@ public class RedisLockManager : IFileSystemLockManager
         return true;
     }, cancellationToken);
 
-    public Task<bool> DeleteFile(string filePath) => WithLockAsync(filePath, "delete", () =>
+    public Task<bool> DeleteFile(string filePath, CancellationToken cancellationToken = default) => WithLockAsync(filePath, "delete", () =>
     {
         if (!File.Exists(filePath)) return Task.FromResult(false);
         File.Delete(filePath);
         return Task.FromResult(true);
-    }, CancellationToken.None);
+    }, cancellationToken);
 
     private async Task<T> WithLockAsync<T>(string filePath, string operation, Func<Task<T>> action,
         CancellationToken cancellationToken)

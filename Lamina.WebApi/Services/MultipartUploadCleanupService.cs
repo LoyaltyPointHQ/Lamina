@@ -38,7 +38,7 @@ public class MultipartUploadCleanupService : BackgroundService
 
                 await CleanupStaleUploadsAsync(stoppingToken);
             }
-            catch (TaskCanceledException)
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 // Expected when cancellation is requested
                 break;
@@ -54,6 +54,8 @@ public class MultipartUploadCleanupService : BackgroundService
 
     private async Task CleanupStaleUploadsAsync(CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var metrics = new CleanupMetrics("multipart");
         using var scope = _serviceProvider.CreateScope();
 
         var bucketServiceFacade = scope.ServiceProvider.GetRequiredService<IBucketStorageFacade>();
@@ -69,13 +71,15 @@ public class MultipartUploadCleanupService : BackgroundService
             // Get all buckets
             var bucketsResponse = await bucketServiceFacade.ListBucketsAsync(cancellationToken);
 
+            // Filesystem storage admits each directory enumeration step; do not hold a
+            // second scan lease around the facade (which deadlocks at concurrency one).
+            metrics.Scan();
             var uploadsByBucket = (await multipartUploadServiceFacade.ListAllMultipartUploadsAsync(cancellationToken))
                 .ToLookup(upload => upload.BucketName);
 
             foreach (var bucket in bucketsResponse.Buckets)
             {
-                if (cancellationToken.IsCancellationRequested)
-                    break;
+                cancellationToken.ThrowIfCancellationRequested();
 
                 try
                 {
@@ -84,8 +88,8 @@ public class MultipartUploadCleanupService : BackgroundService
 
                     foreach (var upload in uploads)
                     {
-                        if (cancellationToken.IsCancellationRequested)
-                            break;
+                        metrics.Item("processed");
+                        cancellationToken.ThrowIfCancellationRequested();
 
                         // Check if upload is stale
                         if (upload.Initiated < cutoffTime)
@@ -102,8 +106,9 @@ public class MultipartUploadCleanupService : BackgroundService
                                     cancellationToken);
 
                                 totalCleaned++;
+                                metrics.Item("deleted");
                             }
-                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { metrics.Outcome = "cancelled"; throw; }
                             catch (Exception ex)
                             {
                                 _logger.LogWarning(ex, "Failed to cleanup multipart upload: Bucket={Bucket}, Key={Key}, UploadId={UploadId}",
@@ -112,7 +117,7 @@ public class MultipartUploadCleanupService : BackgroundService
                         }
                     }
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { metrics.Outcome = "cancelled"; throw; }
                 catch (Exception ex)
                 {
                     _logger.LogWarning(ex, "Failed to process bucket {Bucket} during cleanup", bucket.Name);
@@ -128,9 +133,10 @@ public class MultipartUploadCleanupService : BackgroundService
                 _logger.LogDebug("No stale multipart uploads found");
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { metrics.Outcome = "cancelled"; throw; }
         catch (Exception ex)
         {
+            metrics.Outcome = "error";
             _logger.LogError(ex, "Failed to perform multipart upload cleanup");
         }
     }

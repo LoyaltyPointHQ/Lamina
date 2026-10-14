@@ -15,10 +15,11 @@ internal sealed class FilesystemListingWalker : IDisposable
     private readonly CancellationToken _cancellationToken;
     private readonly ArrayPool<char> _pool;
     private readonly bool _detectSymlinks;
+    private readonly ListingEntryObserver? _rawObserver;
     private char[] _keyBuffer;
 
     public FilesystemListingWalker(string bucketPath, string metadataDirectoryName, string tempPrefix,
-        ListingQuery query, ListingPageSelector selector, CancellationToken cancellationToken, ArrayPool<char>? pool = null, bool detectSymlinks = false)
+        ListingQuery query, ListingPageSelector selector, CancellationToken cancellationToken, ArrayPool<char>? pool = null, bool detectSymlinks = false, ListingEntryObserver? rawObserver = null)
     {
         _bucketPath = Path.GetFullPath(bucketPath);
         _metadataDirectoryName = metadataDirectoryName;
@@ -28,6 +29,7 @@ internal sealed class FilesystemListingWalker : IDisposable
         _cancellationToken = cancellationToken;
         _pool = pool ?? ArrayPool<char>.Shared;
         _detectSymlinks = detectSymlinks;
+        _rawObserver = rawObserver;
         _keyBuffer = _pool.Rent(256);
     }
 
@@ -138,6 +140,9 @@ internal sealed class FilesystemListingWalker : IDisposable
         fileName.CopyTo(_keyBuffer.AsSpan(directoryPrefix.Length));
         if (directory)
             _keyBuffer[length - 1] = '/';
+        // Canonical directory scans expose unfiltered names to the shared index,
+        // while retaining only the requesting owner's bounded fallback page.
+        _rawObserver?.Invoke(_keyBuffer.AsSpan(0, length), directory);
         _selector.ConsiderKey(_keyBuffer.AsSpan(0, length));
     }
 
@@ -183,7 +188,16 @@ internal sealed class FilesystemListingWalker : IDisposable
             else if (_owner._query.Delimiter == "/")
                 _owner.Consider(_keyPrefix, entry.FileName, true);
             else
+            {
+                var childPrefix = _keyPrefix + entry.FileName.ToString() + "/";
+                if (!childPrefix.StartsWith(_owner._query.Prefix, StringComparison.Ordinal)
+                    && !_owner._query.Prefix.StartsWith(childPrefix, StringComparison.Ordinal))
+                {
+                    _owner._selector.Statistics.ExcludedSubtrees++;
+                    return null;
+                }
                 return entry.ToFullPath(); // Allocate only for directories we actually descend into.
+            }
             return null;
         }
     }

@@ -72,7 +72,7 @@ public class ObjectIntegrityRefreshTests
         data.Setup(x => x.OpenReadAsync("b", "k", default)).ReturnsAsync(new MemoryStream([1]));
         metadata.Setup(x => x.GetMetadataAsync("b", "k", default))
             .ReturnsAsync(new ObjectMetadataSnapshot(new S3ObjectInfo { ETag = "old" }, null));
-        await Assert.ThrowsAsync<IOException>(() => CreateFacade(data.Object, metadata.Object).GetObjectInfoAsync("b", "k"));
+        await Assert.ThrowsAnyAsync<IOException>(() => CreateFacade(data.Object, metadata.Object).GetObjectInfoAsync("b", "k"));
         metadata.Verify(x => x.UpdateIntegrityAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<DateTime>(), It.IsAny<Dictionary<string, string>>(), It.IsAny<CancellationToken>()),
             changedDuringRead ? Times.Never() : Times.Once());
     }

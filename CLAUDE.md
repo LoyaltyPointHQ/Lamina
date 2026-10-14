@@ -446,7 +446,7 @@ Lamina supports S3 UploadPartCopy for server-side copying of data:
 - **Object existence** determined by data presence, not metadata
 - **Metadata is optional** - generated on-the-fly when missing
 - **Content type detection** based on file extensions
-- **Optimized storage** - metadata only stored when differs from defaults
+- **Retained integrity** - API uploads and copies persist their calculated ETag and observed data version, even with default user metadata
 - **Filesystem-safe** - direct filesystem modifications (files added/modified/deleted outside API) are handled correctly, with metadata regenerated on-demand
 
 ### Content Integrity and Storage Boundaries
@@ -486,7 +486,7 @@ migration or configuration change is required.
 - **Directory pagination**: Stable FNV-1a ordering with full-key collision tie-breaking and stateless `d1:` tokens works across replicas. Old Directory listings must restart after upgrade; all serving replicas must understand the new token. Explicit `start-after` is rejected; Lamina's Directory V1 extension carries the token in `marker`/`NextMarker`.
 - **Delimiter-based listing**: Single directory scans for `delimiter="/"`; object and multipart common prefixes share the page limit.
 - **Streaming multipart assembly**: No memory overhead for large uploads
-- **Optimized metadata**: Uploads can omit default metadata; optional background persistence retains generated integrity after reads to avoid repeated full-content hashing.
+- **Optimized metadata**: Uploads/copies retain already-calculated integrity; optional background persistence retains integrity generated for missing/stale metadata after reads.
 
 ### Listing Index and Background Integrity Persistence
 
@@ -503,6 +503,8 @@ is independently opt-in. Example settings with both enabled:
     "MaxConcurrentBuilds": 2
   },
   "FilesystemListingReads": { "MaxConcurrency": 8 },
+  "FilesystemScans": { "MaxConcurrency": 2, "QueueCapacity": 64, "MaxBackgroundConcurrency": 1 },
+  "IntegrityHashing": { "MaxConcurrency": 4, "QueueCapacity": 64 },
   "IntegrityPersistence": { "Enabled": true, "Capacity": 4096, "Workers": 2 }
 }
 ```
@@ -511,8 +513,11 @@ is independently opt-in. Example settings with both enabled:
   To disable the index, set `ListingIndex:Enabled` to `false` or the environment
   variable `ListingIndex__Enabled=false`, then restart Lamina.
   Other values shown are defaults; numeric limits must be positive and are validated at startup.
-- The filesystem name index is keyed by storage root/bucket, prefix, delimiter and
-  order, not token/page size. It stores projected objects and common prefixes,
+- The filesystem name index is keyed by storage root/bucket, canonical directory
+  prefix, delimiter and order, not token/page size. Partial prefixes within one
+  directory share scans for absent or `/` delimiters; unusual delimiters retain
+  query-specific indexing. Broader shared indexes use the same memory budget.
+  It stores objects and common prefixes,
   including visible empty directories. Multipart prefixes remain freshly merged
   by the facade. GeneralPurpose/Directory ordering and token formats are unchanged.
 - Absolute lifetime is measured from scan start; listing reads extend only the
@@ -527,14 +532,34 @@ is independently opt-in. Example settings with both enabled:
 - The estimated 128 MiB budget includes names, build state and mutation journals.
   Memory pressure evicts least-recently-used indexes. Oversized/unstable builds,
   directory symlinks and build saturation fall back to the bounded scanner.
-  Page lookup is O(log N + page size); sorted-list insertion/removal can be O(N).
+  GeneralPurpose lookup uses a binary-search prefix range; Directory partial-prefix
+  lookup filters hash-sorted names in O(N). Sorted-list insertion/removal can be O(N).
   No mandatory stat is performed for every indexed file (important on Linux/SMB).
 - Filesystem batch stat and metadata reads share a singleton concurrency limiter;
   only the final page is read, in response order after batching. SQL retains one
   batch query and never uses a single DbContext concurrently. Cached names never
   replace fresh data/metadata version checks.
+- Every object name scan, including cache-disabled and saturated/oversized-build
+  fallback, enters the singleton `FilesystemScanCoordinator`. Foreground work has
+  priority over cleanup; background concurrency cannot exceed total concurrency.
+  Queues are bounded; exhaustion throws `StorageOverloadedException`, mapped to
+  safe S3 `503 SlowDown` with `Retry-After: 1`. Multipart completion after a heartbeat
+  retains HTTP 200 and carries `SlowDown` in Error XML instead. A rejected build
+  retains its owner's bounded page so it does not need a second enumeration.
+  Token cancellation stops queued work and checks between filesystem operations;
+  it cannot interrupt an already blocked SMB syscall. A shared build survives one
+  disconnected caller but is cancelled when its last waiter leaves.
+- `IntegrityHashCoordinator` bounds concurrent and queued integrity rereads for
+  objects, copies and multipart fallback. Same-storage, same-key/version/algorithm
+  reads share a hash; returned checksum dictionaries are detached. The owning
+  request joins work before disposing its scope; a new caller does not inherit
+  cancellation from an abandoned job. Streaming upload processing stays outside
+  this reread budget. LIST retries only typed data-version conflicts, at most twice
+  per object, reloading stat and metadata; persistent conflicts and genuine I/O
+  failures still fail the page rather than advertising an unverified ETag.
 - After hashing, GET/HEAD/LIST enqueue detached integrity results. A full bounded
   queue applies backpressure: the request waits for capacity, not the actual write.
+  Identical queued writes are coalesced; different expected states/results are not.
   Workers use fresh DI scopes and compare current data size/mtime plus expected
   metadata integrity. Conditional create requires absent metadata; refresh preserves
   current user fields and never recreates a deleted record. Xattr conditional reads
@@ -542,7 +567,10 @@ is independently opt-in. Example settings with both enabled:
 - Publication locks cover final PUT/Copy/Complete publication, deletes, tag writes,
   metadata cleanup and worker validation/write. They do not cover payload upload,
   hashing or queue admission. Default overwrites remove previous metadata after
-  successful data publication. Failed metadata removal is not reported as success.
+  successful data publication and persist minimal integrity with the observed
+  data timestamp, reusing the ETag calculated during PUT/Copy. Old user fields are
+  not retained. This adds a metadata write for default uploads but avoids later
+  full-content rehashing. Failed metadata removal/persistence is not reported as success.
 - Multi-replica writers must use Redis with a shared lock namespace; logical
   object lock names do not depend on mount paths. Upgrade all writers before
   enabling background persistence. InMemory locking protects only one instance;
@@ -554,11 +582,28 @@ is independently opt-in. Example settings with both enabled:
   Disabling background persistence restores legacy synchronous refresh behavior.
 - Custom providers may opt into `IBatchObjectDataInfoStorage` and
   `IConditionalObjectIntegrityStorage`; providers without these capabilities retain
-  fallback behavior. No database migration or new dependency is needed.
-- Metrics use meters `Lamina.Storage.Listing`, `Lamina.Integrity`,
+  fallback behavior. Custom `IFileSystemLockManager` implementations must now accept
+  and propagate the optional `CancellationToken` on `DeleteFile`. No database
+  migration or new dependency is needed.
+- Metrics use meters `Lamina.Storage.Listing`, `Lamina.Storage.Cleanup`, `Lamina.Integrity`,
   `Lamina.Integrity.Hashing` and `Lamina.Integrity.Persistence`: index hits/builds/fallbacks/estimated bytes,
   scan count/duration, hash bytes/duration, queue wait/pending count and persistence
-  outcomes. Existing listing debug logs separate scan and metadata time.
+  outcomes. Admission meters include active/waiting/rejected work and queue wait;
+  index fallbacks carry low-cardinality reasons. Listing phase times are recorded
+  also on failure, separating scan, stat, metadata read and integrity resolution.
+  Debug logs correlate bucket/prefix/delimiter and index outcome with the S3 request
+  scope; object names are not metric dimensions. Cleanup records cycle duration,
+  outcome and processed/deleted items, and temp enumeration streams depth-first
+  without retaining all sibling directory names. Consume these .NET meters with
+  an external metrics listener/collector; no HTTP metrics exporter is installed.
+- `/health` is an authentication-free, storage-independent liveness endpoint.
+  `/health/ready` checks whether scan/hash admission queues are saturated and
+  returns 503 for degradation, without generating extra filesystem or Redis I/O.
+  It does not certify dependency availability or storage latency. With an updated
+  image, set Helm `readinessProbe.httpGet.path=/health/ready`; leave liveness at
+  `/health` to avoid storage-induced restart loops. The chart still defaults to
+  appVersion 1.3.3, so its probe remains `/health` for backward compatibility;
+  publishing a new image/chart version is a separate release operation.
 
 Validation includes 100,000 synthetic names traversed in 100 pages with one scan
 for both bucket orders, provided no expiry/eviction occurs. This validates scan

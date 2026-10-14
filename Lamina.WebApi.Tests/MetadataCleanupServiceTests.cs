@@ -59,6 +59,17 @@ public class MetadataCleanupServiceTests
     }
 
     [Fact]
+    public async Task Cleanup_PreCancelled_DoesNotStartStorageWork()
+    {
+        using var service = new MetadataCleanupService(_mockServiceScopeFactory.Object, _mockLogger.Object, _configuration);
+        var method = typeof(MetadataCleanupService).GetMethod("CleanupStaleMetadataAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => (Task)method.Invoke(service,
+            new object[] { new CancellationToken(true) })!);
+        _mockMetadataStorage.Verify(x => x.ListAllMetadataKeysAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
     public async Task CleanupUsesPublicationLockAcrossExistenceCheckAndDelete()
     {
         var locks = new Mock<IObjectPublicationLock>();
@@ -264,7 +275,7 @@ public class MetadataCleanupServiceTests
         // Act
         var method = typeof(MetadataCleanupService).GetMethod("CleanupStaleMetadataAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        await (Task)method!.Invoke(service, new object[] { cts.Token })!;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => (Task)method!.Invoke(service, new object[] { cts.Token })!);
 
         // Assert - Should not attempt to delete anything due to cancellation
         _mockMetadataStorage.Verify(x => x.DeleteMetadataAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);

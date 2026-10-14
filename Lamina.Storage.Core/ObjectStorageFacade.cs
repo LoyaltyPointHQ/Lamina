@@ -13,9 +13,10 @@ namespace Lamina.Storage.Core;
 
 public class ObjectStorageFacade : IObjectStorageFacade
 {
-    private static readonly Meter IntegrityMeter = new("Lamina.Integrity.Hashing");
-    private static readonly Counter<long> HashedBytes = IntegrityMeter.CreateCounter<long>("integrity.hash.bytes", "By");
-    private static readonly Histogram<double> HashDuration = IntegrityMeter.CreateHistogram<double>("integrity.hash.duration", "ms");
+    private static readonly Meter IntegrityMeter = new("Lamina.Integrity");
+    private static readonly Counter<long> Refreshes = IntegrityMeter.CreateCounter<long>("integrity.refresh");
+    private static readonly Meter ListingMeter = new("Lamina.Storage.Listing");
+    private static readonly Histogram<double> ListingPhaseDuration = ListingMeter.CreateHistogram<double>("listing.phase.duration", "ms");
     private readonly IObjectDataStorage _dataStorage;
     private readonly IObjectMetadataStorage _metadataStorage;
     private readonly IBucketStorageFacade _bucketStorage;
@@ -25,6 +26,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
     private readonly UploadContentProcessor _processor;
     private readonly IObjectPublicationLock _publicationLock;
     private readonly IntegrityPersistenceQueue? _integrityQueue;
+    private readonly IntegrityHashCoordinator _hashCoordinator;
 
     public ObjectStorageFacade(
         IObjectDataStorage dataStorage,
@@ -35,7 +37,8 @@ public class ObjectStorageFacade : IObjectStorageFacade
         IContentTypeDetector contentTypeDetector,
         IChunkedDataParser? chunkedDataParser = null,
         IObjectPublicationLock? publicationLock = null,
-        IntegrityPersistenceQueue? integrityQueue = null)
+        IntegrityPersistenceQueue? integrityQueue = null,
+        IntegrityHashCoordinator? hashCoordinator = null)
     {
         _dataStorage = dataStorage;
         _metadataStorage = metadataStorage;
@@ -46,6 +49,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
         _processor = new UploadContentProcessor(chunkedDataParser);
         _publicationLock = publicationLock ?? InMemoryObjectPublicationLock.Shared;
         _integrityQueue = integrityQueue;
+        _hashCoordinator = hashCoordinator ?? IntegrityHashCoordinator.Default;
     }
 
     public async Task<StorageResult<S3Object>> PutObjectAsync(string bucketName, string key, PipeReader dataReader, PutObjectRequest? request = null, byte[]? expectedMd5 = null, CancellationToken cancellationToken = default)
@@ -181,6 +185,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
                 if (checksums.TryGetValue("SHA256", out var sha256))
                     s3Object.ChecksumSHA256 = sha256;
 
+                await PersistDefaultIntegrityAsync(bucketName, key, etag, size, dataPath.Value.lastModified, request, checksums, cancellationToken);
                 return StorageResult<S3Object>.Success(s3Object);
             }
         }
@@ -219,9 +224,16 @@ public class ObjectStorageFacade : IObjectStorageFacade
     {
         var metadata = snapshot == null ? null : ObjectMetadataSnapshot.CloneMetadata(snapshot.Metadata);
         if (metadata == null)
+        {
+            Refreshes.Add(1, new KeyValuePair<string, object?>("reason", "missing_metadata"));
             return await GenerateMetadataOnTheFlyAsync(bucketName, key, data.size, data.lastModified, cancellationToken);
+        }
         if (string.IsNullOrEmpty(metadata.ETag) || metadata.Size != data.size || snapshot!.DataLastModified == null || data.lastModified > snapshot.DataLastModified)
         {
+            var reason = string.IsNullOrEmpty(metadata.ETag) ? "missing_etag"
+                : metadata.Size != data.size ? "size_changed"
+                : snapshot!.DataLastModified == null ? "missing_timestamp" : "newer_timestamp";
+            Refreshes.Add(1, new KeyValuePair<string, object?>("reason", reason));
             var storedChecksums = new Dictionary<string, string?>
             {
                 ["CRC32"] = metadata.ChecksumCRC32,
@@ -230,13 +242,10 @@ public class ObjectStorageFacade : IObjectStorageFacade
                 ["SHA1"] = metadata.ChecksumSHA1,
                 ["SHA256"] = metadata.ChecksumSHA256
             };
-            await using var stream = await OpenIntegrityReadAsync(bucketName, key, data, cancellationToken);
-            if (stream == null) return null;
-            var (etag, checksums) = await HashIntegrityAsync(stream, data.size,
+            var integrity = await ComputeObservedIntegrityAsync(bucketName, key, data,
                 storedChecksums.Where(x => !string.IsNullOrEmpty(x.Value)).Select(x => x.Key), cancellationToken);
-            var current = await _dataStorage.GetDataInfoAsync(bucketName, key, cancellationToken);
-            if (current == null) return null;
-            if (current.Value != data) throw new IOException("Object changed while refreshing integrity metadata.");
+            if (integrity == null) return null;
+            var (etag, checksums) = integrity.Value;
             if (ETagHelper.IsMultipartETag(metadata.ETag)) etag = metadata.ETag;
             if (CanQueueIntegrity)
                 await _integrityQueue!.EnqueueAsync(new(bucketName, key, data.size, data.lastModified,
@@ -301,7 +310,21 @@ public class ObjectStorageFacade : IObjectStorageFacade
         var started = Stopwatch.GetTimestamp();
         var scanElapsed = TimeSpan.Zero;
         var metadataElapsed = TimeSpan.Zero;
+        long? metadataStarted = null;
+        var versionRetries = 0;
         var outcome = "completed";
+        var phaseTimes = new Dictionary<string, TimeSpan>
+        {
+            ["stat"] = TimeSpan.Zero,
+            ["metadata_read"] = TimeSpan.Zero,
+            ["resolve"] = TimeSpan.Zero
+        };
+        async Task<T> MeasureAsync<T>(string phase, Func<Task<T>> action)
+        {
+            var phaseStarted = Stopwatch.GetTimestamp();
+            try { return await action(); }
+            finally { phaseTimes[phase] += Stopwatch.GetElapsedTime(phaseStarted); }
+        }
         try
         {
             if (query.MaxKeys == 0)
@@ -343,24 +366,39 @@ public class ObjectStorageFacade : IObjectStorageFacade
                     response.CommonPrefixes.Add(entry.Name);
             var keys = page.Where(e => !e.IsCommonPrefix).Select(e => e.Name).ToArray();
             scanElapsed = Stopwatch.GetElapsedTime(started);
-            var metadataStarted = Stopwatch.GetTimestamp();
+            metadataStarted = Stopwatch.GetTimestamp();
 
             Dictionary<string, ObjectMetadataSnapshot?>? batch = null;
             if (keys.Length > 0 && _metadataStorage is IBatchObjectMetadataStorage batchStorage)
-                batch = await batchStorage.GetMetadataBatchAsync(bucketName, keys, cancellationToken);
+                batch = await MeasureAsync("metadata_read", () => batchStorage.GetMetadataBatchAsync(bucketName, keys, cancellationToken));
             IReadOnlyDictionary<string, (long size, DateTime lastModified)?>? dataBatch = null;
             if (keys.Length > 0 && _dataStorage is IBatchObjectDataInfoStorage batchDataStorage)
-                dataBatch = await batchDataStorage.GetDataInfoBatchAsync(bucketName, keys, cancellationToken);
+                dataBatch = await MeasureAsync("stat", () => batchDataStorage.GetDataInfoBatchAsync(bucketName, keys, cancellationToken));
             foreach (var key in keys)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
                     var snapshot = batch != null ? batch.GetValueOrDefault(key)
-                        : await _metadataStorage.GetMetadataAsync(bucketName, key, cancellationToken);
+                        : await MeasureAsync("metadata_read", () => _metadataStorage.GetMetadataAsync(bucketName, key, cancellationToken));
                     var info = dataBatch != null ? dataBatch.GetValueOrDefault(key)
-                        : await _dataStorage.GetDataInfoAsync(bucketName, key, cancellationToken);
-                    var meta = info == null ? null : await ResolveMetadataAsync(bucketName, key, snapshot, info.Value, cancellationToken);
+                        : await MeasureAsync("stat", () => _dataStorage.GetDataInfoAsync(bucketName, key, cancellationToken));
+                    S3ObjectInfo? meta;
+                    for (var attempt = 0; ; attempt++)
+                    {
+                        try
+                        {
+                            meta = info == null ? null : await MeasureAsync("resolve", () => ResolveMetadataAsync(bucketName, key, snapshot, info.Value, cancellationToken));
+                            break;
+                        }
+                        catch (ObjectDataVersionChangedException) when (attempt < 2)
+                        {
+                            versionRetries++;
+                            cancellationToken.ThrowIfCancellationRequested();
+                            info = await MeasureAsync("stat", () => _dataStorage.GetDataInfoAsync(bucketName, key, cancellationToken));
+                            snapshot = await MeasureAsync("metadata_read", () => _metadataStorage.GetMetadataAsync(bucketName, key, cancellationToken));
+                        }
+                    }
                     if (meta != null)
                         response.Contents.Add(meta);
                 }
@@ -370,7 +408,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
                     // Keep the selected boundary so pagination still makes progress.
                 }
             }
-            metadataElapsed = Stopwatch.GetElapsedTime(metadataStarted);
+            metadataElapsed = Stopwatch.GetElapsedTime(metadataStarted.Value);
             cancellationToken.ThrowIfCancellationRequested();
             return StorageResult<ListObjectsResponse>.Success(response);
         }
@@ -386,10 +424,20 @@ public class ObjectStorageFacade : IObjectStorageFacade
         }
         finally
         {
+            if (metadataStarted is { } phaseStarted)
+                metadataElapsed = Stopwatch.GetElapsedTime(phaseStarted);
+            else
+                scanElapsed = Stopwatch.GetElapsedTime(started);
+            phaseTimes["scan"] = scanElapsed;
+            foreach (var (phase, duration) in phaseTimes)
+                ListingPhaseDuration.Record(duration.TotalMilliseconds,
+                    new KeyValuePair<string, object?>("phase", phase), new KeyValuePair<string, object?>("outcome", outcome));
             _logger.LogDebug(
-                "Object listing {Outcome}: order={Order} scanned={Scanned} excluded={Excluded} excludedSubtrees={ExcludedSubtrees} uploads={Uploads} peakCandidatesPerSelector={PeakCandidates} objects={Objects} prefixes={Prefixes} scanMs={ScanMs} metadataMs={MetadataMs} totalMs={TotalMs}",
-                outcome, query.Order, statistics.ScannedEntries, statistics.ExcludedEntries, statistics.ExcludedSubtrees,
-                statistics.MultipartUploads, statistics.PeakCandidates, response.Contents.Count, response.CommonPrefixes.Count,
+                "Object listing {Outcome}: bucket={Bucket} prefix={Prefix} delimiter={Delimiter} index={IndexOutcome} statMs={StatMs} metadataReadMs={MetadataReadMs} resolveMs={ResolveMs} order={Order} scanned={Scanned} excluded={Excluded} excludedSubtrees={ExcludedSubtrees} uploads={Uploads} peakCandidatesPerSelector={PeakCandidates} objects={Objects} prefixes={Prefixes} versionRetries={VersionRetries} scanMs={ScanMs} metadataMs={MetadataMs} totalMs={TotalMs}",
+                outcome, bucketName, query.Prefix, query.Delimiter, statistics.IndexOutcome,
+                phaseTimes["stat"].TotalMilliseconds, phaseTimes["metadata_read"].TotalMilliseconds, phaseTimes["resolve"].TotalMilliseconds,
+                query.Order, statistics.ScannedEntries, statistics.ExcludedEntries, statistics.ExcludedSubtrees,
+                statistics.MultipartUploads, statistics.PeakCandidates, response.Contents.Count, response.CommonPrefixes.Count, versionRetries,
                 scanElapsed.TotalMilliseconds, metadataElapsed.TotalMilliseconds, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         }
     }
@@ -404,13 +452,9 @@ public class ObjectStorageFacade : IObjectStorageFacade
 
     private async Task<S3ObjectInfo?> GenerateMetadataOnTheFlyAsync(string bucketName, string key, long size, DateTime lastModified, CancellationToken cancellationToken)
     {
-        await using var stream = await OpenIntegrityReadAsync(bucketName, key, (size, lastModified), cancellationToken);
-        if (stream == null) return null;
-        var (etag, _) = await HashIntegrityAsync(stream, size, [], cancellationToken);
-        var after = await _dataStorage.GetDataInfoAsync(bucketName, key, cancellationToken);
-        if (after == null) return null;
-        if (after.Value.size != size || after.Value.lastModified != lastModified)
-            throw new IOException("Object changed while generating its metadata.");
+        var integrity = await ComputeObservedIntegrityAsync(bucketName, key, (size, lastModified), [], cancellationToken);
+        if (integrity == null) return null;
+        var (etag, _) = integrity.Value;
 
         // Determine content type based on file extension
         var contentType = GetContentTypeFromKey(key);
@@ -429,17 +473,23 @@ public class ObjectStorageFacade : IObjectStorageFacade
         };
     }
 
-    private static async Task<(string ETag, Dictionary<string, string> Checksums)> HashIntegrityAsync(
-        Stream stream, long size, IEnumerable<string> algorithms, CancellationToken cancellationToken)
+    private Task<(string ETag, Dictionary<string, string> Checksums)?> ComputeObservedIntegrityAsync(
+        string bucketName, string key, (long size, DateTime lastModified) data,
+        IEnumerable<string> algorithms, CancellationToken cancellationToken)
     {
-        var started = Stopwatch.GetTimestamp();
-        try
-        {
-            var result = await ChecksumHelper.ComputeETagAndChecksumsFromStreamAsync(stream, algorithms, cancellationToken);
-            HashedBytes.Add(size);
-            return result;
-        }
-        finally { HashDuration.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds); }
+        var selected = algorithms.Order(StringComparer.Ordinal).ToArray();
+        return _hashCoordinator.RunAsync(_dataStorage, bucketName, key, data.size, data.lastModified,
+            string.Join(",", selected), async token =>
+            {
+                await using var stream = await OpenIntegrityReadAsync(bucketName, key, data, token);
+                if (stream == null) return null;
+                var integrity = await ChecksumHelper.ComputeETagAndChecksumsFromStreamAsync(stream, selected, token);
+                var after = await _dataStorage.GetDataInfoAsync(bucketName, key, token);
+                if (after == null) return null;
+                if (after.Value != data)
+                    throw new ObjectDataVersionChangedException("Object changed while calculating integrity metadata.");
+                return integrity;
+            }, cancellationToken);
     }
 
     private async Task<Stream?> OpenIntegrityReadAsync(string bucketName, string key,
@@ -451,7 +501,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
         var current = await _dataStorage.GetDataInfoAsync(bucketName, key, cancellationToken);
         if (current == null) return null;
         if (current.Value != observed)
-            throw new IOException("Object changed before opening its integrity stream.");
+            throw new ObjectDataVersionChangedException("Object changed before opening its integrity stream.");
         // Acquire a stable handle while local publications are excluded; hashing happens outside the lock.
         return await _dataStorage.OpenReadAsync(bucketName, key, cancellationToken);
     }
@@ -481,6 +531,20 @@ public class ObjectStorageFacade : IObjectStorageFacade
             ".conf" or ".config" => "text/plain",
             _ => "application/octet-stream" // Default fallback
         };
+    }
+
+    private async Task PersistDefaultIntegrityAsync(string bucketName, string key, string etag, long size,
+        DateTime modified, PutObjectRequest? request, Dictionary<string, string>? checksums, CancellationToken cancellationToken)
+    {
+        // Replace previous user fields with defaults; retain the hash already calculated during upload/copy.
+        var defaults = new PutObjectRequest
+        {
+            ContentType = GetContentTypeFromKey(key),
+            OwnerId = request?.OwnerId,
+            OwnerDisplayName = request?.OwnerDisplayName
+        };
+        if (await _metadataStorage.StoreMetadataAsync(bucketName, key, etag, size, defaults, checksums, modified, cancellationToken) == null)
+            throw new IOException("Unable to persist published object integrity metadata.");
     }
 
     private async Task RemovePreviousMetadataAsync(string bucketName, string key, CancellationToken cancellationToken)
@@ -632,9 +696,13 @@ public class ObjectStorageFacade : IObjectStorageFacade
             }
 
             var size = preparedData.Size;
-            string etag;
-            await using (var preparedStream = await _dataStorage.OpenPreparedReadAsync(preparedData, cancellationToken))
-                (etag, _) = await ChecksumHelper.ComputeETagAndChecksumsFromStreamAsync(preparedStream, [], cancellationToken);
+            var copiedIntegrity = await _hashCoordinator.RunAsync(preparedData, destBucketName, destKey, size, DateTime.UnixEpoch,
+                "", async token =>
+                {
+                    await using var preparedStream = await _dataStorage.OpenPreparedReadAsync(preparedData, token);
+                    return await ChecksumHelper.ComputeETagAndChecksumsFromStreamAsync(preparedStream, [], token);
+                }, cancellationToken);
+            var etag = copiedIntegrity!.Value.ETag;
 
             // Preserve source checksum semantics (including composite checksums), but never
             // attach them to a copy prepared from a different observed source version.
@@ -739,6 +807,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
                 }
 
                 var contentType = GetContentTypeFromKey(destKey);
+                await PersistDefaultIntegrityAsync(destBucketName, destKey, etag, size, dataInfo.Value.lastModified, effectiveRequest, null, cancellationToken);
                 return new S3Object
                 {
                     Key = destKey,
@@ -753,6 +822,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
                 };
             }
         }
+        catch (StorageOverloadedException) { throw; }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
@@ -847,6 +917,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
                 finally { await writeTask; }
             }
         }
+        catch (StorageOverloadedException) { throw; }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {

@@ -1,3 +1,4 @@
+using Lamina.Storage.Filesystem;
 using Lamina.Storage.Core.Integrity;
 using Lamina.Storage.Core.Abstract;
 
@@ -8,6 +9,7 @@ public class MetadataCleanupService : BackgroundService
     private readonly IServiceScopeFactory _serviceScopeFactory;
     private readonly ILogger<MetadataCleanupService> _logger;
     private readonly TimeSpan _cleanupInterval;
+    private readonly FilesystemScanCoordinator? _scanCoordinator;
     private readonly int _batchSize;
     private readonly IObjectPublicationLock _publicationLock;
 
@@ -15,10 +17,12 @@ public class MetadataCleanupService : BackgroundService
         IServiceScopeFactory serviceScopeFactory,
         ILogger<MetadataCleanupService> logger,
         IConfiguration configuration,
-        IObjectPublicationLock? publicationLock = null)
+        IObjectPublicationLock? publicationLock = null,
+        FilesystemScanCoordinator? scanCoordinator = null)
     {
         _serviceScopeFactory = serviceScopeFactory;
         _logger = logger;
+        _scanCoordinator = scanCoordinator;
         _publicationLock = publicationLock ?? InMemoryObjectPublicationLock.Shared;
 
         // Load configuration with defaults
@@ -42,7 +46,7 @@ public class MetadataCleanupService : BackgroundService
 
                 await CleanupStaleMetadataAsync(stoppingToken);
             }
-            catch (TaskCanceledException)
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 // Expected when cancellation is requested
                 break;
@@ -58,6 +62,8 @@ public class MetadataCleanupService : BackgroundService
 
     private async Task CleanupStaleMetadataAsync(CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var metrics = new CleanupMetrics("metadata");
         using var scope = _serviceScopeFactory.CreateScope();
 
         var objectDataStorage = scope.ServiceProvider.GetRequiredService<IObjectDataStorage>();
@@ -71,10 +77,20 @@ public class MetadataCleanupService : BackgroundService
 
         try
         {
-            await foreach (var metadataEntry in objectMetadataStorage.ListAllMetadataKeysAsync(cancellationToken))
+            metrics.Scan();
+            IAsyncEnumerator<(string bucketName, string key)> iterator;
+            using (var admission = _scanCoordinator == null ? null : await _scanCoordinator.AcquireBackgroundAsync(cancellationToken))
+                iterator = objectMetadataStorage.ListAllMetadataKeysAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
+            await using var entries = iterator;
+            while (true)
             {
-                if (cancellationToken.IsCancellationRequested)
-                    break;
+                using (var admission = _scanCoordinator == null ? null : await _scanCoordinator.AcquireBackgroundAsync(cancellationToken))
+                {
+                    if (!await entries.MoveNextAsync()) break;
+                }
+                var metadataEntry = entries.Current;
+                metrics.Item("processed");
+                cancellationToken.ThrowIfCancellationRequested();
 
                 batch.Add(metadataEntry);
                 totalProcessed++;
@@ -84,6 +100,7 @@ public class MetadataCleanupService : BackgroundService
                 {
                     var cleaned = await ProcessMetadataBatchAsync(objectDataStorage, objectMetadataStorage, batch, cancellationToken);
                     totalCleaned += cleaned;
+                    metrics.Item("deleted", cleaned);
                     batch.Clear();
 
                     _logger.LogDebug("Processed {ProcessedCount} metadata entries, cleaned {CleanedCount} so far",
@@ -96,6 +113,7 @@ public class MetadataCleanupService : BackgroundService
             {
                 var cleaned = await ProcessMetadataBatchAsync(objectDataStorage, objectMetadataStorage, batch, cancellationToken);
                 totalCleaned += cleaned;
+                metrics.Item("deleted", cleaned);
             }
 
             if (totalCleaned > 0)
@@ -108,8 +126,10 @@ public class MetadataCleanupService : BackgroundService
                 _logger.LogDebug("No stale metadata found. Processed {TotalCount} entries", totalProcessed);
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { metrics.Outcome = "cancelled"; throw; }
         catch (Exception ex)
         {
+            metrics.Outcome = "error";
             _logger.LogError(ex, "Failed to perform metadata cleanup. Processed {ProcessedCount} entries, cleaned {CleanedCount}",
                 totalProcessed, totalCleaned);
         }
@@ -125,8 +145,7 @@ public class MetadataCleanupService : BackgroundService
 
         foreach (var (bucketName, key) in batch)
         {
-            if (cancellationToken.IsCancellationRequested)
-                break;
+            cancellationToken.ThrowIfCancellationRequested();
 
             try
             {
@@ -154,6 +173,7 @@ public class MetadataCleanupService : BackgroundService
                     }
                 }
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Error processing metadata entry: Bucket={Bucket}, Key={Key}",

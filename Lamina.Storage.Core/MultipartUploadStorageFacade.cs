@@ -17,6 +17,7 @@ public class MultipartUploadStorageFacade : IMultipartUploadStorageFacade
     private readonly ILogger<MultipartUploadStorageFacade> _logger;
     private readonly UploadContentProcessor _processor;
     private readonly IObjectPublicationLock _publicationLock;
+    private readonly IntegrityHashCoordinator _hashCoordinator;
 
     private const long MinimumPartSizeBytes = 5 * 1024 * 1024; // 5 MiB per AWS S3 spec
 
@@ -44,7 +45,8 @@ public class MultipartUploadStorageFacade : IMultipartUploadStorageFacade
         IObjectMetadataStorage objectMetadataStorage,
         ILogger<MultipartUploadStorageFacade> logger,
         IChunkedDataParser chunkedDataParser,
-        IObjectPublicationLock? publicationLock = null)
+        IObjectPublicationLock? publicationLock = null,
+        IntegrityHashCoordinator? hashCoordinator = null)
     {
         _dataStorage = dataStorage;
         _metadataStorage = metadataStorage;
@@ -53,6 +55,7 @@ public class MultipartUploadStorageFacade : IMultipartUploadStorageFacade
         _logger = logger;
         _processor = new UploadContentProcessor(chunkedDataParser);
         _publicationLock = publicationLock ?? InMemoryObjectPublicationLock.Shared;
+        _hashCoordinator = hashCoordinator ?? IntegrityHashCoordinator.Default;
     }
 
     private static async Task<IDisposable> AcquireUploadLockAsync(string uploadId, CancellationToken cancellationToken)
@@ -411,18 +414,25 @@ public class MultipartUploadStorageFacade : IMultipartUploadStorageFacade
                 part.ChecksumSHA256 = stored.ChecksumSHA256;
             }
             if (!string.IsNullOrEmpty(part.ETag)) continue;
-            var readers = (await _dataStorage.GetPartReadersAsync(bucketName, key, uploadId,
-                [new CompletedPart { PartNumber = part.PartNumber }], cancellationToken)).ToList();
-            try
-            {
-                if (readers.Count != 1) throw new IOException("Part disappeared while resolving its ETag.");
-                await using var stream = readers[0].AsStream(leaveOpen: true);
-                (part.ETag, _) = await ChecksumHelper.ComputeETagAndChecksumsFromStreamAsync(stream, [], cancellationToken);
-            }
-            finally
-            {
-                foreach (var reader in readers) await reader.CompleteAsync();
-            }
+            // The upload lock serializes the same upload. Use this part observation as the job
+            // identity: admission precedes opening readers and joins their lifetime on cancellation.
+            var integrity = await _hashCoordinator.RunAsync(part, bucketName, key, part.Size, part.LastModified,
+                "", async token =>
+                {
+                    var readers = (await _dataStorage.GetPartReadersAsync(bucketName, key, uploadId,
+                        [new CompletedPart { PartNumber = part.PartNumber }], token)).ToList();
+                    try
+                    {
+                        if (readers.Count != 1) throw new IOException("Part disappeared while resolving its ETag.");
+                        await using var stream = readers[0].AsStream(leaveOpen: true);
+                        return await ChecksumHelper.ComputeETagAndChecksumsFromStreamAsync(stream, [], token);
+                    }
+                    finally
+                    {
+                        foreach (var reader in readers) await reader.CompleteAsync();
+                    }
+                }, cancellationToken);
+            part.ETag = integrity!.Value.ETag;
         }
     }
 

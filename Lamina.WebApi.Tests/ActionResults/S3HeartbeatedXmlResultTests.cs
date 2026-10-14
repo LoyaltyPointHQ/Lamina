@@ -1,6 +1,7 @@
 using System.Text;
 using System.Xml.Serialization;
 using Lamina.Core.Models;
+using Lamina.Storage.Core;
 using Lamina.WebApi.ActionResults;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -11,6 +12,40 @@ namespace Lamina.WebApi.Tests.ActionResults;
 
 public class S3HeartbeatedXmlResultTests
 {
+    [Theory]
+    [InlineData(false, 503)]
+    [InlineData(true, 200)]
+    public async Task Overload_PreservesHeartbeatStatus_AndReturnsSlowDown(bool heartbeatStarted, int status)
+    {
+        var (context, _) = CreateContext();
+        await using var body = new FlushSignallingStream();
+        context.HttpContext.Response.Body = body;
+        var sut = new S3HeartbeatedXmlResult(async _ =>
+        {
+            if (heartbeatStarted) await body.Flushed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            throw new StorageOverloadedException("/private/storage");
+        }, interval: heartbeatStarted ? TimeSpan.FromMilliseconds(1) : TimeSpan.FromSeconds(60), enabled: true);
+
+        await sut.ExecuteResultAsync(context);
+
+        Assert.Equal(status, context.HttpContext.Response.StatusCode);
+        var text = ReadResponse(body);
+        Assert.Contains("<Code>SlowDown</Code>", text);
+        Assert.DoesNotContain("/private/storage", text);
+        Assert.Equal("Error", System.Xml.Linq.XDocument.Parse(text).Root!.Name.LocalName);
+        Assert.Equal(heartbeatStarted ? "" : "1", context.HttpContext.Response.Headers.RetryAfter.ToString());
+    }
+
+    private sealed class FlushSignallingStream : MemoryStream
+    {
+        public TaskCompletionSource Flushed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override Task FlushAsync(CancellationToken cancellationToken)
+        {
+            Flushed.TrySetResult();
+            return base.FlushAsync(cancellationToken);
+        }
+    }
+
     [XmlRoot("TestPayload")]
     public class TestPayload
     {

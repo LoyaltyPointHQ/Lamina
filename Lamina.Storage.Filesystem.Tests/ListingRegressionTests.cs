@@ -40,6 +40,18 @@ public sealed class ListingRegressionTests : IDisposable
         ? new InMemoryObjectDataStorage(NullLogger<InMemoryObjectDataStorage>.Instance)
         : Filesystem();
 
+    [Fact]
+    public async Task PartialPrefix_DoesNotDescendIntoUnrelatedSubtree()
+    {
+        File("wanted/item");
+        for (var i = 0; i < 100; i++) File($"unrelated/{i}");
+        var result = await Filesystem().ListDataCandidatesAsync(Bucket,
+            new ListingQuery(BucketType.GeneralPurpose, "want"));
+        Assert.Equal("wanted/item", Assert.Single(result.Entries).Name);
+        Assert.Equal(3, result.Statistics.ScannedEntries);
+        Assert.Equal(1, result.Statistics.ExcludedSubtrees);
+    }
+
     private static async Task Store(IObjectDataStorage storage, params string[] keys)
     {
         foreach (var key in keys)

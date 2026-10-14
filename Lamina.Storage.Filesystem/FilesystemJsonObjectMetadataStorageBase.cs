@@ -96,7 +96,7 @@ public abstract class FilesystemJsonObjectMetadataStorageBase : IObjectMetadataS
 
         var metadataPath = GetMetadataPath(bucketName, key);
         var metadataDir = Path.GetDirectoryName(metadataPath)!;
-        await _networkHelper.EnsureDirectoryExistsAsync(metadataDir, $"StoreMetadata-{bucketName}/{key}");
+        await _networkHelper.EnsureDirectoryExistsAsync(metadataDir, $"StoreMetadata-{bucketName}/{key}", cancellationToken);
 
         // Prefer an explicit LastModified (supplied by multipart Complete before the data is
         // committed) over a lookup on the data backend (which may not see the object yet).
@@ -270,7 +270,7 @@ public abstract class FilesystemJsonObjectMetadataStorageBase : IObjectMetadataS
         InvalidateCache(bucketName, key);
 
         var metadataPath = GetMetadataPath(bucketName, key);
-        var result = await _lockManager.DeleteFile(metadataPath);
+        var result = await _lockManager.DeleteFile(metadataPath, cancellationToken);
 
         try
         {
@@ -283,9 +283,10 @@ public abstract class FilesystemJsonObjectMetadataStorageBase : IObjectMetadataS
                 directory != rootDir &&
                 directory != bucketDirectory)
             {
-                await _networkHelper.DeleteDirectoryIfEmptyAsync(directory, bucketDirectory);
+                await _networkHelper.DeleteDirectoryIfEmptyAsync(directory, bucketDirectory, cancellationToken);
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to clean up empty directories for path: {MetadataPath}", metadataPath);

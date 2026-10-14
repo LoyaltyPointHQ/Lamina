@@ -14,6 +14,7 @@ namespace Lamina.Storage.Filesystem;
 public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadataStorage
 {
     private readonly string _dataDirectory;
+    private readonly FilesystemScanCoordinator _scanCoordinator;
     private readonly string? _metadataDirectory;
     private readonly MetadataStorageMode _metadataMode;
     private readonly string _inlineMetadataDirectoryName;
@@ -29,7 +30,8 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
         NetworkFileSystemHelper networkHelper,
         IFileSystemLockManager lockManager,
         ILogger<FilesystemMultipartUploadMetadataStorage> logger,
-        IMemoryCache? cache = null)
+        IMemoryCache? cache = null,
+        FilesystemScanCoordinator? scanCoordinator = null)
     {
         var settings = settingsOptions.Value;
         _dataDirectory = settings.DataDirectory;
@@ -41,6 +43,7 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
         _cacheSettings = cacheSettingsOptions.Value;
         _cache = _cacheSettings.Enabled ? cache : null;
         _logger = logger;
+        _scanCoordinator = scanCoordinator ?? FilesystemScanCoordinator.Shared;
 
         _networkHelper.EnsureDirectoryExists(_dataDirectory);
 
@@ -70,7 +73,7 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
 
         var uploadMetadataPath = GetUploadMetadataPath(uploadId);
         var uploadDir = Path.GetDirectoryName(uploadMetadataPath)!;
-        await _networkHelper.EnsureDirectoryExistsAsync(uploadDir, $"InitiateUpload-{uploadId}");
+        await _networkHelper.EnsureDirectoryExistsAsync(uploadDir, $"InitiateUpload-{uploadId}", cancellationToken);
 
         var json = JsonSerializer.Serialize(upload, new JsonSerializerOptions { WriteIndented = true });
 
@@ -145,61 +148,33 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
         InvalidateCache(uploadId);
 
         var uploadMetadataPath = GetUploadMetadataPath(uploadId);
-        return _lockManager.DeleteFile(uploadMetadataPath);
+        return _lockManager.DeleteFile(uploadMetadataPath, cancellationToken);
     }
 
     public async IAsyncEnumerable<string> EnumerateUploadKeysAsync(string bucketName,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        var uploadsDirectory = _metadataMode == MetadataStorageMode.SeparateDirectory
-            ? Path.Combine(_metadataDirectory!, "_multipart_uploads")
-            : Path.Combine(_dataDirectory, _inlineMetadataDirectoryName, "_multipart_uploads");
-
-        IEnumerator<string> directories;
-        try
+        await foreach (var directory in EnumerateUploadDirectoriesAsync(false, cancellationToken))
         {
-            directories = Directory.EnumerateDirectories(uploadsDirectory).GetEnumerator();
-        }
-        catch (DirectoryNotFoundException)
-        {
-            yield break;
-        }
-
-        using (directories)
-        {
-            while (true)
+            UploadKeyMetadata? upload;
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                try
-                {
-                    if (!directories.MoveNext()) break;
-                }
-                catch (DirectoryNotFoundException)
-                {
-                    break;
-                }
+                var path = Path.Combine(directory, "upload.metadata.json");
+                upload = await _lockManager.ReadFileAsync(path,
+                    content => Task.FromResult(JsonSerializer.Deserialize<UploadKeyMetadata>(content)), cancellationToken);
+            }
+            catch (FileNotFoundException)
+            {
+                continue;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                continue;
+            }
 
-                UploadKeyMetadata? upload;
-                try
-                {
-                    var path = Path.Combine(directories.Current, "upload.metadata.json");
-                    upload = await _lockManager.ReadFileAsync(path,
-                        content => Task.FromResult(JsonSerializer.Deserialize<UploadKeyMetadata>(content)), cancellationToken);
-                }
-                catch (FileNotFoundException)
-                {
-                    continue;
-                }
-                catch (DirectoryNotFoundException)
-                {
-                    continue;
-                }
-
-                if (upload?.BucketName == bucketName && upload.Key is not null)
-                {
-                    yield return upload.Key;
-                }
+            if (upload?.BucketName == bucketName && upload.Key is not null)
+            {
+                yield return upload.Key;
             }
         }
     }
@@ -221,13 +196,7 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
     {
         cancellationToken.ThrowIfCancellationRequested();
         var uploads = new List<MultipartUpload>();
-        var multipartUploadsDir = _metadataMode == MetadataStorageMode.SeparateDirectory
-            ? Path.Combine(_metadataDirectory!, "_multipart_uploads")
-            : Path.Combine(_dataDirectory, _inlineMetadataDirectoryName, "_multipart_uploads");
-
-        var uploadDirs = DirectoryEnumeration.Directories(multipartUploadsDir);
-
-        foreach (var uploadDir in uploadDirs)
+        await foreach (var uploadDir in EnumerateUploadDirectoriesAsync(bucketName == null, cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var uploadId = Path.GetFileName(uploadDir);
@@ -250,6 +219,39 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
         }
 
         return uploads.OrderBy(u => u.Initiated).ToList();
+    }
+
+    private async IAsyncEnumerable<string> EnumerateUploadDirectoriesAsync(bool background,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var root = _metadataMode == MetadataStorageMode.SeparateDirectory
+            ? Path.Combine(_metadataDirectory!, "_multipart_uploads")
+            : Path.Combine(_dataDirectory, _inlineMetadataDirectoryName, "_multipart_uploads");
+        IEnumerator<string> iterator;
+        using (var admission = await _scanCoordinator.AcquireAsync(cancellationToken, background))
+        {
+            try { iterator = Directory.EnumerateDirectories(root).GetEnumerator(); }
+            catch (DirectoryNotFoundException) { yield break; }
+        }
+        using (iterator)
+        {
+            while (true)
+            {
+                string directory;
+                using (var admission = await _scanCoordinator.AcquireAsync(cancellationToken, background))
+                {
+                    try
+                    {
+                        if (!iterator.MoveNext()) break;
+                        directory = iterator.Current;
+                    }
+                    catch (DirectoryNotFoundException) { break; }
+                }
+                // Release admission before any metadata lock/read or caller processing.
+                yield return directory;
+            }
+        }
     }
 
     public async Task UpdateUploadMetadataAsync(string bucketName, string key, string uploadId, MultipartUpload upload, CancellationToken cancellationToken = default)

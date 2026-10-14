@@ -66,7 +66,8 @@ public class InMemoryLockManager : IFileSystemLockManager
         var lockKey = GetNormalizedPath(filePath);
         using var lockInfo = AcquireLockInfo(lockKey);
 
-        using var writeLock = await lockInfo.Lock.WriterLockAsync();
+        using var writeLock = await lockInfo.Lock.WriterLockAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // Ensure directory exists
         var directory = Path.GetDirectoryName(filePath);
@@ -94,7 +95,8 @@ public class InMemoryLockManager : IFileSystemLockManager
         var lockKey = GetNormalizedPath(filePath);
         using var lockInfo = AcquireLockInfo(lockKey);
 
-        using var writeLock = await lockInfo.Lock.WriterLockAsync();
+        using var writeLock = await lockInfo.Lock.WriterLockAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
 
         string? current = null;
         if (File.Exists(filePath))
@@ -129,12 +131,13 @@ public class InMemoryLockManager : IFileSystemLockManager
         return true;
     }
 
-    public async Task<bool> DeleteFile(string filePath)
+    public async Task<bool> DeleteFile(string filePath, CancellationToken cancellationToken = default)
     {
         var lockKey = GetNormalizedPath(filePath);
         using var lockInfo = AcquireLockInfo(lockKey);
 
-        using var writeLock = await lockInfo.Lock.WriterLockAsync();
+        using var writeLock = await lockInfo.Lock.WriterLockAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (File.Exists(filePath))
         {

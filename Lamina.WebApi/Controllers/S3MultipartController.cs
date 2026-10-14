@@ -1,6 +1,7 @@
 using System.Xml.Serialization;
 using Lamina.Core.Models;
 using Lamina.Core.Streaming;
+using Lamina.Storage.Core;
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Helpers;
 using Lamina.WebApi.ActionResults;
@@ -246,7 +247,7 @@ public class S3MultipartController : S3ControllerBase
             Response.ContentType = "application/xml";
             return Ok(result);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not StorageOverloadedException)
         {
             _logger.LogError(ex, "Failed to initiate multipart upload for {Bucket}/{Key}", bucketName, key);
             return S3Error("InternalError", "We encountered an internal error. Please try again.", $"{bucketName}/{key}", 500);
@@ -628,7 +629,7 @@ public class S3MultipartController : S3ControllerBase
             Response.ContentType = "application/xml";
             return Ok(copyPartResult);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not StorageOverloadedException)
         {
             _logger.LogError(ex, "Error in UploadPartCopy for {Bucket}/{Key} part {PartNumber}", bucketName, key, partNumber);
             return S3Error("InternalError", "We encountered an internal error. Please try again.", $"/{bucketName}/{key}", 500);
@@ -698,7 +699,7 @@ public class S3MultipartController : S3ControllerBase
                 enabled: _heartbeatOptions.Enabled,
                 logger: _logger);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not StorageOverloadedException)
         {
             _logger.LogError(ex, "Unexpected error completing multipart upload {UploadId} for key {Key} in bucket {BucketName}", uploadId, key, bucketName);
             return S3Error("InternalError", "We encountered an internal error. Please try again.", $"{bucketName}/{key}", 500);

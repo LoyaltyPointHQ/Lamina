@@ -15,7 +15,7 @@ public sealed class MultipartUploadKeyStreamingTests : IDisposable
     private readonly string _root = Path.Combine(Path.GetTempPath(), "lamina-key-stream-" + Guid.NewGuid().ToString("N"));
     private readonly TestLockManager _locks = new();
 
-    private FilesystemMultipartUploadMetadataStorage Create(MetadataStorageMode mode)
+    private FilesystemMultipartUploadMetadataStorage Create(MetadataStorageMode mode, FilesystemScanCoordinator? coordinator = null)
     {
         var options = Options.Create(new FilesystemStorageSettings
         {
@@ -25,7 +25,67 @@ public sealed class MultipartUploadKeyStreamingTests : IDisposable
         });
         return new(options, Options.Create(new MetadataCacheSettings { Enabled = false }),
             new NetworkFileSystemHelper(options, NullLogger<NetworkFileSystemHelper>.Instance),
-            _locks, NullLogger<FilesystemMultipartUploadMetadataStorage>.Instance);
+            _locks, NullLogger<FilesystemMultipartUploadMetadataStorage>.Instance, scanCoordinator: coordinator);
+    }
+
+    [Theory]
+    [InlineData("keys")]
+    [InlineData("bucket")]
+    [InlineData("global")]
+    public async Task Listings_WaitForScanAdmission_AndCancelWithoutReading(string kind)
+    {
+        var coordinator = new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings { MaxConcurrency = 1 }));
+        var storage = Create(MetadataStorageMode.Inline, coordinator);
+        await storage.InitiateUploadAsync("bucket", "key", new());
+        using var occupied = await coordinator.AcquireAsync();
+        using var cancellation = new CancellationTokenSource();
+        var listing = List(storage, kind, cancellation.Token);
+        Assert.False(listing.IsCompleted);
+        Assert.Equal(0, _locks.ReadCount);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => listing.WaitAsync(TimeSpan.FromSeconds(2)));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => List(storage, kind, new CancellationToken(true)));
+        Assert.Equal(0, _locks.ReadCount);
+    }
+
+    [Theory]
+    [InlineData("keys")]
+    [InlineData("bucket")]
+    [InlineData("global")]
+    public async Task Listings_ReleaseScanAdmissionBeforeMetadataRead(string kind)
+    {
+        var coordinator = new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings { MaxConcurrency = 1 }));
+        var storage = Create(MetadataStorageMode.Inline, coordinator);
+        await storage.InitiateUploadAsync("bucket", "key", new());
+        _locks.BeforeRead = () => Assert.Equal(0, coordinator.ActiveScans);
+        await List(storage, kind, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(1, _locks.ReadCount);
+    }
+
+    [Fact]
+    public async Task GlobalListing_UsesBackgroundBudget_WhileBucketListingCanProceed()
+    {
+        var coordinator = new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings
+        {
+            MaxConcurrency = 2,
+            MaxBackgroundConcurrency = 1
+        }));
+        var storage = Create(MetadataStorageMode.Inline, coordinator);
+        await storage.InitiateUploadAsync("bucket", "key", new());
+        using var background = await coordinator.AcquireBackgroundAsync();
+        using var cancellation = new CancellationTokenSource();
+        var global = storage.ListAllUploadsAsync(cancellation.Token);
+        Assert.False(global.IsCompleted);
+        Assert.Single(await storage.ListUploadsAsync("bucket").WaitAsync(TimeSpan.FromSeconds(2)));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => global);
+    }
+
+    private static async Task List(FilesystemMultipartUploadMetadataStorage storage, string kind, CancellationToken token)
+    {
+        if (kind == "global") await storage.ListAllUploadsAsync(token);
+        else if (kind == "bucket") await storage.ListUploadsAsync("bucket", token);
+        else await foreach (var key in storage.EnumerateUploadKeysAsync("bucket", token)) { }
     }
 
     [Theory]
@@ -175,16 +235,18 @@ public sealed class MultipartUploadKeyStreamingTests : IDisposable
 
     private sealed class TestLockManager : IFileSystemLockManager
     {
+        public Action? BeforeRead { get; set; }
         public int ReadCount { get; private set; }
         public Exception? ReadException { get; set; }
         public async Task<T?> ReadFileAsync<T>(string path, Func<string, Task<T>> operation, CancellationToken cancellationToken = default)
         {
+            BeforeRead?.Invoke();
             ReadCount++;
             if (ReadException is not null) throw ReadException;
             return await operation(await File.ReadAllTextAsync(path, cancellationToken));
         }
         public Task WriteFileAsync(string path, string content, CancellationToken cancellationToken = default) => File.WriteAllTextAsync(path, content, cancellationToken);
-        public Task<bool> DeleteFile(string path) { File.Delete(path); return Task.FromResult(true); }
+        public Task<bool> DeleteFile(string path, CancellationToken cancellationToken = default) { File.Delete(path); return Task.FromResult(true); }
         public Task<bool> UpdateFileAsync(string path, Func<string?, Task<string?>> transform, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 }

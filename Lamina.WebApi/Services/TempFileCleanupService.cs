@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using System.IO.Enumeration;
+using Lamina.Storage.Filesystem;
 using Lamina.Storage.Filesystem.Helpers;
 using Lamina.Storage.Filesystem.Configuration;
 using Microsoft.Extensions.Options;
@@ -12,13 +15,16 @@ public class TempFileCleanupService : BackgroundService
     private readonly int _batchSize;
     private readonly List<string> _directoriesToScan = new();
     private readonly string? _tempFilePrefix;
+    private readonly FilesystemScanCoordinator? _scanCoordinator;
 
     public TempFileCleanupService(
         ILogger<TempFileCleanupService> logger,
         IConfiguration configuration,
-        IOptions<FilesystemStorageSettings>? filesystemSettings = null)
+        IOptions<FilesystemStorageSettings>? filesystemSettings = null,
+        FilesystemScanCoordinator? scanCoordinator = null)
     {
         _logger = logger;
+        _scanCoordinator = scanCoordinator;
 
         // Load configuration with defaults
         _cleanupInterval = TimeSpan.FromMinutes(configuration.GetValue("TempFileCleanup:CleanupIntervalMinutes", 60));
@@ -66,9 +72,9 @@ public class TempFileCleanupService : BackgroundService
                 if (stoppingToken.IsCancellationRequested)
                     break;
 
-                CleanupStaleTempFilesAsync(stoppingToken);
+                await CleanupStaleTempFilesAsync(stoppingToken);
             }
-            catch (TaskCanceledException)
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 // Expected when cancellation is requested
                 break;
@@ -82,8 +88,10 @@ public class TempFileCleanupService : BackgroundService
         _logger.LogInformation("Temp file cleanup service stopped");
     }
 
-    private void CleanupStaleTempFilesAsync(CancellationToken cancellationToken)
+    private async Task CleanupStaleTempFilesAsync(CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var metrics = new CleanupMetrics("temp");
         var totalCleaned = 0;
         var totalProcessed = 0;
         var batch = new List<string>();
@@ -99,7 +107,31 @@ public class TempFileCleanupService : BackgroundService
 
             _logger.LogDebug("Starting cleanup of stale temporary files in {Directory}", directory);
 
-            CleanupDirectory(directory, cutoffTime, batch, ref totalCleaned, ref totalProcessed, cancellationToken);
+            try
+            {
+                await foreach (var path in EnumerateFilesRecursivelyAsync(directory, $"{_tempFilePrefix}*", cancellationToken))
+                {
+                    batch.Add(path);
+                    totalProcessed++;
+                    metrics.Item("processed");
+                    if (batch.Count < _batchSize) continue;
+                    var cleaned = ProcessTempFileBatchAsync(batch, cutoffTime, cancellationToken);
+                    totalCleaned += cleaned;
+                    metrics.Item("deleted", cleaned);
+                    batch.Clear();
+                }
+                var remaining = ProcessTempFileBatchAsync(batch, cutoffTime, cancellationToken);
+                totalCleaned += remaining;
+                metrics.Item("deleted", remaining);
+                batch.Clear();
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { metrics.Outcome = "cancelled"; throw; }
+            catch (Exception ex)
+            {
+                metrics.Outcome = "error";
+                batch.Clear();
+                _logger.LogError(ex, "Failed to perform temp file cleanup in {Directory}", directory);
+            }
         }
 
         if (totalCleaned > 0)
@@ -113,81 +145,47 @@ public class TempFileCleanupService : BackgroundService
         }
     }
 
-    private void CleanupDirectory(string directory, DateTime cutoffTime, List<string> batch, ref int totalCleaned, ref int totalProcessed, CancellationToken cancellationToken)
+    private async IAsyncEnumerable<string> EnumerateFilesRecursivelyAsync(string directory, string searchPattern,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        try
+        cancellationToken.ThrowIfCancellationRequested();
+        // One shallow enumeration per directory. Never follow directory links outside the storage root.
+        IEnumerator<FileSystemInfo> iterator;
+        using (var admission = _scanCoordinator == null ? null : await _scanCoordinator.AcquireBackgroundAsync(cancellationToken))
         {
-            foreach (var tempFilePath in FindTempFilesAsync(directory, _tempFilePrefix!, cancellationToken))
+            try { iterator = new DirectoryInfo(directory).EnumerateFileSystemInfos().GetEnumerator(); }
+            catch (DirectoryNotFoundException) { yield break; }
+        }
+        using (var entries = iterator)
+        {
+            var counted = false;
+            while (true)
             {
-                if (cancellationToken.IsCancellationRequested)
-                    break;
-
-                batch.Add(tempFilePath);
-                totalProcessed++;
-
-                // Process in batches to avoid memory issues and provide progress updates
-                if (batch.Count >= _batchSize)
+                cancellationToken.ThrowIfCancellationRequested();
+                FileSystemInfo entry;
+                bool isDirectory;
+                using (var admission = _scanCoordinator == null ? null : await _scanCoordinator.AcquireBackgroundAsync(cancellationToken))
                 {
-                    var cleaned = ProcessTempFileBatchAsync(batch, cutoffTime, cancellationToken);
-                    totalCleaned += cleaned;
-                    batch.Clear();
-
-                    _logger.LogDebug("Processed {ProcessedCount} temp files, cleaned {CleanedCount} so far",
-                        totalProcessed, totalCleaned);
+                    if (!counted) { CleanupMetrics.RecordScan("temp"); counted = true; }
+                    try
+                    {
+                        if (!entries.MoveNext()) break;
+                        entry = entries.Current;
+                        if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                        isDirectory = (entry.Attributes & FileAttributes.Directory) != 0;
+                    }
+                    catch (DirectoryNotFoundException) { break; }
+                    catch (FileNotFoundException) { continue; }
                 }
-            }
-
-            // Process remaining items in final batch
-            if (batch.Count > 0)
-            {
-                var cleaned = ProcessTempFileBatchAsync(batch, cutoffTime, cancellationToken);
-                totalCleaned += cleaned;
-                batch.Clear();
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to perform temp file cleanup in {Directory}. Processed {ProcessedCount} files, cleaned {CleanedCount}",
-                directory, totalProcessed, totalCleaned);
-        }
-    }
-
-    private IEnumerable<string> FindTempFilesAsync(string directory, string tempFilePrefix, CancellationToken cancellationToken)
-    {
-        var searchPattern = $"{tempFilePrefix}*";
-
-        foreach (var filePath in EnumerateFilesRecursivelyAsync(directory, searchPattern, cancellationToken))
-        {
-            yield return filePath;
-        }
-    }
-
-    private IEnumerable<string> EnumerateFilesRecursivelyAsync(string directory, string searchPattern, CancellationToken cancellationToken)
-    {
-        if (cancellationToken.IsCancellationRequested)
-            yield break;
-
-        var files = DirectoryEnumeration.Files(directory, searchPattern);
-        var directories = DirectoryEnumeration.Directories(directory);
-
-        // Yield files in current directory
-        foreach (var file in files)
-        {
-            if (cancellationToken.IsCancellationRequested)
-                yield break;
-
-            yield return file;
-        }
-
-        // Recursively process subdirectories
-        foreach (var subDirectory in directories)
-        {
-            if (cancellationToken.IsCancellationRequested)
-                yield break;
-
-            foreach (var file in EnumerateFilesRecursivelyAsync(subDirectory, searchPattern, cancellationToken))
-            {
-                yield return file;
+                // Descend immediately without retaining siblings. Parent enumerators form an
+                // O(depth) stack; the admission lease is released before descent or processing.
+                if (isDirectory)
+                {
+                    await foreach (var file in EnumerateFilesRecursivelyAsync(entry.FullName, searchPattern, cancellationToken))
+                        yield return file;
+                }
+                else if (FileSystemName.MatchesSimpleExpression(searchPattern, entry.Name, OperatingSystem.IsWindows()))
+                    yield return entry.FullName;
             }
         }
     }
@@ -201,8 +199,7 @@ public class TempFileCleanupService : BackgroundService
 
         foreach (var filePath in batch)
         {
-            if (cancellationToken.IsCancellationRequested)
-                break;
+            cancellationToken.ThrowIfCancellationRequested();
 
             try
             {

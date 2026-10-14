@@ -2,6 +2,7 @@ using System.Text;
 using System.Xml;
 using System.Xml.Serialization;
 using Lamina.Core.Models;
+using Lamina.Storage.Core;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Lamina.WebApi.ActionResults;
@@ -56,8 +57,12 @@ public class S3HeartbeatedXmlResult : IActionResult
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _logger?.LogError(ex, "Multipart completion failed; returning InternalError (HTTP 200 only if heartbeat was sent)");
-                payload = new HeartbeatedXmlPayload(BuildInternalError(context.HttpContext), FallbackStatusCode: 500);
+                var overloaded = ex is StorageOverloadedException;
+                if (overloaded)
+                    _logger?.LogWarning("Multipart completion storage admission rejected; returning SlowDown (HTTP 200 only if heartbeat was sent)");
+                else
+                    _logger?.LogError(ex, "Multipart completion failed; returning InternalError (HTTP 200 only if heartbeat was sent)");
+                payload = new HeartbeatedXmlPayload(BuildError(context.HttpContext, overloaded), FallbackStatusCode: overloaded ? 503 : 500);
             }
             finally
             {
@@ -82,6 +87,8 @@ public class S3HeartbeatedXmlResult : IActionResult
         if (!_xmlHeaderWritten && payload.FallbackStatusCode != 200)
         {
             response.StatusCode = payload.FallbackStatusCode;
+            if (payload.FallbackStatusCode == 503 && payload.Body is S3Error { Code: "SlowDown" })
+                response.Headers.RetryAfter = "1";
         }
 
         // Skip XML declaration during serialization if the heartbeat loop already wrote it
@@ -91,10 +98,10 @@ public class S3HeartbeatedXmlResult : IActionResult
         await SerializeXmlAsync(response.Body, payload.Body, omitXmlDeclaration: _xmlHeaderWritten, ct);
     }
 
-    private static S3Error BuildInternalError(HttpContext context) => new()
+    private static S3Error BuildError(HttpContext context, bool overloaded) => new()
     {
-        Code = "InternalError",
-        Message = "We encountered an internal error. Please try again.",
+        Code = overloaded ? "SlowDown" : "InternalError",
+        Message = overloaded ? "Please reduce your request rate." : "We encountered an internal error. Please try again.",
         Resource = context.Request.Path,
         RequestId = context.Items["S3RequestId"] as string ?? context.TraceIdentifier,
         HostId = context.TraceIdentifier

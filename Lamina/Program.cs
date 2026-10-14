@@ -23,9 +23,11 @@ using Lamina.WebApi.Middleware;
 using Lamina.WebApi.Services;
 using Lamina.WebApi.Streaming;
 using Lamina.WebApi.Streaming.Chunked;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using StackExchange.Redis;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -69,7 +71,7 @@ builder.Services.AddControllers(options =>
 builder.Services.AddOpenApi();
 
 // Add health checks
-builder.Services.AddHealthChecks();
+builder.Services.AddHealthChecks().AddCheck<StorageReadinessHealthCheck>("storage-admission", tags: ["ready"]);
 
 // Configure authentication
 builder.Services.Configure<AuthenticationSettings>(
@@ -138,6 +140,14 @@ builder.Services.AddOptions<IntegrityPersistenceSettings>()
 builder.Services.AddSingleton(provider => provider.GetRequiredService<IOptions<IntegrityPersistenceSettings>>().Value);
 builder.Services.AddSingleton<IntegrityPersistenceQueue>();
 builder.Services.AddHostedService<IntegrityPersistenceService>();
+builder.Services.AddOptions<IntegrityHashingSettings>()
+    .Bind(builder.Configuration.GetSection("IntegrityHashing"))
+    .Validate(settings => settings.MaxConcurrency > 0 && settings.QueueCapacity > 0
+        && (long)settings.MaxConcurrency + settings.QueueCapacity <= int.MaxValue,
+        "IntegrityHashing concurrency and queue capacity must be positive and their sum must fit in Int32.")
+    .ValidateOnStart();
+builder.Services.AddSingleton(provider => provider.GetRequiredService<IOptions<IntegrityHashingSettings>>().Value);
+builder.Services.AddSingleton<IntegrityHashCoordinator>();
 
 // Configure metadata caching
 builder.Services.Configure<MetadataCacheSettings>(
@@ -219,6 +229,13 @@ if (usesFilesystemData || usesFilesystemMetadata)
         .Validate(settings => settings.MaxConcurrency > 0, "FilesystemListingReads MaxConcurrency must be positive.")
         .ValidateOnStart();
     builder.Services.AddSingleton<FilesystemListingReadLimiter>();
+    builder.Services.AddOptions<FilesystemScanSettings>()
+        .Bind(builder.Configuration.GetSection("FilesystemScans"))
+        .Validate(settings => settings.MaxConcurrency > 0 && settings.QueueCapacity > 0
+            && settings.MaxBackgroundConcurrency > 0 && settings.MaxBackgroundConcurrency <= settings.MaxConcurrency,
+            "FilesystemScans limits must be positive; background concurrency cannot exceed total concurrency.")
+        .ValidateOnStart();
+    builder.Services.AddSingleton<FilesystemScanCoordinator>();
 }
 
 // Register data storage services
@@ -375,8 +392,16 @@ app.UseAuthorization();
 
 app.MapControllers();
 
-// Map health check endpoint (bypasses authentication)
-app.MapHealthChecks("/health").AllowAnonymous();
+// Liveness deliberately excludes storage checks: a slow mount must not cause restart loops.
+app.MapHealthChecks("/health", new HealthCheckOptions { Predicate = _ => false }).AllowAnonymous();
+app.MapHealthChecks("/health/ready", new HealthCheckOptions
+{
+    Predicate = check => check.Tags.Contains("ready"),
+    ResultStatusCodes =
+    {
+        [HealthStatus.Degraded] = StatusCodes.Status503ServiceUnavailable
+    }
+}).AllowAnonymous();
 
 app.Run();
 
