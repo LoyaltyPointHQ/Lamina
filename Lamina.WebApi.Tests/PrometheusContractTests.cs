@@ -46,6 +46,32 @@ public sealed class PrometheusContractTests
     }
 
     [Fact]
+    public async Task Listing_page_histograms_use_seconds_for_time_and_whole_entries_for_work()
+    {
+        using var export = new LaminaMetricRegistry();
+        using var source = new Meter("Lamina.Storage.Listing");
+        var latency = source.CreateHistogram<double>("listing.page.duration", "ms");
+        var entries = source.CreateHistogram<long>("listing.page.entries_scanned");
+        latency.Record(120_000, new("path", "fallback_budget"), new("outcome", "completed"), new("operation", "ListObjectsV2"));
+        entries.Record(4_000_000L, new("path", "fallback_budget"), new("operation", "ListObjectsV2"),
+            new("prefix", "not-a-public-label"));
+
+        var scrape = await ScrapeAsync(export);
+        var lines = scrape.Split('\n');
+        const string latencyLabels = "path=\"fallback_budget\",outcome=\"completed\",operation=\"ListObjectsV2\"";
+        const string entriesLabels = "path=\"fallback_budget\",operation=\"ListObjectsV2\"";
+
+        Assert.Contains($"lamina_listing_page_duration_seconds_sum{{{latencyLabels}}} 120", lines);
+        Assert.Contains($"lamina_listing_page_entries_scanned_sum{{{entriesLabels}}} 4000000", lines);
+        Assert.Contains($"lamina_listing_page_duration_seconds_bucket{{{latencyLabels},le=\"90\"}} 0", lines);
+        Assert.Contains($"lamina_listing_page_duration_seconds_bucket{{{latencyLabels},le=\"120\"}} 1", lines);
+        Assert.Contains($"lamina_listing_page_entries_scanned_bucket{{{entriesLabels},le=\"2500000\"}} 0", lines);
+        Assert.Contains($"lamina_listing_page_entries_scanned_bucket{{{entriesLabels},le=\"5000000\"}} 1", lines);
+        Assert.DoesNotContain("lamina_listing_page_entries_scanned_seconds", scrape);
+        Assert.DoesNotContain("not-a-public-label", scrape);
+    }
+
+    [Fact]
     public async Task Scrape_observes_live_gauges_without_triggering_storage()
     {
         using var export = new LaminaMetricRegistry();

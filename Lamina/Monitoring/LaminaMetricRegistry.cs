@@ -78,8 +78,10 @@ public sealed class LaminaMetricRegistry : IDisposable
                 var gauge = factory.CreateGauge(name + (instrument.Unit == "s" ? "_seconds" : ""), spec.Help, spec.Labels);
                 return new(spec.Labels, key => gauge.WithLabels(key.Values).Set, 1);
             case Histogram<double>:
-                var h = factory.CreateHistogram(name + "_seconds", spec.Help,
-                    new HistogramConfiguration { LabelNames = spec.Labels, Buckets = MetricCatalog.SecondsBuckets });
+            case Histogram<long>:
+                bool time = instrument.Unit is "s" or "ms";
+                var h = factory.CreateHistogram(time ? name + "_seconds" : name, spec.Help,
+                    new HistogramConfiguration { LabelNames = spec.Labels, Buckets = spec.Buckets ?? MetricCatalog.SecondsBuckets });
                 return new(spec.Labels, key => { var child = h.WithLabels(key.Values); return v => child.Observe(v); }, instrument.Unit == "ms" ? 0.001 : 1);
             default:
                 return null;

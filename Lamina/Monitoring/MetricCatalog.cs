@@ -4,13 +4,13 @@ namespace Lamina.Monitoring;
 
 // The export boundary: only named instruments and dimensions are public. Dimension
 // values come from bounded enums/constants at the measurement site, never S3 keys.
-internal sealed record MetricSpec(string Help, string[] Labels);
+internal sealed record MetricSpec(string Help, string[] Labels, double[]? Buckets = null);
 
 internal static class MetricCatalog
 {
-    internal static readonly FrozenDictionary<(string Meter, string Name), MetricSpec> Instruments = Build();
     internal static readonly double[] SecondsBuckets =
         [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 2.5, 5, 15, 30, 60, 300, 900, 3600, 14400, 43200];
+    internal static readonly FrozenDictionary<(string Meter, string Name), MetricSpec> Instruments = Build();
 
     private static FrozenDictionary<(string, string), MetricSpec> Build()
     {
@@ -49,6 +49,10 @@ internal static class MetricCatalog
         Add("listing.scan.wait", "Time spent queued for scan admission.");
         Add("listing.scan.duration", "Duration of the directory scan after admission.");
         Add("listing.scan.entries", "Entries inspected by directory scans.");
+        catalog.Add((meter, "listing.page.duration"), new("Wall time to prepare a LIST page in storage, excluding HTTP serialization and delivery.",
+            ["path", "outcome", "operation"], [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 2.5, 5, 15, 30, 60, 90, 120, 180, 300, 450, 600, 900, 1200, 1800, 2700, 3600, 14400, 43200]));
+        catalog.Add((meter, "listing.page.entries_scanned"), new("Filesystem entries inspected for a completed LIST page; shared scans are not charged to each waiter.",
+            ["path", "operation"], [0, 1, 10, 100, 1000, 10000, 100000, 250000, 500000, 1000000, 2500000, 5000000, 10000000]));
         Add("listing.index.hits", "Listing queries served by the in-memory index.");
         Add("listing.index.builds", "Index builds admitted.");
         Add("listing.index.fallbacks", "Listing index fallbacks.", "reason");

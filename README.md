@@ -233,6 +233,26 @@ Use these signals together, filtered by the same service/pod and time window:
 | Is the storage doing work without HTTP payload? | Look at `lamina_storage_io_active`, `lamina_storage_io_bytes_total`, `lamina_integrity_hash_bytes_total` and `lamina_integrity_refresh_total`. A metadata cache miss alone does not imply a full reread for hashing. |
 | Which resource is under pressure? | Compare scan/hash waiting and active workers with `lamina_storage_admission_limit`, lock waits/timeouts, I/O errors/retries, and `lamina_cleanup_duration_seconds`. For PUT compare pending request-body reads and read time, storage stream time and metadata commit. Durations can overlap; do not sum them. |
 
+For a LIST latency spike, compare storage page preparation p95 by execution path
+with its sample count and the mean number of filesystem entries inspected per page:
+
+```promql
+histogram_quantile(0.95, sum by (le, path) (rate(lamina_listing_page_duration_seconds_bucket{operation="ListObjectsV2",outcome="completed"}[10m])))
+sum by (path) (increase(lamina_listing_page_duration_seconds_count{operation="ListObjectsV2",outcome="completed"}[10m]))
+sum by (path) (rate(lamina_listing_page_entries_scanned_sum{operation="ListObjectsV2"}[10m])) / sum by (path) (rate(lamina_listing_page_entries_scanned_count{operation="ListObjectsV2"}[10m]))
+```
+
+`path` is a fixed classification, **not** an object path. An `index_hit` can
+still spend time reading metadata; a `shared_build` page can wait a long time
+with zero filesystem entries charged to it. `fallback_budget` and
+`fallback_build_saturation` distinguish memory pressure on the index from too
+many concurrent builds. Entry counts describe completed filesystem pages,
+not metadata reads or HTTP payloads. Compare with `lamina_listing_scan_wait_seconds`
+(queued acquisitions only) and `lamina_listing_scan_duration_seconds` (physical
+walk after admission). These populations differ: their p95s are not additive.
+Page duration excludes HTTP serialization/transfer and is separate from the
+existing end-to-end S3 histograms.
+
 Times are in seconds and payloads in bytes. Filesystem byte counters track logical
 data/part reads and writes (including kernel-assisted copies), not physical NAS
 traffic; metadata files are timed separately. Read/write stream busy time is
@@ -265,6 +285,14 @@ bounded budget (`IntegrityHashing`: `MaxConcurrency=4`, `QueueCapacity=64`);
 concurrent reads of the same observed version share hashing. Streaming uploads
 do not consume this reread budget. Exhausted admission returns S3 `503 SlowDown`
 with `Retry-After: 1`, rather than starting more storage work.
+
+On an uncached lexicographical page, the walker skips directory subtrees whose
+keys all precede the continuation cursor. A build that can still populate the
+shared index must cover the full index scope. If it loses its memory budget
+mid-scan, it continues with the requesting page's prefix and cursor instead of
+finishing the broader walk or starting a second one. This does not avoid reading
+the entries of a large flat directory, and cursor pruning does not apply to a
+first page or to directory-bucket hash ordering.
 
 PUT and Copy retain minimal integrity metadata even when user metadata is default.
 Missing or externally modified files still use data-first regeneration; a LIST

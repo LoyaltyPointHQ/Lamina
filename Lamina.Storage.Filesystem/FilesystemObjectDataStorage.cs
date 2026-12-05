@@ -555,7 +555,8 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        (ListingCandidates Page, bool HasSymlinks) Scan(ListingQuery scanQuery, ListingEntryObserver? observer, CancellationToken token)
+        (ListingCandidates Page, bool HasSymlinks) Scan(ListingQuery scanQuery, ListingEntryObserver? observer,
+            Func<bool>? isAbandoned, CancellationToken token)
         {
             var started = Stopwatch.GetTimestamp();
             var sharedPrefixScan = scanQuery.Prefix != query.Prefix;
@@ -567,7 +568,8 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
                 {
                     using var walker = new FilesystemListingWalker(Path.Combine(_dataDirectory, bucketName),
                         _inlineMetadataDirectoryName, _tempFilePrefix, scanQuery, selector, token, detectSymlinks: observer != null,
-                        rawObserver: sharedPrefixScan ? observer : null);
+                        rawObserver: sharedPrefixScan ? observer : null, pruneBeforeCursor: observer == null,
+                        fallback: isAbandoned == null ? null : (query, isAbandoned));
                     walker.Walk();
                     symlinks = walker.HasSymlinks;
                 }
@@ -578,16 +580,18 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
         if (_listingIndex == null)
         {
             using var admission = await _scans.AcquireAsync(cancellationToken);
-            return Scan(query, null, cancellationToken).Page;
+            var page = Scan(query, null, null, cancellationToken).Page;
+            page.Statistics.IndexOutcome = "fallback_disabled";
+            return page;
         }
         var prefix = query.Delimiter is null or "/" ? query.Prefix[..(query.Prefix.LastIndexOf('/') + 1)] : query.Prefix;
         var indexQuery = new ListingQuery(query.Order == ListingOrder.DirectoryHashV1 ? BucketType.Directory : BucketType.GeneralPurpose,
             prefix, query.Delimiter);
         return await _listingIndex.GetAsync(Path.Combine(_dataDirectory, bucketName), query,
-            (observer, token) => Scan(query, observer, token),
+            (observer, isAbandoned, token) => Scan(query, observer, isAbandoned, token),
             entry => entry.IsCommonPrefix ? Directory.Exists(GetDataPath(bucketName, entry.Name))
                 : File.Exists(GetDataPath(bucketName, entry.Name)), cancellationToken, indexQuery,
-            prefix == query.Prefix ? null : (observer, token) => Scan(indexQuery, observer, token));
+            prefix == query.Prefix ? null : (observer, isAbandoned, token) => Scan(indexQuery, observer, isAbandoned, token));
     }
 
     private bool HasIndexedDirectoryAlias(string dataPath)

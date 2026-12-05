@@ -1,48 +1,66 @@
 {
   "features": {
-    "ghcr.io/devcontainers/features/common-utils:2": {
-      "integrity": "sha256:e8876b1d2c6a0661f64966e4ca0433307c66394006ac379340923549f8d31a09",
-      "resolved": "ghcr.io/devcontainers/features/common-utils@sha256:3f63bbee7418dc940d9e5e7ab93ef3049acfe4dba3085b17ee45fe307fdba4e5",
-      "version": "2.7.0"
-    },
-    "ghcr.io/devcontainers/features/git:1": {
-      "integrity": "sha256:6b7e077c4182c53f733824262a0ef4982be5207b0b2b42ec34eea1efdfd0e668",
-      "resolved": "ghcr.io/devcontainers/features/git@sha256:fd75977de13a9979000e0e78baf949adb0ca71d2398995fa22e0a36d7e7e7fe2",
-      "version": "1.3.8"
-    },
-    "ghcr.io/devcontainers/features/node:1": {
-      "integrity": "sha256:fdb79b02336bfce18522defa1249d6880e0de5a185b4f25fe53d1a6bfb6f07ba",
-      "resolved": "ghcr.io/devcontainers/features/node@sha256:8c0de46939b61958041700ee89e3493f3b2e4131a06dc46b4d9423427d06e5f6",
-      "version": "1.7.1"
+    "registry.kolosowscy.pl/tomek/sandboxkit/chrome-devtools-mcp:1": {
+      "dependsOn": [
+        "registry.kolosowscy.pl/tomek/sandboxkit/node:1"
+      ],
+      "integrity": "sha256:a8769b429e8a13ee363116b7e10b93c938d1c3f995a6fa45c1518208449272f4",
+      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/chrome-devtools-mcp@sha256:bb8c8ed6f6fe1dba5f9cfc1d0a430024e597cd06f029b8954219bb572fa5f542",
+      "version": "1.0.7"
     },
     "registry.kolosowscy.pl/tomek/sandboxkit/codex:1": {
-      "integrity": "sha256:d3f2953e67d5ed7b9977cf7f5e5b24b6e7f0da9920a1350257719818e87861a9",
-      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/codex@sha256:f8d1339c340e5d002d46dacbd2c1e5b1e454712bd7d078b21dc871817895dfeb",
-      "version": "1.2.2"
+      "integrity": "sha256:a5afd1583611e0f98d34a046aec43e6b75062622655ed1db4b507e66e8237760",
+      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/codex@sha256:32e9437f1e3be44d23ae7ced27353c156ea4ed2d795fafe0f08ad06b6f7acfd1",
+      "version": "1.3.1"
+    },
+    "registry.kolosowscy.pl/tomek/sandboxkit/common-utils:1": {
+      "integrity": "sha256:7c2ca3c10373984352c04d7f3cdcf0b1eb7dc7101982be1fdde65d07b4c148fa",
+      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/common-utils@sha256:3f8633b0b7951a26e2d3034ff3aa8bae1d2df52a811ba4a675e9eaf7e48009d1",
+      "version": "1.1.0"
     },
     "registry.kolosowscy.pl/tomek/sandboxkit/dotnet:1": {
-      "integrity": "sha256:2469cac01b07b068a6b17fb512d1ca5d0b17bcb6298a2ce07a7a10e0abc4571b",
-      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/dotnet@sha256:cf822af6d9dde79adc3b89ae738861997d01cf6f76e9856c565baf3240b48398",
-      "version": "1.0.3"
+      "integrity": "sha256:76b6674a6971e6e2bd267733ced37c843fe3d2dd16488b17483447c2f3f1fdcb",
+      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/dotnet@sha256:02f118078ce516b6cfcfcfaf873f03b2499ee52d063187e90ddc716dc2aa6e2f",
+      "version": "1.2.1"
+    },
+    "registry.kolosowscy.pl/tomek/sandboxkit/git:1": {
+      "integrity": "sha256:c55850a451ff9d94bfd8d0795b48fa6aca79bcd41930e95a4e295ab051381be1",
+      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/git@sha256:93a2209fa07e4f7dbd5907afa73d1d17d893d441250cf1f8a815410c7c949579",
+      "version": "1.0.0"
+    },
+    "registry.kolosowscy.pl/tomek/sandboxkit/network-tools:1": {
+      "integrity": "sha256:27170d7aa5fec02a04d889f05cad506bb62bdb16722eaca393286357728d1c92",
+      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/network-tools@sha256:c2a6513450e16e6cff13b8400ecd70cfd4e03ed4a16e3adb7806ac279a1cb97d",
+      "version": "1.0.0"
+    },
+    "registry.kolosowscy.pl/tomek/sandboxkit/node:1": {
+      "integrity": "sha256:efe1aca9fb8edaa0708c3b782a01e6a2c3ee45dd6549c3470ca7af6270c47536",
+      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/node@sha256:10a8b571db938c10b7fe108e5f1553fd76a2cb7a2d61e5748527a8e827c87ea2",
+      "version": "1.0.0"
+    },
+    "registry.kolosowscy.pl/tomek/sandboxkit/oc:1": {
+      "integrity": "sha256:baa2c6a1915f560d018c477f6061f31d7f9d0fe44e0e5b33ff50ae7f0732e00d",
+      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/oc@sha256:45c44d20d3ab0fd64f4c1c02a15bd403d9a32da9511e893823340717f4e90e5c",
+      "version": "1.1.0"
     },
     "registry.kolosowscy.pl/tomek/sandboxkit/oh-my-codex:1": {
       "dependsOn": [
-        "ghcr.io/devcontainers/features/node:1",
-        "registry.kolosowscy.pl/tomek/sandboxkit/codex:1.2"
+        "registry.kolosowscy.pl/tomek/sandboxkit/codex:1",
+        "registry.kolosowscy.pl/tomek/sandboxkit/node:1"
       ],
-      "integrity": "sha256:5f072015e52f4e039f856cf328300afc453bafb65e2c31fa5f3f6a256f273364",
-      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/oh-my-codex@sha256:9a432238c5dbfe6047521d7ee54a68767f51d2acdf118dd478b53ba7aee6a6fa",
-      "version": "1.1.0"
+      "integrity": "sha256:3f7792b1b297a111aec5fbe18ef29eab3d2b5f3be3bce19475280a3865fe5eaf",
+      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/oh-my-codex@sha256:b6a1a986dca08677d493681f7c63510018a922a32a561b6a88dadc4f11e907e6",
+      "version": "1.2.0"
     },
     "registry.kolosowscy.pl/tomek/sandboxkit/podman:1": {
-      "integrity": "sha256:54c4d9f174f94cbb273319df87c94bcff453645e35d355a104c6852f9c5af350",
-      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/podman@sha256:33eefd581d15f0cf5a8f65e839464c88fe8b6878e00b4ed6bfa8487f4df6b5c0",
-      "version": "1.0.3"
+      "integrity": "sha256:bcd2de6a8b29d759f41f43942c093f43167c09523566e6aa664e8afb899484d2",
+      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/podman@sha256:fc05ae076e55d5f42c13d63aa37749b5348b61af49f5efb8772372ae7542d96f",
+      "version": "1.0.4"
     },
     "registry.kolosowscy.pl/tomek/sandboxkit/uv:1": {
-      "integrity": "sha256:928312dc8150686a06302abd3c52feca33980d46387f76ba89a3120d835a6d4a",
-      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/uv@sha256:e2e4dedc42bd0f26c11618b91a0d747e08125747cc8f4734bb2b37e73b860421",
-      "version": "1.0.3"
+      "integrity": "sha256:91914b217579fa2d47f38afe94649d284fc8584eb2622feb6a5568655f0f3a7c",
+      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/uv@sha256:099d9ce8942480d4bcd158abfa4d7e8f407da474179f1535b3c01517acd2d5b9",
+      "version": "1.0.4"
     }
   }
 }

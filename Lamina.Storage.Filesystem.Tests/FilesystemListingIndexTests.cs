@@ -43,6 +43,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
         release.SetResult();
         var results = await Task.WhenAll(reads);
         Assert.Equal(1, scans);
+        Assert.Equal(7, results.Sum(result => result.Statistics.ScannedEntries));
         for (var i = 1; i < results.Length; i++)
         {
             Assert.Equal(results[0].Entries, results[i].Entries);
@@ -51,7 +52,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
             Assert.NotSame(results[0].Statistics, results[i].Statistics);
         }
         results[0].Statistics.ScannedEntries = 99;
-        Assert.All(results.Skip(1), result => Assert.Equal(7, result.Statistics.ScannedEntries));
+        Assert.All(results.Skip(1), result => Assert.Equal(0, result.Statistics.ScannedEntries));
     }
 
     [Fact]
@@ -66,7 +67,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
             Interlocked.Increment(ref scans);
             entered.TrySetResult();
             release.Task.GetAwaiter().GetResult();
-            return (new ListingCandidates([new("a", false)], new()), true);
+            return (new ListingCandidates([new("a", false)], new() { ScannedEntries = 7 }), true);
         }
         var first = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), Scan, _ => true, CancellationToken.None);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -74,11 +75,13 @@ public sealed class FilesystemListingIndexTests : IDisposable
             after: new ListingPosition(ListingOrder.Lexicographical, "a")), (_, _) =>
         {
             Interlocked.Increment(ref scans);
-            return (new ListingCandidates([new("b", false)], new()), true);
+            return (new ListingCandidates([new("b", false)], new() { ScannedEntries = 3 }), true);
         }, _ => true, CancellationToken.None);
         release.SetResult();
         Assert.Equal("a", Assert.Single((await first).Entries).Name);
         Assert.Equal("b", Assert.Single((await next).Entries).Name);
+        Assert.Equal(7, (await first).Statistics.ScannedEntries);
+        Assert.Equal(3, (await next).Statistics.ScannedEntries);
         Assert.Equal(2, scans);
     }
 
@@ -97,7 +100,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
             observer?.Invoke("ya", false);
             entered.TrySetResult();
             release.Task.GetAwaiter().GetResult();
-            return (new ListingCandidates([], new()), false);
+            return (new ListingCandidates([], new() { ScannedEntries = 7 }), false);
         }
         var canonical = new ListingQuery(BucketType.GeneralPurpose);
         var first = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose, "x"), Scan,
@@ -114,6 +117,8 @@ public sealed class FilesystemListingIndexTests : IDisposable
         finally { release.SetResult(); }
         Assert.Equal("xa", Assert.Single((await first).Entries).Name);
         Assert.Equal("ya", Assert.Single((await second).Entries).Name);
+        Assert.Equal(7, (await first).Statistics.ScannedEntries);
+        Assert.Equal(0, (await second).Statistics.ScannedEntries);
     }
 
     [Fact]
@@ -137,7 +142,44 @@ public sealed class FilesystemListingIndexTests : IDisposable
         var storage = CreateStorage(sizeLimit: 1);
         var result = await storage.ListDataCandidatesAsync("bucket", new ListingQuery(BucketType.GeneralPurpose, "x", maxKeys: 1));
         Assert.Equal(new[] { "xa", "xb" }, result.Entries.Select(x => x.Name));
+        Assert.Equal("fallback_budget", result.Statistics.IndexOutcome);
         Assert.Equal(1, scans);
+    }
+
+    [Theory]
+    [InlineData("target")]
+    [InlineData("")]
+    public async Task OverBudget_PrunesAlreadyOpenSubtreeAndLaterSiblings(string prefix)
+    {
+        var bucket = Path.Combine(_root, "bucket");
+        for (var i = 0; i < 10; i++)
+        {
+            var other = Path.Combine(bucket, $"other{i:D2}");
+            Directory.CreateDirectory(other);
+            for (var j = 0; j < 30; j++)
+                File.WriteAllText(Path.Combine(other, $"object{j:D2}"), "");
+        }
+        var target = Path.Combine(bucket, "target");
+        Directory.CreateDirectory(target);
+        foreach (var name in new[] { "a", "b", "c", "d" })
+            File.WriteAllText(Path.Combine(target, name), "");
+
+        var query = new ListingQuery(BucketType.GeneralPurpose, prefix,
+            after: new ListingPosition(ListingOrder.Lexicographical, "target/a"), maxKeys: 2);
+        var fullBuild = await CreateStorage().ListDataCandidatesAsync("bucket", query);
+        var fallback = await CreateStorage(sizeLimit: 4096).ListDataCandidatesAsync("bucket", query);
+        var directScan = await CreateStorage(enabled: false).ListDataCandidatesAsync("bucket", query);
+
+        Assert.Equal("build", fullBuild.Statistics.IndexOutcome);
+        Assert.Equal("fallback_budget", fallback.Statistics.IndexOutcome);
+        Assert.Equal(new[] { "target/b", "target/c", "target/d" }, fallback.Entries.Select(x => x.Name));
+        Assert.Equal(directScan.Entries, fallback.Entries);
+        Assert.Equal(fullBuild.Entries, fallback.Entries);
+        // The four target files fit in the index, but no whole other directory does.
+        // Even if target is visited first, do not finish the open irrelevant directory.
+        Assert.Equal(315, fullBuild.Statistics.ScannedEntries);
+        Assert.InRange(fallback.Statistics.ScannedEntries, 16, 35);
+        Assert.Equal(15, directScan.Statistics.ScannedEntries);
     }
 
     [Fact]
@@ -174,6 +216,26 @@ public sealed class FilesystemListingIndexTests : IDisposable
         Assert.Equal(new[] { "b", "c" }, second.Entries.Select(x => x.Name));
         Assert.True(first.Statistics.ScannedEntries > 0);
         Assert.Equal(0, second.Statistics.ScannedEntries);
+    }
+
+    [Fact]
+    public async Task IndexBuildFromCursor_StillIncludesSubtreesBeforeCursor()
+    {
+        var bucket = Path.Combine(_root, "bucket");
+        Directory.CreateDirectory(Path.Combine(bucket, "a"));
+        Directory.CreateDirectory(Path.Combine(bucket, "b"));
+        File.WriteAllText(Path.Combine(bucket, "a", "one"), "");
+        File.WriteAllText(Path.Combine(bucket, "b", "two"), "");
+        var storage = CreateStorage();
+
+        var later = await storage.ListDataCandidatesAsync("bucket", new ListingQuery(BucketType.GeneralPurpose,
+            after: new ListingPosition(ListingOrder.Lexicographical, "b/one")));
+        var full = await storage.ListDataCandidatesAsync("bucket", new ListingQuery(BucketType.GeneralPurpose));
+
+        Assert.Equal("b/two", Assert.Single(later.Entries).Name);
+        Assert.Equal(4, later.Statistics.ScannedEntries);
+        Assert.Equal(new[] { "a/one", "b/two" }, full.Entries.Select(x => x.Name));
+        Assert.Equal(0, full.Statistics.ScannedEntries);
     }
 
     [Theory]

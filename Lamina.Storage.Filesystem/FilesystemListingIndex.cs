@@ -12,6 +12,9 @@ namespace Lamina.Storage.Filesystem;
 /// </summary>
 public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
 {
+    internal delegate (ListingCandidates Page, bool HasSymlinks) CandidateScan(
+        ListingEntryObserver? observer, Func<bool>? isAbandoned, CancellationToken cancellationToken);
+
     private static readonly Meter Meter = new("Lamina.Storage.Listing");
     private static readonly Counter<long> Hits = Meter.CreateCounter<long>("listing.index.hits");
     private static readonly Counter<long> Builds = Meter.CreateCounter<long>("listing.index.builds");
@@ -44,7 +47,7 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         public required long Started;
         public long Used;
         public long Bytes;
-        public bool Abandoned;
+        public volatile bool Abandoned;
         public string FallbackReason = "unretained_build";
         public long Revision;
         public Dictionary<string, ListingEntry>? Building = new(StringComparer.Ordinal);
@@ -73,10 +76,15 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
     /// An optional canonical scan observes names for indexQuery while returning the
     /// original query's bounded fallback page, avoiding a second scan on cache rejection.
     /// </summary>
-    public async Task<ListingCandidates> GetAsync(string bucket, ListingQuery query,
+    public Task<ListingCandidates> GetAsync(string bucket, ListingQuery query,
         Func<ListingEntryObserver?, CancellationToken, (ListingCandidates Page, bool HasSymlinks)> scan,
         Func<ListingEntry, bool> exists, CancellationToken cancellationToken, ListingQuery? indexQuery = null,
-        Func<ListingEntryObserver?, CancellationToken, (ListingCandidates Page, bool HasSymlinks)>? indexScan = null)
+        Func<ListingEntryObserver?, CancellationToken, (ListingCandidates Page, bool HasSymlinks)>? indexScan = null) =>
+        GetAsync(bucket, query, (observer, _, token) => scan(observer, token), exists, cancellationToken, indexQuery,
+            indexScan == null ? null : (observer, _, token) => indexScan(observer, token));
+
+    internal async Task<ListingCandidates> GetAsync(string bucket, ListingQuery query, CandidateScan scan,
+        Func<ListingEntry, bool> exists, CancellationToken cancellationToken, ListingQuery? indexQuery, CandidateScan? indexScan)
     {
         cancellationToken.ThrowIfCancellationRequested();
         _shutdown.Token.ThrowIfCancellationRequested();
@@ -109,7 +117,7 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
                     state = new State { Key = key, OwnerQuery = query, Exists = exists, Started = _clock.GetTimestamp(), Used = _clock.GetTimestamp(), Cancellation = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token) };
                     _states.Add(key, state);
                     if (!Reserve(state, 512 + bucket.Length * 2L + query.Prefix.Length * 2L + (query.Delimiter?.Length ?? 0) * 2L + (query.After?.Name.Length ?? 0) * 2L))
-                        Remove(state);
+                        Remove(state, "budget");
                     owner = true;
                     state.Task = Task.Run(() => BuildAsync(state, indexScan ?? scan));
                     _pending.Add(state.Task);
@@ -153,10 +161,10 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
                 return WithOutcome(Page(state.Entries, query, owner ? DetachStatistics(result.Fallback.Statistics) : new ListingStatistics()), owner ? "build" : "shared_build");
             }
         }
-        // Identical waiters reuse the one bounded page, but never share mutable result statistics.
+        // Identical waiters reuse the one bounded page without duplicating the owner's scan work.
         Fallbacks.Add(1, new KeyValuePair<string, object?>("reason", state.FallbackReason));
         return WithOutcome(SamePage(state.OwnerQuery, query)
-            ? Detach(result.Fallback)
+            ? Detach(result.Fallback, owner)
             : await ScanFallbackAsync(scan, cancellationToken), "fallback_" + state.FallbackReason);
     }
 
@@ -164,8 +172,8 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         left.Prefix == right.Prefix && left.Delimiter == right.Delimiter && left.Order == right.Order
         && left.After == right.After && left.MaxKeys == right.MaxKeys;
 
-    private static ListingCandidates Detach(ListingCandidates candidates) =>
-        new(candidates.Entries.ToArray(), DetachStatistics(candidates.Statistics));
+    private static ListingCandidates Detach(ListingCandidates candidates, bool ownsScan) =>
+        new(candidates.Entries.ToArray(), ownsScan ? DetachStatistics(candidates.Statistics) : new ListingStatistics());
 
     private static ListingStatistics DetachStatistics(ListingStatistics statistics) => new()
     {
@@ -183,17 +191,14 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         return candidates;
     }
 
-    private async Task<ListingCandidates> ScanFallbackAsync(
-        Func<ListingEntryObserver?, CancellationToken, (ListingCandidates Page, bool HasSymlinks)> scan,
-        CancellationToken cancellationToken)
+    private async Task<ListingCandidates> ScanFallbackAsync(CandidateScan scan, CancellationToken cancellationToken)
     {
         using var admission = await _scans.AcquireAsync(cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        return scan(null, cancellationToken).Page;
+        return scan(null, null, cancellationToken).Page;
     }
 
-    private async Task<BuildResult> BuildAsync(State state,
-        Func<ListingEntryObserver?, CancellationToken, (ListingCandidates Page, bool HasSymlinks)> scan)
+    private async Task<BuildResult> BuildAsync(State state, CandidateScan scan)
     {
         try
         {
@@ -203,6 +208,7 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             lock (_sync) state.Started = _clock.GetTimestamp();
             var result = scan((name, prefix) =>
             {
+                if (state.Abandoned) return;
                 lock (_sync)
                 {
                     if (state.Abandoned || state.Building!.GetAlternateLookup<ReadOnlySpan<char>>().ContainsKey(name)) return;
@@ -211,7 +217,7 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
                     var value = name.ToString();
                     state.Building.Add(value, new ListingEntry(value, prefix));
                 }
-            }, state.Cancellation.Token);
+            }, () => state.Abandoned, state.Cancellation.Token);
             // Probe changed names outside the global cache lock. If writers continue
             // racing, discard this acceleration rather than publish a stale generation.
             for (var attempt = 0; attempt < 3; attempt++)
@@ -272,7 +278,7 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
                 {
                     if (!state.Changes.Contains(key))
                     {
-                        if (!Reserve(state, Estimate(key.Length))) { Remove(state); continue; }
+                        if (!Reserve(state, Estimate(key.Length))) { Remove(state, "budget"); continue; }
                         state.Changes.Add(key);
                     }
                 }
@@ -318,7 +324,7 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             if (!exists) state.Building.Remove(projected.Name);
             else if (!state.Building.ContainsKey(projected.Name))
             {
-                if (!Reserve(state, Estimate(projected.Name.Length))) { Remove(state); return; }
+                if (!Reserve(state, Estimate(projected.Name.Length))) { Remove(state, "budget"); return; }
                 state.Building.Add(projected.Name, projected);
             }
             return;
@@ -328,7 +334,7 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         if (!exists && position >= 0) entries.RemoveAt(position);
         else if (exists && position < 0)
         {
-            if (!Reserve(state, Estimate(projected.Name.Length))) { Remove(state); return; }
+            if (!Reserve(state, Estimate(projected.Name.Length))) { Remove(state, "budget"); return; }
             entries.Insert(~position, projected);
         }
     }

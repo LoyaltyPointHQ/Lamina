@@ -52,6 +52,52 @@ public sealed class ListingRegressionTests : IDisposable
         Assert.Equal(1, result.Statistics.ExcludedSubtrees);
     }
 
+    [Fact]
+    public async Task LexicalCursor_SkipsStartingDirectoryEntirelyBeforeCursor()
+    {
+        File("old/a");
+        var result = await Filesystem().ListDataCandidatesAsync(Bucket,
+            new ListingQuery(BucketType.GeneralPurpose, "old/",
+                after: new ListingPosition(ListingOrder.Lexicographical, "z")));
+        Assert.Empty(result.Entries);
+        Assert.Equal(0, result.Statistics.ScannedEntries);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("--")]
+    public async Task LexicalCursor_SkipsOldSubtreesButKeepsLaterKeysAndProjectedPrefixes(string? delimiter)
+    {
+        var storage = Filesystem();
+        foreach (var prefix in new[] { "a", "\uE000" })
+            for (var i = 0; i < 50; i++) File($"{prefix}/x{i:D2}");
+        File("\U00010000/b");
+        File("\U00010000/c--name");
+        File("\U00010000/d");
+        File("\U00010001/a");
+
+        var query = new ListingQuery(BucketType.GeneralPurpose, delimiter: delimiter,
+            after: new ListingPosition(ListingOrder.Lexicographical, "\U00010000/a"), maxKeys: 1);
+        var actual = new List<string>();
+        var visited = new List<long>();
+        for (var i = 0; i < 4; i++)
+        {
+            var candidates = await storage.ListDataCandidatesAsync(Bucket, query);
+            var page = candidates.ToDataPage(query.MaxKeys);
+            actual.Add(Assert.Single(page.Keys.Concat(page.CommonPrefixes)));
+            visited.Add(candidates.Statistics.ScannedEntries);
+            Assert.Equal("fallback_disabled", candidates.Statistics.IndexOutcome);
+            Assert.Equal(i != 3, page.IsTruncated);
+            if (page.IsTruncated)
+                query = new ListingQuery(BucketType.GeneralPurpose, delimiter: delimiter,
+                    after: new ListingPosition(ListingOrder.Lexicographical, page.StartAfter!), maxKeys: 1);
+        }
+
+        Assert.Equal(new[] { "\U00010000/b", delimiter is null ? "\U00010000/c--name" : "\U00010000/c--",
+            "\U00010000/d", "\U00010001/a" }, actual);
+        Assert.All(visited, count => Assert.Equal(8, count)); // Only the four directory entries and four later files.
+    }
+
     private static async Task Store(IObjectDataStorage storage, params string[] keys)
     {
         foreach (var key in keys)

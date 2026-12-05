@@ -18,6 +18,8 @@ public class ObjectStorageFacade : IObjectStorageFacade
     private static readonly Counter<long> Refreshes = IntegrityMeter.CreateCounter<long>("integrity.refresh");
     private static readonly Meter ListingMeter = new("Lamina.Storage.Listing");
     private static readonly Histogram<double> ListingPhaseDuration = ListingMeter.CreateHistogram<double>("listing.phase.duration", "ms");
+    private static readonly Histogram<double> ListingPageDuration = ListingMeter.CreateHistogram<double>("listing.page.duration", "ms");
+    private static readonly Histogram<long> ListingPageEntriesScanned = ListingMeter.CreateHistogram<long>("listing.page.entries_scanned");
     private readonly IObjectDataStorage _dataStorage;
     private readonly IObjectMetadataStorage _metadataStorage;
     private readonly IBucketStorageFacade _bucketStorage;
@@ -267,53 +269,25 @@ public class ObjectStorageFacade : IObjectStorageFacade
 
     public async Task<StorageResult<ListObjectsResponse>> ListObjectsAsync(string bucketName, ListObjectsRequest? request = null, CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        var requestStarted = Stopwatch.GetTimestamp();
         request ??= new ListObjectsRequest();
-        if (request.MaxKeys < 0)
-            return StorageResult<ListObjectsResponse>.Error("InvalidArgument", "max-keys must not be negative.");
-
-        var bucket = await _bucketStorage.GetBucketAsync(bucketName, cancellationToken);
-        var bucketType = bucket?.Type ?? BucketType.GeneralPurpose;
-        var isDirectory = bucketType == BucketType.Directory;
         var isV2 = request.ListType == 2;
-        var validationError = ValidateDirectoryBucketListRequest(bucketType, request.Prefix, request.Delimiter);
-        if (validationError != null)
-            return StorageResult<ListObjectsResponse>.Error("InvalidArgument", validationError);
-
-        ListingPosition? after = null;
-        if (isDirectory)
-        {
-            if (!string.IsNullOrEmpty(request.StartAfter))
-                return StorageResult<ListObjectsResponse>.Error("InvalidArgument", "Directory buckets do not support start-after; use a continuation token.");
-            if (!string.IsNullOrEmpty(request.ContinuationToken)
-                && !DirectoryListingToken.TryDecode(request.ContinuationToken, bucketName, request.Prefix, request.Delimiter, out after))
-                return StorageResult<ListObjectsResponse>.Error("InvalidArgument", "Invalid Directory continuation token or query context. Restart listing without a token.");
-        }
-        else
-        {
-            var key = isV2
-                ? (!string.IsNullOrEmpty(request.ContinuationToken)
-                    ? ContinuationToken.Decode(request.ContinuationToken) ?? request.ContinuationToken
-                    : request.StartAfter)
-                : request.ContinuationToken;
-            if (!string.IsNullOrEmpty(key))
-                after = new ListingPosition(ListingOrder.Lexicographical, key);
-        }
-
-        var query = new ListingQuery(bucketType, request.Prefix, request.Delimiter, after, request.MaxKeys);
-        var response = new ListObjectsResponse
-        {
-            Prefix = request.Prefix,
-            Delimiter = request.Delimiter,
-            MaxKeys = query.MaxKeys
-        };
+        var operation = isV2 ? "ListObjectsV2" : "ListObjects";
+        ListingQuery? query = null;
+        ListObjectsResponse? response = null;
         var statistics = new ListingStatistics();
-        var started = Stopwatch.GetTimestamp();
+        var started = requestStarted;
         var scanElapsed = TimeSpan.Zero;
         var metadataElapsed = TimeSpan.Zero;
         long? metadataStarted = null;
         var versionRetries = 0;
         var outcome = "completed";
+        var path = "unresolved";
+        StorageResult<ListObjectsResponse> InvalidListArguments(string message)
+        {
+            outcome = "error";
+            return StorageResult<ListObjectsResponse>.Error("InvalidArgument", message);
+        }
         var phaseTimes = new Dictionary<string, TimeSpan>
         {
             ["stat"] = TimeSpan.Zero,
@@ -328,11 +302,54 @@ public class ObjectStorageFacade : IObjectStorageFacade
         }
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (request.MaxKeys < 0)
+                return InvalidListArguments("max-keys must not be negative.");
+
+            var bucket = await _bucketStorage.GetBucketAsync(bucketName, cancellationToken);
+            var bucketType = bucket?.Type ?? BucketType.GeneralPurpose;
+            var isDirectory = bucketType == BucketType.Directory;
+            var validationError = ValidateDirectoryBucketListRequest(bucketType, request.Prefix, request.Delimiter);
+            if (validationError != null)
+                return InvalidListArguments(validationError);
+
+            ListingPosition? after = null;
+            if (isDirectory)
+            {
+                if (!string.IsNullOrEmpty(request.StartAfter))
+                    return InvalidListArguments("Directory buckets do not support start-after; use a continuation token.");
+                if (!string.IsNullOrEmpty(request.ContinuationToken)
+                    && !DirectoryListingToken.TryDecode(request.ContinuationToken, bucketName, request.Prefix, request.Delimiter, out after))
+                    return InvalidListArguments("Invalid Directory continuation token or query context. Restart listing without a token.");
+            }
+            else
+            {
+                var key = isV2
+                    ? (!string.IsNullOrEmpty(request.ContinuationToken)
+                        ? ContinuationToken.Decode(request.ContinuationToken) ?? request.ContinuationToken
+                        : request.StartAfter)
+                    : request.ContinuationToken;
+                if (!string.IsNullOrEmpty(key))
+                    after = new ListingPosition(ListingOrder.Lexicographical, key);
+            }
+
+            query = new ListingQuery(bucketType, request.Prefix, request.Delimiter, after, request.MaxKeys);
+            response = new ListObjectsResponse
+            {
+                Prefix = request.Prefix,
+                Delimiter = request.Delimiter,
+                MaxKeys = query.MaxKeys
+            };
+            started = Stopwatch.GetTimestamp();
             if (query.MaxKeys == 0)
+            {
+                path = "not_used";
                 return StorageResult<ListObjectsResponse>.Success(response);
+            }
 
             var data = await _dataStorage.ListDataCandidatesAsync(bucketName, query, cancellationToken);
             statistics = data.Statistics;
+            path = ListingPath(statistics.IndexOutcome);
             var selector = new ListingPageSelector(query, statistics);
             foreach (var entry in data.Entries)
                 selector.ConsiderEntry(entry.Name, entry.IsCommonPrefix);
@@ -426,23 +443,46 @@ public class ObjectStorageFacade : IObjectStorageFacade
         }
         finally
         {
-            if (metadataStarted is { } phaseStarted)
-                metadataElapsed = Stopwatch.GetElapsedTime(phaseStarted);
-            else
-                scanElapsed = Stopwatch.GetElapsedTime(started);
-            phaseTimes["scan"] = scanElapsed;
-            foreach (var (phase, duration) in phaseTimes)
-                ListingPhaseDuration.Record(duration.TotalMilliseconds,
-                    new KeyValuePair<string, object?>("phase", phase), new KeyValuePair<string, object?>("outcome", outcome));
-            _logger.LogDebug(
-                "Object listing {Outcome}: bucket={Bucket} prefix={Prefix} delimiter={Delimiter} index={IndexOutcome} statMs={StatMs} metadataReadMs={MetadataReadMs} resolveMs={ResolveMs} order={Order} scanned={Scanned} excluded={Excluded} excludedSubtrees={ExcludedSubtrees} uploads={Uploads} peakCandidatesPerSelector={PeakCandidates} objects={Objects} prefixes={Prefixes} versionRetries={VersionRetries} scanMs={ScanMs} metadataMs={MetadataMs} totalMs={TotalMs}",
-                outcome, bucketName, query.Prefix, query.Delimiter, statistics.IndexOutcome,
-                phaseTimes["stat"].TotalMilliseconds, phaseTimes["metadata_read"].TotalMilliseconds, phaseTimes["resolve"].TotalMilliseconds,
-                query.Order, statistics.ScannedEntries, statistics.ExcludedEntries, statistics.ExcludedSubtrees,
-                statistics.MultipartUploads, statistics.PeakCandidates, response.Contents.Count, response.CommonPrefixes.Count, versionRetries,
-                scanElapsed.TotalMilliseconds, metadataElapsed.TotalMilliseconds, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            ListingPageDuration.Record(Stopwatch.GetElapsedTime(requestStarted).TotalMilliseconds,
+                new("path", path), new("outcome", outcome), new("operation", operation));
+            if (outcome == "completed" && path is not ("unresolved" or "not_used"))
+                ListingPageEntriesScanned.Record(statistics.ScannedEntries, new("path", path), new("operation", operation));
+
+            if (query != null && response != null)
+            {
+                if (metadataStarted is { } phaseStarted)
+                    metadataElapsed = Stopwatch.GetElapsedTime(phaseStarted);
+                else
+                    scanElapsed = Stopwatch.GetElapsedTime(started);
+                phaseTimes["scan"] = scanElapsed;
+                foreach (var (phase, duration) in phaseTimes)
+                    ListingPhaseDuration.Record(duration.TotalMilliseconds,
+                        new KeyValuePair<string, object?>("phase", phase), new KeyValuePair<string, object?>("outcome", outcome));
+                _logger.LogDebug(
+                    "Object listing {Outcome}: bucket={Bucket} prefix={Prefix} delimiter={Delimiter} index={IndexOutcome} statMs={StatMs} metadataReadMs={MetadataReadMs} resolveMs={ResolveMs} order={Order} scanned={Scanned} excluded={Excluded} excludedSubtrees={ExcludedSubtrees} uploads={Uploads} peakCandidatesPerSelector={PeakCandidates} objects={Objects} prefixes={Prefixes} versionRetries={VersionRetries} scanMs={ScanMs} metadataMs={MetadataMs} totalMs={TotalMs}",
+                    outcome, bucketName, query.Prefix, query.Delimiter, statistics.IndexOutcome,
+                    phaseTimes["stat"].TotalMilliseconds, phaseTimes["metadata_read"].TotalMilliseconds, phaseTimes["resolve"].TotalMilliseconds,
+                    query.Order, statistics.ScannedEntries, statistics.ExcludedEntries, statistics.ExcludedSubtrees,
+                    statistics.MultipartUploads, statistics.PeakCandidates, response.Contents.Count, response.CommonPrefixes.Count, versionRetries,
+                    scanElapsed.TotalMilliseconds, metadataElapsed.TotalMilliseconds, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            }
         }
     }
+
+    // Never use a backend-provided string as a metric label without normalizing it.
+    private static string ListingPath(string indexOutcome) => indexOutcome switch
+    {
+        "hit" => "index_hit",
+        "build" => "index_build",
+        "shared_build" => "shared_build",
+        "fallback_budget" => "fallback_budget",
+        "fallback_saturation" => "fallback_build_saturation",
+        "fallback_disabled" => "fallback_disabled",
+        "fallback_unretained_build" or "fallback_invalidated" or "fallback_symlink"
+            or "fallback_expired" or "fallback_mutation_race" => "fallback_other",
+        "not_used" => "not_used",
+        _ => "unresolved"
+    };
 
     public async Task<bool> ObjectExistsAsync(string bucketName, string key, CancellationToken cancellationToken = default)
     {

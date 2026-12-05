@@ -10,16 +10,20 @@ internal sealed class FilesystemListingWalker : IDisposable
     private readonly string _bucketPath;
     private readonly string _metadataDirectoryName;
     private readonly string _tempPrefix;
-    private readonly ListingQuery _query;
+    private ListingQuery _query;
     private readonly ListingPageSelector _selector;
     private readonly CancellationToken _cancellationToken;
     private readonly ArrayPool<char> _pool;
-    private readonly bool _detectSymlinks;
-    private readonly ListingEntryObserver? _rawObserver;
+    private bool _detectSymlinks;
+    private ListingEntryObserver? _rawObserver;
+    private string? _lexicographicalCursor;
+    private (ListingQuery Query, Func<bool> IsAbandoned)? _fallback;
     private char[] _keyBuffer;
 
     public FilesystemListingWalker(string bucketPath, string metadataDirectoryName, string tempPrefix,
-        ListingQuery query, ListingPageSelector selector, CancellationToken cancellationToken, ArrayPool<char>? pool = null, bool detectSymlinks = false, ListingEntryObserver? rawObserver = null)
+        ListingQuery query, ListingPageSelector selector, CancellationToken cancellationToken, ArrayPool<char>? pool = null,
+        bool detectSymlinks = false, ListingEntryObserver? rawObserver = null, bool pruneBeforeCursor = false,
+        (ListingQuery Query, Func<bool> IsAbandoned)? fallback = null)
     {
         _bucketPath = Path.GetFullPath(bucketPath);
         _metadataDirectoryName = metadataDirectoryName;
@@ -30,6 +34,9 @@ internal sealed class FilesystemListingWalker : IDisposable
         _pool = pool ?? ArrayPool<char>.Shared;
         _detectSymlinks = detectSymlinks;
         _rawObserver = rawObserver;
+        _fallback = fallback;
+        if (pruneBeforeCursor && query.Order == ListingOrder.Lexicographical)
+            _lexicographicalCursor = query.After?.Name;
         _keyBuffer = _pool.Rent(256);
     }
 
@@ -38,6 +45,7 @@ internal sealed class FilesystemListingWalker : IDisposable
     public void Walk()
     {
         _cancellationToken.ThrowIfCancellationRequested();
+        ContinueWithFallbackIfAbandoned();
         if (_query.CandidateLimit == 0)
             return;
 
@@ -52,6 +60,11 @@ internal sealed class FilesystemListingWalker : IDisposable
         if (!start.Equals(_bucketPath, pathComparison)
             && !start.StartsWith(Path.TrimEndingDirectorySeparator(_bucketPath) + Path.DirectorySeparatorChar, pathComparison))
             throw new InvalidOperationException("Invalid prefix to bucket");
+        if (!CanVisitSubtree(relativeStart))
+        {
+            _selector.Statistics.ExcludedSubtrees++;
+            return;
+        }
 
         // ResolveLinkTarget on the final directory does not reveal links in its
         // ancestors. A prefix may start below an aliased subtree.
@@ -70,6 +83,16 @@ internal sealed class FilesystemListingWalker : IDisposable
             while (stack.TryPeek(out var frame))
             {
                 _cancellationToken.ThrowIfCancellationRequested();
+                if (ContinueWithFallbackIfAbandoned())
+                {
+                    // The shared scan may already be deep inside an irrelevant branch.
+                    while (stack.TryPeek(out var open) && !CanVisitSubtree(open.Enumerator.KeyPrefix))
+                    {
+                        _selector.Statistics.ExcludedSubtrees++;
+                        Pop();
+                    }
+                    continue;
+                }
                 bool moved;
                 try
                 {
@@ -82,8 +105,7 @@ internal sealed class FilesystemListingWalker : IDisposable
                 }
                 if (!moved)
                 {
-                    stack.Pop().Enumerator.Dispose();
-                    ancestors.Remove(frame.PhysicalPath);
+                    Pop();
                     continue;
                 }
 
@@ -95,6 +117,13 @@ internal sealed class FilesystemListingWalker : IDisposable
         {
             while (stack.TryPop(out var frame))
                 frame.Enumerator.Dispose();
+        }
+
+        void Pop()
+        {
+            var frame = stack.Pop();
+            frame.Enumerator.Dispose();
+            ancestors.Remove(frame.PhysicalPath);
         }
 
         void Push(string logicalPath, string physicalPath)
@@ -126,6 +155,21 @@ internal sealed class FilesystemListingWalker : IDisposable
         }
     }
 
+    private bool ContinueWithFallbackIfAbandoned()
+    {
+        if (_fallback is not { } fallback || !fallback.IsAbandoned()) return false;
+
+        // The build will never be published. Keep the original page selector, but
+        // only search branches where it can still find a candidate.
+        _fallback = null;
+        _query = fallback.Query;
+        _detectSymlinks = false;
+        _rawObserver = null;
+        if (_query.Order == ListingOrder.Lexicographical)
+            _lexicographicalCursor = _query.After?.Name;
+        return true;
+    }
+
     private void Consider(string directoryPrefix, ReadOnlySpan<char> fileName, bool directory)
     {
         var length = directoryPrefix.Length + fileName.Length + (directory ? 1 : 0);
@@ -150,7 +194,7 @@ internal sealed class FilesystemListingWalker : IDisposable
 
     private sealed class EntryEnumerator : FileSystemEnumerator<string?>
     {
-        private readonly string _keyPrefix;
+        public string KeyPrefix { get; }
         private readonly FilesystemListingWalker _owner;
 
         public EntryEnumerator(string path, string keyPrefix, FilesystemListingWalker owner)
@@ -162,7 +206,7 @@ internal sealed class FilesystemListingWalker : IDisposable
                 ReturnSpecialDirectories = false
             })
         {
-            _keyPrefix = keyPrefix;
+            KeyPrefix = keyPrefix;
             _owner = owner;
         }
 
@@ -184,14 +228,13 @@ internal sealed class FilesystemListingWalker : IDisposable
         protected override string? TransformEntry(ref FileSystemEntry entry)
         {
             if (!entry.IsDirectory)
-                _owner.Consider(_keyPrefix, entry.FileName, false);
+                _owner.Consider(KeyPrefix, entry.FileName, false);
             else if (_owner._query.Delimiter == "/")
-                _owner.Consider(_keyPrefix, entry.FileName, true);
+                _owner.Consider(KeyPrefix, entry.FileName, true);
             else
             {
-                var childPrefix = _keyPrefix + entry.FileName.ToString() + "/";
-                if (!childPrefix.StartsWith(_owner._query.Prefix, StringComparison.Ordinal)
-                    && !_owner._query.Prefix.StartsWith(childPrefix, StringComparison.Ordinal))
+                var childPrefix = KeyPrefix + entry.FileName.ToString() + "/";
+                if (!_owner.CanVisitSubtree(childPrefix))
                 {
                     _owner._selector.Statistics.ExcludedSubtrees++;
                     return null;
@@ -201,4 +244,16 @@ internal sealed class FilesystemListingWalker : IDisposable
             return null;
         }
     }
+
+    private bool CanVisitSubtree(string prefix) =>
+        (prefix.StartsWith(_query.Prefix, StringComparison.Ordinal)
+            || _query.Prefix.StartsWith(prefix, StringComparison.Ordinal))
+        && !IsEntirelyBeforeCursor(prefix);
+
+    private bool IsEntirelyBeforeCursor(string prefix) =>
+        // If the cursor is within this subtree, a deeper name can still follow it.
+        // Otherwise the first differing scalar orders all descendants. A custom
+        // delimiter only shortens keys, so their projected prefixes also precede it.
+        _lexicographicalCursor is { } cursor && !cursor.StartsWith(prefix, StringComparison.Ordinal)
+            && ListingNameComparer.Compare(prefix.AsSpan(), cursor.AsSpan()) < 0;
 }
