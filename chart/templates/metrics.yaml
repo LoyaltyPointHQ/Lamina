@@ -1,0 +1,47 @@
+{{- if .Values.metrics.enabled }}
+{{- $port := int .Values.metrics.port }}
+{{- if or (lt $port 1) (gt $port 65535) }}
+{{- fail "metrics.port must be in the range 1..65535" }}
+{{- end }}
+{{- if eq $port (int .Values.service.targetPort) }}
+{{- fail "metrics.port must differ from service.targetPort" }}
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "lamina.metricsName" . }}
+  labels:
+    {{- include "lamina.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "lamina.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ $port }}
+      targetPort: metrics
+      protocol: TCP
+{{- if .Values.metrics.serviceMonitor.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "lamina.metricsName" . }}
+  labels:
+    {{- include "lamina.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "lamina.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: metrics
+  endpoints:
+    - port: metrics
+      scheme: http
+      path: /metrics
+      interval: {{ .Values.metrics.serviceMonitor.interval | quote }}
+      scrapeTimeout: {{ .Values.metrics.serviceMonitor.scrapeTimeout | quote }}
+{{- end }}
+{{- else if .Values.metrics.serviceMonitor.enabled }}
+{{- fail "metrics.serviceMonitor.enabled requires metrics.enabled" }}
+{{- end }}

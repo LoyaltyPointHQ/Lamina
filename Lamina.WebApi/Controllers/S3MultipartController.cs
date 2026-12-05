@@ -271,7 +271,7 @@ public class S3MultipartController : S3ControllerBase
         LogUploadRequestHeaders(_logger, "UploadPart", bucketName, key, ("Part", partNumber), ("UploadId", uploadId));
 
         // Check if this is an UploadPartCopy operation
-        if (Request.Headers.ContainsKey("x-amz-copy-source"))
+        if (S3RequestVariants.IsUploadPartCopy(Request.Headers))
         {
             return await HandleUploadPartCopy(bucketName, key, partNumber, uploadId, cancellationToken);
         }

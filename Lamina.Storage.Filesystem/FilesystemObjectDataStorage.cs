@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO.Pipelines;
 using Lamina.Core.Models;
 using Lamina.Storage.Core.Abstract;
+using Lamina.Storage.Core.Diagnostics;
 using Lamina.Storage.Core.Helpers;
 using Lamina.Storage.Core.Listing;
 using Lamina.Storage.Filesystem.Configuration;
@@ -61,7 +62,8 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
         var directory = Path.GetDirectoryName(GetDataPath(bucketName, key))!;
         await _networkHelper.EnsureDirectoryExistsAsync(directory, $"StoreObject-{bucketName}/{key}", cancellationToken);
         var path = Path.Combine(directory, $"{_tempFilePrefix}{Guid.NewGuid():N}");
-        var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true);
+        var stream = StorageMetrics.ObserveIo("open_write", () => ObservedFileStream.Wrap(
+            new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true), "write"));
         void Cleanup() => File.Delete(path);
         return new StagedDataWrite(stream, size =>
         {
@@ -76,7 +78,12 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
         cancellationToken.ThrowIfCancellationRequested();
         if (FilesystemStorageHelper.IsKeyForbidden(key, _tempFilePrefix, _metadataMode, _inlineMetadataDirectoryName))
             return Task.FromResult<Stream?>(null);
-        try { return Task.FromResult<Stream?>(new FileStream(GetDataPath(bucketName, key), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 81920, true)); }
+        try
+        {
+            return Task.FromResult<Stream?>(StorageMetrics.ObserveIo("open_read", () => ObservedFileStream.Wrap(
+                new FileStream(GetDataPath(bucketName, key), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 81920, true), "read"),
+                error => error is FileNotFoundException or DirectoryNotFoundException));
+        }
         catch (FileNotFoundException) { return Task.FromResult<Stream?>(null); }
         catch (DirectoryNotFoundException) { return Task.FromResult<Stream?>(null); }
     }
@@ -84,7 +91,8 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
     public Task<Stream> OpenPreparedReadAsync(PreparedData preparedData, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult<Stream>(new FileStream(preparedData.Tag!, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, true));
+        return Task.FromResult<Stream>(StorageMetrics.ObserveIo("open_read", () => ObservedFileStream.Wrap(
+            new FileStream(preparedData.Tag!, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, true), "read")));
     }
 
     public async Task CommitPreparedDataAsync(PreparedData preparedData, CancellationToken cancellationToken = default)
@@ -95,7 +103,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
 
         var dataPath = GetDataPath(preparedData.BucketName, preparedData.Key);
         var aliasesDirectory = HasIndexedDirectoryAlias(dataPath);
-        await _networkHelper.AtomicMoveAsync(tempPath, dataPath, overwrite: true);
+        await StorageMetrics.ObserveIoAsync("commit_data", () => _networkHelper.AtomicMoveAsync(tempPath, dataPath, overwrite: true));
         NotifyListingChange(preparedData.BucketName, preparedData.Key, aliasesDirectory);
     }
 
@@ -128,7 +136,8 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
             try
             {
                 {
-                    await using var fileStream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096, useAsync: true);
+                    await using var fileStream = StorageMetrics.ObserveIo("open_write", () => ObservedFileStream.Wrap(
+                        new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096, useAsync: true), "write"));
 
                     foreach (var reader in readers)
                     {
@@ -247,41 +256,53 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
     /// </summary>
     private async Task<long> AppendPartAsync(string partPath, SafeFileHandle dstHandle, long dstOffset, CancellationToken cancellationToken)
     {
-        using var srcHandle = File.OpenHandle(partPath, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous);
-        var length = RandomAccess.GetLength(srcHandle);
-        if (length == 0)
-        {
-            return 0;
-        }
-
-        if (_zeroCopyHelper.IsSupported && _zeroCopyHelper.TryCopyFileRange(srcHandle, dstHandle, length, cancellationToken))
-        {
-            return length;
-        }
-
-        // Fallback: buffered userspace copy via RandomAccess at explicit offsets - no pipes, no
-        // background tasks, same single-pass semantics as copy_file_range from the caller's view.
-        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(81920);
+        using var sample = StorageMetrics.StartIo("copy");
         try
         {
-            long copied = 0;
-            long srcOffset = 0;
+            using var srcHandle = File.OpenHandle(partPath, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous);
+            return await CopyFileDataAsync(srcHandle, dstHandle, dstOffset, cancellationToken);
+        }
+        catch (Exception exception) { sample.Fail(exception); throw; }
+    }
+
+    private async Task<long> CopyFileDataAsync(SafeFileHandle srcHandle, SafeFileHandle dstHandle, long dstOffset, CancellationToken cancellationToken)
+    {
+        var length = RandomAccess.GetLength(srcHandle);
+        if (length == 0) return 0;
+
+        if (_zeroCopyHelper.IsSupported && _zeroCopyHelper.TryCopyFileRange(srcHandle, dstHandle, length, cancellationToken))
+            return length;
+
+        var buffer = ArrayPool<byte>.Shared.Rent(81920);
+        long copied = 0;
+        long pendingReads = 0;
+        long pendingWrites = 0;
+        try
+        {
             while (copied < length)
             {
-                var read = await RandomAccess.ReadAsync(srcHandle, buffer.AsMemory(), srcOffset, cancellationToken);
+                var read = await RandomAccess.ReadAsync(srcHandle, buffer.AsMemory(), copied, cancellationToken);
                 if (read == 0)
-                {
-                    throw new IOException($"Unexpected EOF reading part {partPath} at offset {srcOffset}");
-                }
+                    throw new IOException($"Unexpected EOF at offset {copied} while copying object data.");
+                pendingReads += read;
                 await RandomAccess.WriteAsync(dstHandle, buffer.AsMemory(0, read), dstOffset + copied, cancellationToken);
+                pendingWrites += read;
                 copied += read;
-                srcOffset += read;
+                if (pendingWrites >= 1024 * 1024) PublishBytes();
             }
             return copied;
         }
         finally
         {
-            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+            PublishBytes();
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+
+        void PublishBytes()
+        {
+            StorageMetrics.CountBytes("read", pendingReads);
+            StorageMetrics.CountBytes("write", pendingWrites);
+            pendingReads = pendingWrites = 0;
         }
     }
 
@@ -313,36 +334,13 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
         var tempPath = Path.Combine(destDir, $"{_tempFilePrefix}{Guid.NewGuid():N}");
         try
         {
-            await _networkHelper.ExecuteWithRetryAsync(async () =>
+            await _networkHelper.ExecuteWithRetryAsync(() =>
+                StorageMetrics.ObserveIoAsync("copy", async () =>
                 {
                     using var srcHandle = File.OpenHandle(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous);
                     using var dstHandle = File.OpenHandle(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, FileOptions.Asynchronous);
-                    var length = RandomAccess.GetLength(srcHandle);
-
-                    if (_zeroCopyHelper.IsSupported && _zeroCopyHelper.TryCopyFileRange(srcHandle, dstHandle, length, cancellationToken))
-                    {
-                        return true;
-                    }
-
-                    var buffer = ArrayPool<byte>.Shared.Rent(81920);
-                    try
-                    {
-                        long copied = 0;
-                        while (copied < length)
-                        {
-                            var read = await RandomAccess.ReadAsync(srcHandle, buffer.AsMemory(), copied, cancellationToken);
-                            if (read == 0)
-                                throw new IOException($"Unexpected EOF reading {sourcePath} at offset {copied}");
-                            await RandomAccess.WriteAsync(dstHandle, buffer.AsMemory(0, read), copied, cancellationToken);
-                            copied += read;
-                        }
-                    }
-                    finally
-                    {
-                        ArrayPool<byte>.Shared.Return(buffer);
-                    }
-                    return true;
-                },
+                    return await CopyFileDataAsync(srcHandle, dstHandle, 0, cancellationToken);
+                }),
                 "CopyFile", cancellationToken);
 
             var fileInfo = new FileInfo(tempPath);
@@ -396,7 +394,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
             return false;
         }
 
-        await using var fileStream = File.OpenRead(dataPath);
+        await using var fileStream = StorageMetrics.ObserveIo("open_read", () => ObservedFileStream.Wrap(File.OpenRead(dataPath), "read"));
         if (fileStream.Length == 0 && byteRangeStart is null && byteRangeEnd is null)
         {
             await writer.CompleteAsync();
@@ -530,10 +528,8 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
             return Task.FromResult<(long size, DateTime lastModified)?>(null);
         }
 
-        var fileInfo = new FileInfo(GetDataPath(bucketName, key));
-        if (!fileInfo.Exists)
-            return Task.FromResult<(long size, DateTime lastModified)?>(null);
-        return Task.FromResult<(long size, DateTime lastModified)?>((fileInfo.Length, fileInfo.LastWriteTimeUtc));
+        return Task.FromResult<(long size, DateTime lastModified)?>(
+            FilesystemStorageHelper.StatFile(GetDataPath(bucketName, key), "stat"));
     }
 
 

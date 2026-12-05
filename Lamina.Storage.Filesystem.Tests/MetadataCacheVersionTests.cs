@@ -55,6 +55,35 @@ public class MetadataCacheVersionTests : IDisposable
         Assert.Equal("new", (await storage.GetMetadataAsync("bucket", "key"))!.Metadata.Tags["version"]);
     }
 
+    [Fact]
+    public async Task MetadataMetricsDistinguishMissHitAndStale()
+    {
+        var storage = CreateStorage(MetadataStorageMode.Inline);
+        Assert.NotNull(await SeedAsync(storage));
+        using var activity = new System.Diagnostics.Activity("lamina-cache-metrics-test").Start();
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        var outcomes = new List<string>();
+        listener.InstrumentPublished = (instrument, subscribed) =>
+        {
+            if (instrument.Meter.Name == "Lamina.Storage.Operations" && instrument.Name == "storage.metadata.cache")
+                subscribed.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) =>
+        {
+            if (System.Diagnostics.Activity.Current?.Id == activity.Id && tags.Length == 1
+                && tags[0].Key == "outcome" && tags[0].Value is string outcome) outcomes.Add(outcome);
+        });
+        listener.Start();
+
+        Assert.NotNull(await storage.GetMetadataAsync("bucket", "key"));
+        Assert.NotNull(await storage.GetMetadataAsync("bucket", "key"));
+        var sidecar = Path.Combine(_root, "data", "bucket", ".lamina-meta", "key.json");
+        File.SetLastWriteTimeUtc(sidecar, File.GetLastWriteTimeUtc(sidecar).AddMinutes(1));
+        Assert.NotNull(await storage.GetMetadataAsync("bucket", "key"));
+
+        Assert.Equal(new[] { "miss", "hit", "stale" }, outcomes);
+    }
+
     private static Task<S3Object?> SeedAsync(IObjectMetadataStorage storage) => storage.StoreMetadataAsync("bucket", "key", "etag", 4,
         new PutObjectRequest { Key = "key", Tags = new() { ["version"] = "old" } }, lastModified: DateTime.UtcNow);
 

@@ -21,6 +21,10 @@ Create a default fully qualified app name.
 {{- end }}
 {{- end }}
 
+{{- define "lamina.metricsName" -}}
+{{- printf "%s-metrics" (include "lamina.fullname" . | trunc 55 | trimSuffix "-") -}}
+{{- end }}
+
 {{/*
 Create chart name and version as used by the chart label.
 */}}

@@ -37,6 +37,11 @@ spec:
             - name: http
               containerPort: {{ .Values.service.targetPort }}
               protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ int .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
           {{- if .Values.livenessProbe.enabled }}
           livenessProbe:
             {{- omit .Values.livenessProbe "enabled" | toYaml | nindent 12 }}
@@ -52,6 +57,12 @@ spec:
               value: "http://+:{{ .Values.service.targetPort }}"
             - name: ASPNETCORE_ENVIRONMENT
               value: "Production"
+            {{- if .Values.metrics.enabled }}
+            - name: Metrics__Enabled
+              value: "true"
+            - name: Metrics__Port
+              value: {{ int .Values.metrics.port | quote }}
+            {{- end }}
             {{- $defaultSecretName := .Values.secrets.existingSecret | default (printf "%s-secrets" (include "lamina.fullname" .)) }}
             {{- /* Mount authentication credentials per-user; each field can be either an inline string
                    (backward-compatible; pulled from generated default secret) or an object

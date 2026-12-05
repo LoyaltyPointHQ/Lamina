@@ -3,6 +3,8 @@ using System.Xml;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using Lamina.Core.Models;
+using Lamina.Monitoring;
+using Lamina.Storage.Core.Diagnostics;
 using Lamina.Core.Streaming;
 using Lamina.Storage.Core;
 using Lamina.Storage.Core.Abstract;
@@ -310,6 +312,14 @@ builder.Services.AddScoped<IBucketStorageFacade, BucketStorageFacade>();
 builder.Services.AddScoped<IObjectStorageFacade, ObjectStorageFacade>();
 builder.Services.AddScoped<IMultipartUploadStorageFacade, MultipartUploadStorageFacade>();
 
+var metricsEnabled = builder.Configuration.GetValue("Metrics:Enabled", false);
+if (metricsEnabled)
+{
+    builder.Services.AddSingleton(TimeProvider.System);
+    builder.Services.AddSingleton<LaminaMetricRegistry>();
+    builder.Services.AddHostedService<MetricsEndpoint>();
+}
+
 // Register multipart upload cleanup service if enabled
 var cleanupEnabled = builder.Configuration.GetValue<bool>("MultipartUploadCleanup:Enabled", true);
 if (cleanupEnabled)
@@ -339,6 +349,18 @@ if (lifecycleExpirationEnabled)
 }
 
 var app = builder.Build();
+
+if (metricsEnabled)
+{
+    // Attach before startup storage work and before background workers start.
+    _ = app.Services.GetRequiredService<LaminaMetricRegistry>();
+    var scans = app.Services.GetRequiredService<IOptions<FilesystemScanSettings>>().Value;
+    var hashing = app.Services.GetRequiredService<IOptions<IntegrityHashingSettings>>().Value;
+    StorageMetrics.SetAdmissionLimits(usesFilesystemData || usesFilesystemMetadata ? scans.MaxConcurrency : 0,
+        usesFilesystemData || usesFilesystemMetadata ? scans.QueueCapacity : 0,
+        usesFilesystemData || usesFilesystemMetadata ? scans.MaxBackgroundConcurrency : 0,
+        hashing.MaxConcurrency, hashing.QueueCapacity);
+}
 
 var assembly = typeof(Program).Assembly;
 app.Logger.LogInformation("Starting Lamina {Version}, Git revision {GitRevision}, runtime {Runtime}",
@@ -380,6 +402,12 @@ using (var scope = app.Services.CreateScope())
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
+}
+
+if (metricsEnabled)
+{
+    app.UseRouting();
+    app.UseMiddleware<S3RequestMetricsMiddleware>();
 }
 
 // Add S3 response headers middleware (must be early in pipeline)

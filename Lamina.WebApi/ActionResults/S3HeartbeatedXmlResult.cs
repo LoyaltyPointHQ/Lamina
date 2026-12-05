@@ -3,6 +3,7 @@ using System.Xml;
 using System.Xml.Serialization;
 using Lamina.Core.Models;
 using Lamina.Storage.Core;
+using Lamina.WebApi.Middleware;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Lamina.WebApi.ActionResults;
@@ -96,6 +97,8 @@ public class S3HeartbeatedXmlResult : IActionResult
         // sendWhiteSpace pattern and keeps the response a single well-formed XML document
         // (whitespace between prolog and root element is legal XML 1.0 Misc*).
         await SerializeXmlAsync(response.Body, payload.Body, omitXmlDeclaration: _xmlHeaderWritten, ct);
+        if (payload.Body is S3Error && response.StatusCode is >= 200 and < 300)
+            S3ResponseOutcome.MarkLogicalError(context.HttpContext);
     }
 
     private static S3Error BuildError(HttpContext context, bool overloaded) => new()

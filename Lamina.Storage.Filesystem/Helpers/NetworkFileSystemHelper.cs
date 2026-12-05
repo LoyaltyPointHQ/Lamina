@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Lamina.Storage.Core.Diagnostics;
 using Lamina.Storage.Filesystem.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -44,6 +45,7 @@ public class NetworkFileSystemHelper
             // Logging on retry attempts
             OnRetry = args =>
             {
+                StorageMetrics.CountRetry(args.Outcome.Exception);
                 var attemptNumber = args.AttemptNumber + 1; // Polly uses 0-based attempt numbers
                 var totalAttempts = settings.RetryCount + 1;
 

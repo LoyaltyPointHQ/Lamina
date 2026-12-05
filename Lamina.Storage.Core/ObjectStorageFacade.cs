@@ -5,6 +5,7 @@ using System.Diagnostics.Metrics;
 using Lamina.Core.Models;
 using Lamina.Core.Streaming;
 using Lamina.Storage.Core.Abstract;
+using Lamina.Storage.Core.Diagnostics;
 using Lamina.Storage.Core.Helpers;
 using Lamina.Storage.Core.Listing;
 using Microsoft.Extensions.Logging;
@@ -410,6 +411,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
             }
             metadataElapsed = Stopwatch.GetElapsedTime(metadataStarted.Value);
             cancellationToken.ThrowIfCancellationRequested();
+            StorageMetrics.CountListing(response.Contents.Count, response.CommonPrefixes.Count);
             return StorageResult<ListObjectsResponse>.Success(response);
         }
         catch (OperationCanceledException)

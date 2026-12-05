@@ -1,5 +1,6 @@
 using Lamina.Core.Models;
 using Lamina.Storage.Core.Abstract;
+using Lamina.Storage.Core.Diagnostics;
 using Lamina.Storage.Core.Integrity;
 using Lamina.Storage.Sql.Context;
 using Lamina.Storage.Sql.Entities;
@@ -96,7 +97,7 @@ public class SqlObjectMetadataStorage : IObjectMetadataStorage, IBatchObjectMeta
             _context.Objects.Add(entity);
         }
 
-        await _context.SaveChangesAsync(cancellationToken);
+        await StorageMetrics.ObserveIoAsync("metadata_commit", () => _context.SaveChangesAsync(cancellationToken));
         return s3Object;
     }
 
@@ -104,8 +105,8 @@ public class SqlObjectMetadataStorage : IObjectMetadataStorage, IBatchObjectMeta
     {
         ArgumentException.ThrowIfNullOrEmpty(bucketName);
         ArgumentException.ThrowIfNullOrEmpty(key);
-        var entity = await _context.Objects.AsNoTracking()
-            .FirstOrDefaultAsync(o => o.BucketName == bucketName && o.Key == key, cancellationToken);
+        var entity = await StorageMetrics.ObserveIoAsync("metadata_read", () => _context.Objects.AsNoTracking()
+            .FirstOrDefaultAsync(o => o.BucketName == bucketName && o.Key == key, cancellationToken));
         return entity == null ? null : new ObjectMetadataSnapshot(entity.ToS3ObjectInfo(), entity.LastModified);
     }
 
@@ -121,7 +122,7 @@ public class SqlObjectMetadataStorage : IObjectMetadataStorage, IBatchObjectMeta
         entity.ChecksumCRC64NVME = checksums.GetValueOrDefault("CRC64NVME");
         entity.ChecksumSHA1 = checksums.GetValueOrDefault("SHA1");
         entity.ChecksumSHA256 = checksums.GetValueOrDefault("SHA256");
-        await _context.SaveChangesAsync(cancellationToken);
+        await StorageMetrics.ObserveIoAsync("metadata_commit", () => _context.SaveChangesAsync(cancellationToken));
         return true;
     }
 
@@ -150,7 +151,7 @@ public class SqlObjectMetadataStorage : IObjectMetadataStorage, IBatchObjectMeta
         entity.ChecksumCRC64NVME = write.Checksums.GetValueOrDefault("CRC64NVME");
         entity.ChecksumSHA1 = write.Checksums.GetValueOrDefault("SHA1");
         entity.ChecksumSHA256 = write.Checksums.GetValueOrDefault("SHA256");
-        await _context.SaveChangesAsync(cancellationToken);
+        await StorageMetrics.ObserveIoAsync("metadata_commit", () => _context.SaveChangesAsync(cancellationToken));
         return result;
     }
 
@@ -168,7 +169,7 @@ public class SqlObjectMetadataStorage : IObjectMetadataStorage, IBatchObjectMeta
         }
 
         _context.Objects.Remove(entity);
-        await _context.SaveChangesAsync(cancellationToken);
+        await StorageMetrics.ObserveIoAsync("metadata_commit", () => _context.SaveChangesAsync(cancellationToken));
         return true;
     }
 
@@ -237,7 +238,7 @@ public class SqlObjectMetadataStorage : IObjectMetadataStorage, IBatchObjectMeta
         }
 
         entity.Tags = tags;
-        await _context.SaveChangesAsync(cancellationToken);
+        await StorageMetrics.ObserveIoAsync("metadata_commit", () => _context.SaveChangesAsync(cancellationToken));
         return true;
     }
 
@@ -252,9 +253,9 @@ public class SqlObjectMetadataStorage : IObjectMetadataStorage, IBatchObjectMeta
         CancellationToken cancellationToken = default)
     {
         var keyList = keys.ToList();
-        var entities = await _context.Objects.AsNoTracking()
+        var entities = await StorageMetrics.ObserveIoAsync("metadata_read", () => _context.Objects.AsNoTracking()
             .Where(o => o.BucketName == bucketName && keyList.Contains(o.Key))
-            .ToListAsync(cancellationToken);
+            .ToListAsync(cancellationToken));
 
         var byKey = entities.ToDictionary(e => e.Key, e => (ObjectMetadataSnapshot?)new ObjectMetadataSnapshot(e.ToS3ObjectInfo(), e.LastModified));
         return keyList.ToDictionary(k => k, k => byKey.GetValueOrDefault(k));

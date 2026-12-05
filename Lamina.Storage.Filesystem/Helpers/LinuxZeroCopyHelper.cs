@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Lamina.Storage.Core.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
 
@@ -76,7 +77,7 @@ public class LinuxZeroCopyHelper
                     LogFallbackOnce(errno);
                     return false;
                 }
-                throw new IOException($"copy_file_range failed with errno {errno}");
+                throw new IOException($"copy_file_range failed with errno {errno}", errno);
             }
 
             if (ret == 0)
@@ -85,6 +86,9 @@ public class LinuxZeroCopyHelper
                 throw new IOException($"copy_file_range returned EOF with {remaining} bytes remaining");
             }
 
+            // Report the logical bytes handled by the kernel, even before a later retry/fallback.
+            StorageMetrics.CountBytes("read", ret);
+            StorageMetrics.CountBytes("write", ret);
             remaining -= ret;
         }
 

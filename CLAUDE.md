@@ -594,8 +594,12 @@ is independently opt-in. Example settings with both enabled:
   Debug logs correlate bucket/prefix/delimiter and index outcome with the S3 request
   scope; object names are not metric dimensions. Cleanup records cycle duration,
   outcome and processed/deleted items, and temp enumeration streams depth-first
-  without retaining all sibling directory names. Consume these .NET meters with
-  an external metrics listener/collector; no HTTP metrics exporter is installed.
+  without retaining all sibling directory names. These .NET meters can be consumed
+  by an external listener. To expose selected series together with S3 request and
+  storage I/O metrics for Prometheus, set `Metrics__Enabled=true`. The exporter
+  serves `/metrics` on a separate port (default 9464, set by `Metrics__Port`);
+  the S3 port still treats `/metrics` as a bucket. Restrict network access to the
+  monitoring port because it does not use S3 authentication.
 - `/health` is an authentication-free, storage-independent liveness endpoint.
   `/health/ready` checks whether scan/hash admission queues are saturated and
   returns 503 for degradation, without generating extra filesystem or Redis I/O.

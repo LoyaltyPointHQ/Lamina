@@ -1,6 +1,7 @@
 using System.IO.Pipelines;
 using Lamina.Core.Models;
 using Lamina.Storage.Core.Abstract;
+using Lamina.Storage.Core.Diagnostics;
 using Lamina.Storage.Core.Helpers;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
@@ -49,7 +50,8 @@ public class FilesystemMultipartUploadDataStorage : IMultipartUploadDataStorage,
         var directory = GetUploadDirectory(uploadId);
         await _networkHelper.EnsureDirectoryExistsAsync(directory, $"StorePart-{uploadId}/{partNumber}", cancellationToken);
         var path = Path.Combine(directory, $".lamina-tmp-{Guid.NewGuid():N}");
-        var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true);
+        var stream = StorageMetrics.ObserveIo("open_write", () => ObservedFileStream.Wrap(
+            new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true), "write"));
         void Cleanup() => File.Delete(path);
         return new StagedDataWrite(stream, size =>
         {
@@ -62,7 +64,8 @@ public class FilesystemMultipartUploadDataStorage : IMultipartUploadDataStorage,
     public async Task CommitPreparedPartAsync(string bucketName, string key, string uploadId, int partNumber, PreparedData preparedData, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        await _networkHelper.AtomicMoveAsync(preparedData.Tag!, GetPartPath(uploadId, partNumber), overwrite: true);
+        await StorageMetrics.ObserveIoAsync("commit_data", () =>
+            _networkHelper.AtomicMoveAsync(preparedData.Tag!, GetPartPath(uploadId, partNumber), overwrite: true));
     }
 
     public Task AbortPreparedPartAsync(PreparedData preparedData, CancellationToken cancellationToken = default)
@@ -79,7 +82,9 @@ public class FilesystemMultipartUploadDataStorage : IMultipartUploadDataStorage,
             foreach (var part in parts.OrderBy(p => p.PartNumber))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var stream = new FileStream(GetPartPath(uploadId, part.PartNumber), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 81920, true);
+                var stream = StorageMetrics.ObserveIo("open_read", () => ObservedFileStream.Wrap(
+                    new FileStream(GetPartPath(uploadId, part.PartNumber), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 81920, true), "read"),
+                    error => error is FileNotFoundException or DirectoryNotFoundException);
                 readers.Add(PipeReader.Create(stream));
             }
             return readers;

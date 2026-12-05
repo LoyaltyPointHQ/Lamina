@@ -214,6 +214,37 @@ Configure storage backend in `appsettings.json`:
 }
 ```
 
+#### Prometheus diagnostics
+
+Set `Metrics__Enabled=true` to serve a private Prometheus registry at
+`http://<pod>:9464/metrics` (override with `Metrics__Port`). Disabled by default.
+This is a **separate HTTP listener**, not a new S3 path. Restrict its network access
+to your monitoring system; it does not authenticate S3 requests. The [Helm chart](chart/README.md)
+can expose an internal metrics Service and ServiceMonitor. Scraping only observes
+process memory and does not probe data storage, acquire Redis locks, or enumerate buckets.
+
+Use these signals together, filtered by the same service/pod and time window:
+
+| Question | Evidence |
+| --- | --- |
+| Is the service idle, unreachable, or stuck? | Check Prometheus `up`, `rate(lamina_s3_requests_started_total[5m])`, then `lamina_s3_requests_active` and `lamina_s3_requests_oldest_seconds` by operation/phase. A missing target or a series never observed is **not** a measured zero. |
+| Is the client waiting for headers or transferring? | Compare `lamina_s3_response_start_seconds` with `lamina_s3_request_duration_seconds` and the rate of `lamina_s3_transfer_bytes_total`. The start metric measures server header commit, not network TTFB. Response bytes are accepted by the HTTP output pipeline, not proof of delivery. A 2xx may still have a `lamina_s3_stream_aborts_total` event. |
+| Why is LIST slow? | Compare `lamina_listing_scan_waiting`, `lamina_listing_scan_wait_seconds`, `lamina_listing_scan_duration_seconds`, index hits/builds/fallbacks, scanned entries vs `lamina_storage_list_returned_total`, and `lamina_listing_phase_duration_seconds`. A page with one object need not be cheap. |
+| Is the storage doing work without HTTP payload? | Look at `lamina_storage_io_active`, `lamina_storage_io_bytes_total`, `lamina_integrity_hash_bytes_total` and `lamina_integrity_refresh_total`. A metadata cache miss alone does not imply a full reread for hashing. |
+| Which resource is under pressure? | Compare scan/hash waiting and active workers with `lamina_storage_admission_limit`, lock waits/timeouts, I/O errors/retries, and `lamina_cleanup_duration_seconds`. For PUT compare pending request-body reads and read time, storage stream time and metadata commit. Durations can overlap; do not sum them. |
+
+Times are in seconds and payloads in bytes. Filesystem byte counters track logical
+data/part reads and writes (including kernel-assisted copies), not physical NAS
+traffic; metadata files are timed separately. Read/write stream busy time is
+reported when the stream closes; use the in-flight gauges while it remains open.
+For completed requests, read `outcome` together with `status_class`: a delivered
+4xx or 5xx response can have `outcome="completed"`. A request-body timeout raised
+by Kestrel (408) and propagated to the metrics middleware is counted as `timeout`.
+Counters reset on restart. Quantiles describe finished observations only: inspect
+their count and active request ages for low-volume or stalled operations. Use
+platform PVC metrics for capacity when available. Metric labels never include
+bucket names, paths, tenants, digests, request IDs, credentials or exception text.
+
 #### Listing Performance
 
 For filesystem listing acceleration (enabled by default), see

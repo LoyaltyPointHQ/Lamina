@@ -65,6 +65,15 @@ service:
   targetPort: 8080
   annotations: {}
 
+# Prometheus metrics use a separate listener and internal Service.
+metrics:
+  enabled: false
+  port: 9464
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 5s
+
 # Ingress configuration (Kubernetes)
 ingress:
   enabled: false  # auto, true, or false (auto = true on k8s, false on openshift)

@@ -1,9 +1,24 @@
+using Lamina.Storage.Core.Diagnostics;
 using Lamina.Storage.Filesystem.Configuration;
 
 namespace Lamina.Storage.Filesystem;
 
 public static class FilesystemStorageHelper
 {
+    internal static (long Size, DateTime LastModified)? StatFile(string path, string operation) =>
+        StorageMetrics.ObserveIo<(long, DateTime)?>(operation, () =>
+        {
+            try
+            {
+                var file = new FileInfo(path);
+                // Length loads the stat snapshot, but unlike Exists it surfaces unexpected I/O errors.
+                // LastWriteTimeUtc then reads from the same cached snapshot.
+                return (file.Length, file.LastWriteTimeUtc);
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        });
+
     public static bool IsInternalListingSegment(ReadOnlySpan<char> name, string metadataDirectoryName, string tempPrefix) =>
         !name.IsEmpty && (name.Equals(".lamina-meta", StringComparison.Ordinal)
         || name.Equals(metadataDirectoryName, StringComparison.Ordinal)

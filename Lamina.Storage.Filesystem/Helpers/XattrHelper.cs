@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using Lamina.Storage.Core.Diagnostics;
 using Microsoft.Extensions.Logging;
 
 namespace Lamina.Storage.Filesystem.Helpers;
@@ -36,6 +37,7 @@ public class XattrHelper
     {
         if (!IsSupported)
         {
+            StorageMetrics.CountIoError("metadata_commit", new PlatformNotSupportedException());
             _logger.LogError("Extended attributes are not supported on this platform");
             return false;
         }
@@ -58,6 +60,7 @@ public class XattrHelper
             if (result != 0)
             {
                 var error = Marshal.GetLastPInvokeError();
+                StorageMetrics.CountIoError("metadata_commit", new IOException("setxattr failed.", error));
                 _logger.LogError("Failed to set extended attribute {AttributeName} on {FilePath}: errno {Error}",
                     attrName, filePath, error);
                 return false;
@@ -67,6 +70,7 @@ public class XattrHelper
         }
         catch (Exception ex)
         {
+            StorageMetrics.CountIoError("metadata_commit", ex);
             _logger.LogError(ex, "Exception setting extended attribute {AttributeName} on {FilePath}", name, filePath);
             return false;
         }
@@ -128,6 +132,7 @@ public class XattrHelper
     {
         if (!IsSupported)
         {
+            StorageMetrics.CountIoError("metadata_commit", new PlatformNotSupportedException());
             return false;
         }
 
@@ -141,6 +146,7 @@ public class XattrHelper
                 // ENODATA (61) means attribute doesn't exist, which we consider success
                 if (error != 61)
                 {
+                    StorageMetrics.CountIoError("metadata_commit", new IOException("removexattr failed.", error));
                     _logger.LogError("Failed to remove extended attribute {AttributeName} from {FilePath}: errno {Error}",
                         attrName, filePath, error);
                     return false;
@@ -151,6 +157,7 @@ public class XattrHelper
         }
         catch (Exception ex)
         {
+            StorageMetrics.CountIoError("metadata_commit", ex);
             _logger.LogError(ex, "Exception removing extended attribute {AttributeName} from {FilePath}", name, filePath);
             return false;
         }

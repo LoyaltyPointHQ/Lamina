@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Lamina.Storage.Core;
 using Lamina.Storage.Core.Configuration;
+using Lamina.Storage.Core.Diagnostics;
 using Lamina.Storage.Core.Integrity;
 using Medallion.Threading.Redis;
 using Microsoft.Extensions.Logging;
@@ -40,7 +41,9 @@ public sealed class RedisObjectPublicationLock : IObjectPublicationLock
                     TimeSpan.FromMilliseconds(_settings.MaxBusyWaitSleepTimeMs ?? 800));
         });
         var started = Stopwatch.GetTimestamp();
-        var handle = await distributed.TryAcquireWriteLockAsync(_settings.GetAcquisitionTimeout(), cancellationToken);
+        var handle = await StorageMetrics.ObserveLockAsync("publication", async () =>
+            await distributed.TryAcquireWriteLockAsync(_settings.GetAcquisitionTimeout(), cancellationToken),
+            error => error is RedisTimeoutException);
         if (handle == null)
         {
             _logger.LogWarning("Object publication lock unavailable: {LockKey}, wait {WaitMilliseconds} ms, configured timeout {TimeoutMilliseconds} ms",

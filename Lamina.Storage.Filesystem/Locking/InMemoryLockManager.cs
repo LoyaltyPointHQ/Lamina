@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Lamina.Storage.Core.Diagnostics;
 using Nito.AsyncEx;
 
 namespace Lamina.Storage.Filesystem.Locking;
@@ -39,21 +40,14 @@ public class InMemoryLockManager : IFileSystemLockManager
         var lockKey = GetNormalizedPath(filePath);
         using var lockInfo = AcquireLockInfo(lockKey);
 
-        using var readLock = await lockInfo.Lock.ReaderLockAsync(cancellationToken);
+        using var readLock = await StorageMetrics.ObserveLockAsync("metadata_read", async () => await lockInfo.Lock.ReaderLockAsync(cancellationToken));
 
-        string content;
-        try
+        var content = await StorageMetrics.ObserveIoAsync<string?>("metadata_read", async () =>
         {
-            content = await File.ReadAllTextAsync(filePath, cancellationToken);
-        }
-        catch (FileNotFoundException)
-        {
-            return default;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return default;
-        }
+            try { return await File.ReadAllTextAsync(filePath, cancellationToken); }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        });
         if (string.IsNullOrWhiteSpace(content))
         {
             return default;
@@ -66,28 +60,10 @@ public class InMemoryLockManager : IFileSystemLockManager
         var lockKey = GetNormalizedPath(filePath);
         using var lockInfo = AcquireLockInfo(lockKey);
 
-        using var writeLock = await lockInfo.Lock.WriterLockAsync(cancellationToken);
+        using var writeLock = await StorageMetrics.ObserveLockAsync("metadata_write", async () => await lockInfo.Lock.WriterLockAsync(cancellationToken));
         cancellationToken.ThrowIfCancellationRequested();
 
-        // Ensure directory exists
-        var directory = Path.GetDirectoryName(filePath);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        // Atomic write: write to temp file, then rename
-        var tempPath = Path.Combine(directory ?? ".", $".lamina-tmp-{Guid.NewGuid():N}");
-        try
-        {
-            await File.WriteAllTextAsync(tempPath, content, cancellationToken);
-            File.Move(tempPath, filePath, overwrite: true);
-        }
-        catch
-        {
-            try { File.Delete(tempPath); } catch { /* ignore cleanup errors */ }
-            throw;
-        }
+        await WriteAtomicAsync(filePath, content, cancellationToken);
     }
 
     public async Task<bool> UpdateFileAsync(string filePath, Func<string?, Task<string?>> transform, CancellationToken cancellationToken = default)
@@ -95,13 +71,13 @@ public class InMemoryLockManager : IFileSystemLockManager
         var lockKey = GetNormalizedPath(filePath);
         using var lockInfo = AcquireLockInfo(lockKey);
 
-        using var writeLock = await lockInfo.Lock.WriterLockAsync(cancellationToken);
+        using var writeLock = await StorageMetrics.ObserveLockAsync("metadata_write", async () => await lockInfo.Lock.WriterLockAsync(cancellationToken));
         cancellationToken.ThrowIfCancellationRequested();
 
         string? current = null;
         if (File.Exists(filePath))
         {
-            current = await File.ReadAllTextAsync(filePath, cancellationToken);
+            current = await StorageMetrics.ObserveIoAsync("metadata_read", () => File.ReadAllTextAsync(filePath, cancellationToken));
         }
 
         var updated = await transform(current);
@@ -110,23 +86,7 @@ public class InMemoryLockManager : IFileSystemLockManager
             return false;
         }
 
-        var directory = Path.GetDirectoryName(filePath);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        var tempPath = Path.Combine(directory ?? ".", $".lamina-tmp-{Guid.NewGuid():N}");
-        try
-        {
-            await File.WriteAllTextAsync(tempPath, updated, cancellationToken);
-            File.Move(tempPath, filePath, overwrite: true);
-        }
-        catch
-        {
-            try { File.Delete(tempPath); } catch { /* ignore cleanup errors */ }
-            throw;
-        }
+        await WriteAtomicAsync(filePath, updated, cancellationToken);
 
         return true;
     }
@@ -136,7 +96,7 @@ public class InMemoryLockManager : IFileSystemLockManager
         var lockKey = GetNormalizedPath(filePath);
         using var lockInfo = AcquireLockInfo(lockKey);
 
-        using var writeLock = await lockInfo.Lock.WriterLockAsync(cancellationToken);
+        using var writeLock = await StorageMetrics.ObserveLockAsync("metadata_write", async () => await lockInfo.Lock.WriterLockAsync(cancellationToken));
         cancellationToken.ThrowIfCancellationRequested();
 
         if (File.Exists(filePath))
@@ -147,6 +107,30 @@ public class InMemoryLockManager : IFileSystemLockManager
 
         return false;
     }
+
+    private static Task WriteAtomicAsync(string filePath, string content, CancellationToken cancellationToken) =>
+        StorageMetrics.ObserveIoAsync("metadata_commit", async () =>
+        {
+            // Ensure directory exists
+            var directory = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            // Atomic write: write to temp file, then rename
+            var tempPath = Path.Combine(directory ?? ".", $".lamina-tmp-{Guid.NewGuid():N}");
+            try
+            {
+                await File.WriteAllTextAsync(tempPath, content, cancellationToken);
+                File.Move(tempPath, filePath, overwrite: true);
+            }
+            catch
+            {
+                try { File.Delete(tempPath); } catch { /* ignore cleanup errors */ }
+                throw;
+            }
+        });
 
     private LockInfo AcquireLockInfo(string lockKey)
     {

@@ -40,7 +40,7 @@ public class S3ObjectsController : S3ControllerBase
     [S3Authorize(S3Operations.List, S3ResourceType.Object)]
     public async Task<IActionResult> ListObjects(
         string bucketName,
-        [FromQuery(Name = "list-type")] int? listType,
+        [FromQuery(Name = S3RequestVariants.ListTypeQuery)] int? listType,
         [FromQuery] string? prefix,
         [FromQuery] string? delimiter,
         [FromQuery(Name = "max-keys")] int? maxKeys,
@@ -60,7 +60,7 @@ public class S3ObjectsController : S3ControllerBase
         }
 
         // Determine API version: listType=2 means ListObjectsV2, otherwise ListObjects V1
-        var isV2 = listType == 2;
+        var isV2 = S3RequestVariants.IsListV2(listType);
 
         // Validate encoding-type parameter
         if (!string.IsNullOrEmpty(encodingType) && !encodingType.Equals("url", StringComparison.OrdinalIgnoreCase))
@@ -168,12 +168,10 @@ public class S3ObjectsController : S3ControllerBase
         CancellationToken cancellationToken = default
     )
     {
-        // Check if this is a copy operation (presence of x-amz-copy-source header)
-        if (Request.Headers.TryGetValue("x-amz-copy-source", out var copySourceHeader) &&
-            !string.IsNullOrEmpty(copySourceHeader.ToString()))
+        if (S3RequestVariants.GetCopyObjectSource(Request.Headers) is { } copySource)
         {
             // Handle CopyObject operation
-            return await HandleCopyObject(bucketName, key, copySourceHeader.ToString(), cancellationToken);
+            return await HandleCopyObject(bucketName, key, copySource, cancellationToken);
         }
 
         // Handle regular PutObject operation

@@ -3,6 +3,7 @@ using System.Text.Json;
 using Lamina.Core.Models;
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Configuration;
+using Lamina.Storage.Core.Diagnostics;
 using Lamina.Storage.Core.Integrity;
 using Lamina.Storage.Filesystem.Helpers;
 using Lamina.Storage.Filesystem.Locking;
@@ -180,12 +181,22 @@ public abstract class FilesystemJsonObjectMetadataStorageBase : IObjectMetadataS
     {
         cancellationToken.ThrowIfCancellationRequested();
         var path = GetMetadataPath(bucketName, key);
-        var file = new FileInfo(path);
-        if (!file.Exists) { InvalidateCache(bucketName, key); return null; }
-        if (_cache?.TryGetValue<CachedObjectInfo>(GetCacheKey(bucketName, key), out var cached) == true && cached != null
-            && file.LastWriteTimeUtc == cached.MetadataFileLastModified)
+        var file = FilesystemStorageHelper.StatFile(path, "metadata_stat");
+        if (file == null)
+        {
+            StorageMetrics.CountCache(_cache == null ? "disabled" : "miss");
+            InvalidateCache(bucketName, key);
+            return null;
+        }
+        CachedObjectInfo? cached = null;
+        if (_cache?.TryGetValue<CachedObjectInfo>(GetCacheKey(bucketName, key), out cached) == true && cached != null
+            && file.Value.LastModified == cached.MetadataFileLastModified)
+        {
+            StorageMetrics.CountCache("hit");
             return new ObjectMetadataSnapshot(ObjectMetadataSnapshot.CloneMetadata(cached.ObjectInfo),
                 cached.ObjectInfo.LastModified == default ? null : cached.ObjectInfo.LastModified);
+        }
+        StorageMetrics.CountCache(_cache == null ? "disabled" : cached == null ? "miss" : "stale");
         DateTime metadataFileLastModified = default;
         var metadata = await _lockManager.ReadFileAsync(path, content =>
         {

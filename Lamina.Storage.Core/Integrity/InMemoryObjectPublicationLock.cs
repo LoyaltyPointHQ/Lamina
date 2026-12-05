@@ -1,3 +1,5 @@
+using Lamina.Storage.Core.Diagnostics;
+
 namespace Lamina.Storage.Core.Integrity;
 
 /// <summary>Reference-counted logical object locks; idle entries are removed.</summary>
@@ -20,7 +22,14 @@ public sealed class InMemoryObjectPublicationLock : IObjectPublicationLock
             if (!_entries.TryGetValue(id, out entry!)) _entries.Add(id, entry = new());
             entry.References++;
         }
-        try { await entry.Semaphore.WaitAsync(cancellationToken); }
+        try
+        {
+            await StorageMetrics.ObserveLockAsync("publication", async () =>
+            {
+                await entry.Semaphore.WaitAsync(cancellationToken);
+                return true;
+            });
+        }
         catch { ReleaseReference(id, entry); throw; }
         return new Lease(this, id, entry);
     }

@@ -1,10 +1,10 @@
 using System.Globalization;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Xml.Linq;
-using Lamina.Storage.Core.Abstract;
-using Lamina.Storage.InMemory;
+using Lamina.Monitoring;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
@@ -14,11 +14,11 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace Lamina.WebApi.Tests.Controllers;
 
+[Collection("Prometheus contract")]
 public sealed class ChunkedTransferUploadIntegrationTests : IDisposable
 {
     private const string StreamingHash = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
     private static readonly XNamespace S3 = "http://s3.amazonaws.com/doc/2006-03-01/";
-    private readonly string _root = Path.Combine(Path.GetTempPath(), $"lamina-chunked-http-{Guid.NewGuid():N}");
     private readonly string _accessKey = Guid.NewGuid().ToString("N");
     private readonly string _secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
     private readonly WebApplicationFactory<global::Program> _factory;
@@ -26,21 +26,34 @@ public sealed class ChunkedTransferUploadIntegrationTests : IDisposable
 
     public ChunkedTransferUploadIntegrationTests()
     {
-        _factory = new WebApplicationFactory<global::Program>().WithWebHostBuilder(builder =>
+        _factory = CreateFactory(metricsEnabled: false);
+        _client = _factory.CreateClient();
+    }
+
+    private WebApplicationFactory<global::Program> CreateFactory(bool metricsEnabled)
+    {
+        var hostSettings = new Dictionary<string, string?>
+        {
+            ["StorageType"] = "InMemory",
+            ["MetadataStorageType"] = "InMemory",
+            ["LockManager"] = "InMemory",
+            ["Metrics:Enabled"] = metricsEnabled ? "true" : "false",
+            ["AutoBucketCreation:Enabled"] = "false",
+            ["MultipartUploadCleanup:Enabled"] = "false",
+            ["MetadataCleanup:Enabled"] = "false",
+            ["TempFileCleanup:Enabled"] = "false",
+            ["LifecycleExpiration:Enabled"] = "false"
+        };
+        return new ConfiguredLaminaFactory(hostSettings).WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment("Test");
             builder.ConfigureAppConfiguration((_, config) =>
             {
                 config.Sources.Clear();
+                config.AddInMemoryCollection(hostSettings);
                 config.AddInMemoryCollection(new Dictionary<string, string?>
                 {
-                    ["StorageType"] = "InMemory",
-                    ["MetadataStorageType"] = "InMemory",
-                    ["FilesystemStorage:DataDirectory"] = Path.Combine(_root, "data"),
-                    ["FilesystemStorage:MetadataDirectory"] = Path.Combine(_root, "metadata"),
-                    ["MultipartUploadCleanup:Enabled"] = "false",
                     ["MultipartUpload:Heartbeat:Enabled"] = "false",
-                    ["LifecycleExpiration:Enabled"] = "false",
                     ["Logging:LogLevel:Default"] = "None",
                     ["Authentication:Enabled"] = "true",
                     ["Authentication:Users:0:AccessKeyId"] = _accessKey,
@@ -52,16 +65,60 @@ public sealed class ChunkedTransferUploadIntegrationTests : IDisposable
             });
             builder.ConfigureServices(services =>
             {
-                services.AddSingleton<IObjectDataStorage, InMemoryObjectDataStorage>();
-                services.AddSingleton<IBucketDataStorage, InMemoryBucketDataStorage>();
-                services.AddSingleton<IMultipartUploadDataStorage, InMemoryMultipartUploadDataStorage>();
-                services.AddSingleton<IObjectMetadataStorage, InMemoryObjectMetadataStorage>();
-                services.AddSingleton<IBucketMetadataStorage, InMemoryBucketMetadataStorage>();
-                services.AddSingleton<IMultipartUploadMetadataStorage, InMemoryMultipartUploadMetadataStorage>();
                 services.Configure<MvcOptions>(options => options.Filters.Add(new ObserveTransportFilter()));
+                if (metricsEnabled)
+                {
+                    // Export through the real registry without opening a socket in this test.
+                    var listener = services.Single(service =>
+                        service.ImplementationType?.FullName == "Lamina.Monitoring.MetricsEndpoint");
+                    services.Remove(listener);
+                }
             });
         });
-        _client = _factory.CreateClient();
+    }
+
+    [Fact]
+    public async Task MetricsEnabled_PreservesSignedStreamingAndTheMetricsBucket()
+    {
+        await using var factory = CreateFactory(metricsEnabled: true);
+        using var client = factory.CreateClient();
+        var exporter = factory.Services.GetRequiredService<LaminaMetricRegistry>();
+
+        using var createRequest = SignedRequest(HttpMethod.Put, "/metrics", []);
+        using var create = await client.SendAsync(createRequest);
+        Assert.Equal(HttpStatusCode.OK, create.StatusCode);
+
+        var payload = "signed streaming payload"u8.ToArray();
+        using var uploadRequest = SignedRequest(HttpMethod.Put, "/metrics/object", payload, streaming: true);
+        using var upload = await client.SendAsync(uploadRequest);
+        AssertTransport(upload);
+        Assert.Equal(HttpStatusCode.OK, upload.StatusCode);
+
+        using var getRequest = SignedRequest(HttpMethod.Get, "/metrics/object", []);
+        using var get = await client.SendAsync(getRequest);
+        Assert.Equal(HttpStatusCode.OK, get.StatusCode);
+        Assert.Equal(payload, await get.Content.ReadAsByteArrayAsync());
+
+        using var rangeRequest = SignedRequest(HttpMethod.Get, "/metrics/object", []);
+        rangeRequest.Headers.Range = new RangeHeaderValue(1, 3);
+        using var range = await client.SendAsync(rangeRequest);
+        Assert.Equal(HttpStatusCode.PartialContent, range.StatusCode);
+        Assert.Equal(payload[1..4], await range.Content.ReadAsByteArrayAsync());
+
+        using var listRequest = SignedRequest(HttpMethod.Get, "/metrics", []);
+        using var list = await client.SendAsync(listRequest);
+        Assert.Equal(HttpStatusCode.OK, list.StatusCode);
+        Assert.Equal(S3 + "ListBucketResult", XDocument.Parse(await list.Content.ReadAsStringAsync()).Root?.Name);
+
+        await using var bytes = new MemoryStream();
+        await exporter.Registry.CollectAndExportAsTextAsync(bytes);
+        var scrape = Encoding.UTF8.GetString(bytes.ToArray());
+        Assert.Contains("# TYPE lamina_s3_requests_started_total counter", scrape);
+        Assert.Contains("lamina_s3_requests_started_total{operation=\"CreateBucket\"} 1", scrape);
+        Assert.Contains("lamina_s3_requests_started_total{operation=\"PutObject\"}", scrape);
+        Assert.Contains("lamina_s3_transfer_bytes_total{operation=\"PutObject\",direction=\"received\"}", scrape);
+        Assert.DoesNotContain("bucket=", scrape);
+        Assert.DoesNotContain("key=", scrape);
     }
 
     [Theory]
@@ -270,6 +327,5 @@ public sealed class ChunkedTransferUploadIntegrationTests : IDisposable
     {
         _client.Dispose();
         _factory.Dispose();
-        if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
     }
 }

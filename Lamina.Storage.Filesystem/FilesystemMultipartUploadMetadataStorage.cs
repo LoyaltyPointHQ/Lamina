@@ -2,6 +2,7 @@ using System.Text.Json;
 using Lamina.Core.Models;
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Configuration;
+using Lamina.Storage.Core.Diagnostics;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
 using Lamina.Storage.Filesystem.Locking;
@@ -90,7 +91,8 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
         var cacheKey = GetCacheKey(uploadId);
 
         // Try to get from cache
-        if (_cache?.TryGetValue<CachedUpload>(cacheKey, out var cachedEntry) == true && cachedEntry != null)
+        CachedUpload? cachedEntry = null;
+        if (_cache?.TryGetValue<CachedUpload>(cacheKey, out cachedEntry) == true && cachedEntry != null)
         {
             // Validate staleness by checking if metadata JSON file has been modified
             var metadataPath = GetUploadMetadataPath(uploadId);
@@ -100,6 +102,7 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
                 if (currentMtime <= cachedEntry.MetadataFileLastModified)
                 {
                     // Fresh cache entry
+                    StorageMetrics.CountCache("hit");
                     _logger.LogDebug("Cache hit for upload {UploadId}", uploadId);
                     return cachedEntry.Upload;
                 }
@@ -117,6 +120,7 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
         }
 
         // Cache miss or stale entry
+        StorageMetrics.CountCache(_cache == null ? "disabled" : cachedEntry == null ? "miss" : "stale");
         _logger.LogDebug("Cache miss for upload {UploadId}", uploadId);
 
         var uploadMetadataPath = GetUploadMetadataPath(uploadId);

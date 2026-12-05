@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Lamina.Storage.Core;
 using Lamina.Storage.Core.Configuration;
+using Lamina.Storage.Core.Diagnostics;
 using Medallion.Threading.Redis;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -26,13 +27,7 @@ public class RedisLockManager : IFileSystemLockManager
     public Task<T?> ReadFileAsync<T>(string filePath, Func<string, Task<T>> readOperation,
         CancellationToken cancellationToken = default) => WithLockAsync<T?>(filePath, "read", async () =>
     {
-        string content;
-        try
-        {
-            content = await File.ReadAllTextAsync(filePath, cancellationToken);
-        }
-        catch (FileNotFoundException) { return default; }
-        catch (DirectoryNotFoundException) { return default; }
+        var content = await ReadMetadataFileAsync(filePath, cancellationToken);
         // Callers may also read the file timestamp: keep content and version under the same lease.
         return string.IsNullOrWhiteSpace(content) ? default : await readOperation(content);
     }, cancellationToken);
@@ -49,7 +44,9 @@ public class RedisLockManager : IFileSystemLockManager
     public Task<bool> UpdateFileAsync(string filePath, Func<string?, Task<string?>> transform,
         CancellationToken cancellationToken = default) => WithLockAsync(filePath, "update", async () =>
     {
-        var current = File.Exists(filePath) ? await File.ReadAllTextAsync(filePath, cancellationToken) : null;
+        var current = File.Exists(filePath)
+            ? await StorageMetrics.ObserveIoAsync("metadata_read", () => File.ReadAllTextAsync(filePath, cancellationToken))
+            : null;
         var updated = await transform(current);
         if (updated == null) return false;
         await WriteAtomicAsync(filePath, updated, cancellationToken);
@@ -78,9 +75,11 @@ public class RedisLockManager : IFileSystemLockManager
         RedisDistributedReaderWriterLockHandle? handle;
         try
         {
-            handle = operation == "read"
-                ? await rwLock.TryAcquireReadLockAsync(_settings.GetAcquisitionTimeout(), cancellationToken)
-                : await rwLock.TryAcquireWriteLockAsync(_settings.GetAcquisitionTimeout(), cancellationToken);
+            handle = await StorageMetrics.ObserveLockAsync(operation == "read" ? "metadata_read" : "metadata_write", async () =>
+                operation == "read"
+                    ? await rwLock.TryAcquireReadLockAsync(_settings.GetAcquisitionTimeout(), cancellationToken)
+                    : await rwLock.TryAcquireWriteLockAsync(_settings.GetAcquisitionTimeout(), cancellationToken),
+                error => error is RedisTimeoutException);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception exception)
@@ -112,7 +111,19 @@ public class RedisLockManager : IFileSystemLockManager
         }
     }
 
-    private static async Task WriteAtomicAsync(string filePath, string content, CancellationToken cancellationToken)
+    private static Task WriteAtomicAsync(string filePath, string content, CancellationToken cancellationToken) =>
+        StorageMetrics.ObserveIoAsync("metadata_commit", () => WriteAtomicCoreAsync(filePath, content, cancellationToken));
+
+    // A historically valid but concurrently removed sidecar is not a storage failure.
+    private static Task<string?> ReadMetadataFileAsync(string filePath, CancellationToken cancellationToken) =>
+        StorageMetrics.ObserveIoAsync<string?>("metadata_read", async () =>
+        {
+            try { return await File.ReadAllTextAsync(filePath, cancellationToken); }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        });
+
+    private static async Task WriteAtomicCoreAsync(string filePath, string content, CancellationToken cancellationToken)
     {
         var directory = Path.GetDirectoryName(filePath);
         if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);

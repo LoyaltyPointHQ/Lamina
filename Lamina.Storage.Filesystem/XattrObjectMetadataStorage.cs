@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Lamina.Core.Models;
 using Lamina.Storage.Core.Abstract;
+using Lamina.Storage.Core.Diagnostics;
 using Lamina.Storage.Core.Integrity;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
@@ -70,6 +71,7 @@ public class XattrObjectMetadataStorage : IObjectMetadataStorage, IRequiresDataF
 
         // xattr physically lives on the data file - we still need the path to set attributes.
         var dataPath = GetDataPath(bucketName, key);
+        using var sample = StorageMetrics.StartIo("metadata_commit");
 
         try
         {
@@ -160,6 +162,7 @@ public class XattrObjectMetadataStorage : IObjectMetadataStorage, IRequiresDataF
         }
         catch (Exception ex)
         {
+            sample.Fail(ex);
             _logger.LogError(ex, "Failed to store metadata for {Key} in bucket {BucketName}", key, bucketName);
             return null;
         }
@@ -168,9 +171,14 @@ public class XattrObjectMetadataStorage : IObjectMetadataStorage, IRequiresDataF
     public Task<ObjectMetadataSnapshot?> GetMetadataAsync(string bucketName, string key, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(StorageMetrics.ObserveIo("metadata_read", () => ReadMetadata(bucketName, key)));
+    }
+
+    private ObjectMetadataSnapshot? ReadMetadata(string bucketName, string key)
+    {
         var path = GetDataPath(bucketName, key);
         var etag = _xattrHelper.GetAttribute(path, ETagAttributeName);
-        if (etag == null) return Task.FromResult<ObjectMetadataSnapshot?>(null);
+        if (etag == null) return null;
         var timestamp = _xattrHelper.GetAttribute(path, MetadataTimestampAttributeName);
         DateTime? recorded = DateTime.TryParse(timestamp, System.Globalization.CultureInfo.InvariantCulture,
             System.Globalization.DateTimeStyles.RoundtripKind, out var parsed) ? parsed : null;
@@ -192,7 +200,7 @@ public class XattrObjectMetadataStorage : IObjectMetadataStorage, IRequiresDataF
             ChecksumSHA1 = _xattrHelper.GetAttribute(path, "checksum-sha1"),
             ChecksumSHA256 = _xattrHelper.GetAttribute(path, "checksum-sha256")
         };
-        return Task.FromResult<ObjectMetadataSnapshot?>(new(info, recorded));
+        return new ObjectMetadataSnapshot(info, recorded);
     }
 
     public Task<bool> UpdateIntegrityAsync(string bucketName, string key, string etag, long size, DateTime lastModified, Dictionary<string, string> checksums, CancellationToken cancellationToken = default)

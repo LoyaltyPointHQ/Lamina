@@ -17,7 +17,7 @@ This Helm chart deploys the Lamina application on Kubernetes or OpenShift cluste
   - Filesystem storage with optional persistent volumes
 - **Authentication**: Optional AWS Signature V4 authentication
 - **Auto-scaling**: HorizontalPodAutoscaler support
-- **Monitoring**: Built-in health checks and readiness probes
+- **Monitoring**: Health checks, readiness probes, and optional Prometheus metrics
 
 ## Prerequisites
 
@@ -66,6 +66,11 @@ Key configuration options:
 | `imageStream.enabled` | Enable ImageStream (OpenShift) | `auto` |
 | `service.type` | Kubernetes service type | `ClusterIP` |
 | `service.port` | Service port | `80` |
+| `metrics.enabled` | Enable the dedicated metrics listener and internal Service | `false` |
+| `metrics.port` | Port for metrics (must differ from the S3 container port) | `9464` |
+| `metrics.serviceMonitor.enabled` | Create a Prometheus Operator ServiceMonitor | `false` |
+| `metrics.serviceMonitor.interval` | Scrape interval | `30s` |
+| `metrics.serviceMonitor.scrapeTimeout` | Maximum time allowed per scrape | `5s` |
 | `ingress.enabled` | Enable Ingress (Kubernetes) | `false` |
 | `route.enabled` | Enable Route (OpenShift) | `false` |
 | `persistentVolume.enabled` | Enable persistent volume for data | `false` |
@@ -325,6 +330,29 @@ kubectl logs -l app.kubernetes.io/name=lamina --tail=100
 # Check health endpoint
 curl $S3_ENDPOINT/health
 ```
+
+### Prometheus metrics
+
+Use an image with metrics support (Lamina `1.11.0` or later). To let a
+Prometheus Operator instance discover metrics, enable both options:
+
+```yaml
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+```
+
+The ServiceMonitor CRD is required only when `serviceMonitor.enabled` is set.
+Without it, Prometheus can still scrape `/metrics` from the dedicated
+`<release-fullname>-metrics` ClusterIP Service. The S3 Service, Ingress, and
+OpenShift Route do not expose this port. The metrics listener has no S3
+authentication. Use your cluster network policy to restrict access to the
+scraper without changing reachability of the S3 port.
+
+With the chart dependencies present locally, `bash tests/chart/metrics.sh`
+checks the opt-in manifests, including port isolation and disabled defaults.
+It requires Helm, yq v4 and jq and does not fetch dependencies.
 
 ## Uninstallation
 
