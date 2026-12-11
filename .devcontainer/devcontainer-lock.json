@@ -19,9 +19,9 @@
       "version": "1.1.0"
     },
     "registry.kolosowscy.pl/tomek/sandboxkit/dotnet:1": {
-      "integrity": "sha256:76b6674a6971e6e2bd267733ced37c843fe3d2dd16488b17483447c2f3f1fdcb",
-      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/dotnet@sha256:02f118078ce516b6cfcfcfaf873f03b2499ee52d063187e90ddc716dc2aa6e2f",
-      "version": "1.2.1"
+      "integrity": "sha256:778344f890c280b7fcefe82375e2f5bccbedca6202579f240af689253cd12c72",
+      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/dotnet@sha256:570b55b226f735b6895e441b34d23e826db18bcb30938a902616f571850156c0",
+      "version": "1.2.2"
     },
     "registry.kolosowscy.pl/tomek/sandboxkit/git:1": {
       "integrity": "sha256:c55850a451ff9d94bfd8d0795b48fa6aca79bcd41930e95a4e295ab051381be1",
@@ -37,11 +37,6 @@
       "integrity": "sha256:efe1aca9fb8edaa0708c3b782a01e6a2c3ee45dd6549c3470ca7af6270c47536",
       "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/node@sha256:10a8b571db938c10b7fe108e5f1553fd76a2cb7a2d61e5748527a8e827c87ea2",
       "version": "1.0.0"
-    },
-    "registry.kolosowscy.pl/tomek/sandboxkit/oc:1": {
-      "integrity": "sha256:baa2c6a1915f560d018c477f6061f31d7f9d0fe44e0e5b33ff50ae7f0732e00d",
-      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/oc@sha256:45c44d20d3ab0fd64f4c1c02a15bd403d9a32da9511e893823340717f4e90e5c",
-      "version": "1.1.0"
     },
     "registry.kolosowscy.pl/tomek/sandboxkit/oh-my-codex:1": {
       "dependsOn": [

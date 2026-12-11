@@ -1,6 +1,6 @@
 {
   "name": "Lamina",
-  "image": "quay.io/fedora/fedora:44",
+  "image": "quay.io/fedora/fedora:latest",
   "features": {
     "registry.kolosowscy.pl/tomek/sandboxkit/codex:1": {},
     "registry.kolosowscy.pl/tomek/sandboxkit/common-utils:1": {
@@ -17,7 +17,6 @@
     "registry.kolosowscy.pl/tomek/sandboxkit/chrome-devtools-mcp:1": {},
     "registry.kolosowscy.pl/tomek/sandboxkit/podman:1": {},
     "registry.kolosowscy.pl/tomek/sandboxkit/uv:1": {},
-    "registry.kolosowscy.pl/tomek/sandboxkit/oc:1": {},
     "registry.kolosowscy.pl/tomek/sandboxkit/oh-my-codex:1": {}
   },
   "init": true,
