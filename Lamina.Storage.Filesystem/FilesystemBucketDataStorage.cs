@@ -1,4 +1,5 @@
 using Lamina.Storage.Core.Abstract;
+using Lamina.Storage.Core.Listing;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
 using Microsoft.Extensions.Logging;
@@ -49,7 +50,7 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
             }
 
             await _networkHelper.EnsureDirectoryExistsAsync(bucketPath, $"CreateBucket-{bucketName}", cancellationToken);
-            _listingIndex?.InvalidateBucket(bucketPath);
+            _listingIndex?.InvalidateBucket(bucketPath, ListingIndexRemovalReason.BucketCreated);
             return true;
         }
         catch (Exception ex)
@@ -79,7 +80,7 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
                 return DeleteBucketResult.NotEmpty;
             }
 
-            _listingIndex?.InvalidateBucket(bucketPath);
+            _listingIndex?.InvalidateBucket(bucketPath, ListingIndexRemovalReason.BucketDeleted);
             return DeleteBucketResult.Success;
         }
         catch (OperationCanceledException)

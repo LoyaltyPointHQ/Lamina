@@ -46,20 +46,37 @@ public sealed class PrometheusContractTests
     }
 
     [Fact]
+    public async Task Listing_index_removals_export_only_reason_and_state()
+    {
+        using var export = new LaminaMetricRegistry();
+        using var source = new Meter("Lamina.Storage.Listing");
+        var removals = source.CreateCounter<long>("listing.index.removals");
+        removals.Add(1, new("reason", "write_race"), new("state", "building"), new("bucket", "private-bucket"));
+        removals.Add(1, new("reason", "idle_ttl"), new("state", "ready"));
+
+        var scrape = await ScrapeAsync(export);
+        var lines = scrape.Split('\n');
+        Assert.Contains("# TYPE lamina_listing_index_removals_total counter", lines);
+        Assert.Contains("lamina_listing_index_removals_total{reason=\"write_race\",state=\"building\"} 1", lines);
+        Assert.Contains("lamina_listing_index_removals_total{reason=\"idle_ttl\",state=\"ready\"} 1", lines);
+        Assert.DoesNotContain("private-bucket", scrape);
+    }
+
+    [Fact]
     public async Task Listing_page_histograms_use_seconds_for_time_and_whole_entries_for_work()
     {
         using var export = new LaminaMetricRegistry();
         using var source = new Meter("Lamina.Storage.Listing");
         var latency = source.CreateHistogram<double>("listing.page.duration", "ms");
         var entries = source.CreateHistogram<long>("listing.page.entries_scanned");
-        latency.Record(120_000, new("path", "fallback_budget"), new("outcome", "completed"), new("operation", "ListObjectsV2"));
-        entries.Record(4_000_000L, new("path", "fallback_budget"), new("operation", "ListObjectsV2"),
+        latency.Record(120_000, new("path", "fallback_budget_exhausted"), new("outcome", "completed"), new("operation", "ListObjectsV2"));
+        entries.Record(4_000_000L, new("path", "fallback_budget_exhausted"), new("operation", "ListObjectsV2"),
             new("prefix", "not-a-public-label"));
 
         var scrape = await ScrapeAsync(export);
         var lines = scrape.Split('\n');
-        const string latencyLabels = "path=\"fallback_budget\",outcome=\"completed\",operation=\"ListObjectsV2\"";
-        const string entriesLabels = "path=\"fallback_budget\",operation=\"ListObjectsV2\"";
+        const string latencyLabels = "path=\"fallback_budget_exhausted\",outcome=\"completed\",operation=\"ListObjectsV2\"";
+        const string entriesLabels = "path=\"fallback_budget_exhausted\",operation=\"ListObjectsV2\"";
 
         Assert.Contains($"lamina_listing_page_duration_seconds_sum{{{latencyLabels}}} 120", lines);
         Assert.Contains($"lamina_listing_page_entries_scanned_sum{{{entriesLabels}}} 4000000", lines);

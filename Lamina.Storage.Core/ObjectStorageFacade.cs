@@ -475,10 +475,11 @@ public class ObjectStorageFacade : IObjectStorageFacade
         "hit" => "index_hit",
         "build" => "index_build",
         "shared_build" => "shared_build",
+        _ when ListingIndexRemovalReason.IsFallbackPath(indexOutcome) => indexOutcome,
         "fallback_budget" => "fallback_budget",
-        "fallback_saturation" => "fallback_build_saturation",
+        "fallback_saturation" or "fallback_build_saturation" => "fallback_build_saturation",
         "fallback_disabled" => "fallback_disabled",
-        "fallback_unretained_build" or "fallback_invalidated" or "fallback_symlink"
+        "fallback_unretained_build" or "fallback_invalidated"
             or "fallback_expired" or "fallback_mutation_race" => "fallback_other",
         "not_used" => "not_used",
         _ => "unresolved"

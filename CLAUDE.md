@@ -497,8 +497,8 @@ is independently opt-in. Example settings with both enabled:
 {
   "ListingIndex": {
     "Enabled": true,
-    "AbsoluteExpirationSeconds": 300,
-    "SlidingExpirationSeconds": 10,
+    "AbsoluteExpirationSeconds": 3600,
+    "SlidingExpirationSeconds": 30,
     "SizeLimit": 134217728,
     "MaxConcurrentBuilds": 2
   },
@@ -521,9 +521,9 @@ is independently opt-in. Example settings with both enabled:
   including visible empty directories. Multipart prefixes remain freshly merged
   by the facade. GeneralPurpose/Directory ordering and token formats are unchanged.
 - Absolute lifetime is measured from scan start; listing reads extend only the
-  10-second idle lifetime. Mutations do not extend either lifetime. Expired indexes
-  are rebuilt before serving; no stale-while-revalidate. A pause longer than 10 seconds
-  or a traversal longer than 300 seconds can cause additional scans.
+  30-second idle lifetime. Mutations do not extend either lifetime. Expired indexes
+  are rebuilt before serving; no stale-while-revalidate. A pause of at least 30 seconds
+  or a traversal of at least one hour can cause additional scans.
 - Local publish/delete operations update cached names; unusual delimiters and
   directory aliases use conservative invalidation/fallback. Other replicas and
   direct filesystem changes are observed on rebuild, so the enabled index weakens

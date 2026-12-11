@@ -244,7 +244,7 @@ sum by (path) (rate(lamina_listing_page_entries_scanned_sum{operation="ListObjec
 
 `path` is a fixed classification, **not** an object path. An `index_hit` can
 still spend time reading metadata; a `shared_build` page can wait a long time
-with zero filesystem entries charged to it. `fallback_budget` and
+with zero filesystem entries charged to it. `fallback_budget_exhausted` and
 `fallback_build_saturation` distinguish memory pressure on the index from too
 many concurrent builds. Entry counts describe completed filesystem pages,
 not metadata reads or HTTP payloads. Compare with `lamina_listing_scan_wait_seconds`
@@ -252,6 +252,39 @@ not metadata reads or HTTP payloads. Compare with `lamina_listing_scan_wait_seco
 walk after admission). These populations differ: their p95s are not additive.
 Page duration excludes HTTP serialization/transfer and is separate from the
 existing end-to-end S3 histograms.
+
+To tell why the index was discarded and how many LIST requests fell back,
+compare these counters over the same window:
+
+```promql
+sum by (pod, reason, state) (increase(lamina_listing_index_removals_total[10m]))
+sum by (pod, reason) (increase(lamina_listing_index_fallbacks_total[10m]))
+```
+
+A removal counts one index generation, whether it was still `building`
+(including waiting for scan admission) or already `ready`. The counters are
+not one-to-one: many requests can fall back after losing a shared build;
+evicting a ready index can cause no immediate fallback. A saturated build
+queue can cause a fallback without creating or removing an index.
+
+The **first cause wins**: when a removed index makes a request fall back, the
+removal and fallback counters have the same `reason`, and the LIST page
+histograms report `path="fallback_<reason>"`. If a build fails or the caller
+cancels, there need not be a completed fallback page. On upgrade, update queries
+that filter on the old reasons `invalidated`, `expired`, `unretained_build`,
+`mutation_race` or `budget`: use the specific reasons below. Page paths formerly grouped as
+`fallback_other` or `fallback_budget` are now split by reason as well.
+
+| Removal reason | What discarded the index |
+| --- | --- |
+| `write_race` | Writes kept changing a building index during all three attempts to publish it. Overlapping writes alone do not discard a ready index. |
+| `mutation_probe_error` | A check of the changed object or common prefix threw before its ready index could be updated. |
+| `idle_ttl`, `absolute_ttl` | The index expired from inactivity or reached its maximum lifetime. Expiry is counted when the index is removed, not when the TTL elapses. |
+| `budget_eviction`, `budget_exhausted` | Another index needed room, or this index itself could not fit. These refer to Lamina's index budget, not the pod memory limit. |
+| `symlink`, `directory_alias`, `hidden_key`, `unusual_delimiter` | Filesystem layout or request semantics prevented safe use of the index. |
+| `bucket_created`, `bucket_deleted`, `explicit_bucket_reset`, `explicit_global_reset` | A bucket was created or deleted, or the caller explicitly invalidated one bucket or the entire index. |
+| `scan_admission_rejected` | A build was created but the filesystem scan queue was already full; the scan never started. |
+| `no_waiters`, `scan_error`, `shutdown` | The build lost its last waiter, scanning failed, or the index was disposed. |
 
 Times are in seconds and payloads in bytes. Filesystem byte counters track logical
 data/part reads and writes (including kernel-assisted copies), not physical NAS
@@ -269,13 +302,25 @@ bucket names, paths, tenants, digests, request IDs, credentials or exception tex
 
 For filesystem listing acceleration (enabled by default), see
 [Listing Index and Background Integrity Persistence](CLAUDE.md#listing-index-and-background-integrity-persistence).
-The name index uses a 300-second absolute / 10-second sliding lifetime and a bounded
+The name index uses a 1-hour absolute / 30-second sliding lifetime and a bounded
 memory budget; external and other-replica changes can remain invisible until rebuild.
 Generated ETags can also be persisted through an independently enabled background
 queue, which remains disabled by default. Set `ListingIndex:Enabled` to `false`
 (environment variable `ListingIndex__Enabled=false`) to opt out of the name index;
 bounded filesystem page reads work without it. Multi-replica background persistence
 requires shared Redis publication locks.
+
+On a ready index, writes to distinct names can check the filesystem concurrently;
+the in-memory updates are applied under the cache lock. If two writes affect the
+same listed name (including different children under one common prefix), a late
+result cannot overwrite a newer update that was already applied. Each notification
+checks the name once per affected ready index; it does not retry the check when
+another write arrives. Each notification retains a snapshot of affected index
+references and prepares only one probe at a time; it does not evict cached entries
+to make room for an overwrite. Possible case aliases invalidate the affected index
+rather than guessing the on-disk spelling. A current probe's I/O failure discards
+its index instead of treating the name as missing or failing an already published
+mutation.
 
 Partial prefixes in the same directory share a name index. All object-listing
 scans, including uncached fallbacks, use bounded admission (`FilesystemScans`:

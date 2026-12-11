@@ -1,4 +1,8 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using Lamina.Core.Models;
+using Lamina.Storage.Core;
 using Lamina.Storage.Core.Listing;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
@@ -23,6 +27,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
     [InlineData(true)]
     public async Task DiscardedBuild_IdenticalWaitersReuseDetachedBoundedFallback(bool symlinks)
     {
+        using var measurements = new ListingMeasurements();
         await using var index = NewIndex(sizeLimit: symlinks ? 128 * 1024 * 1024 : 1024);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -38,11 +43,21 @@ public sealed class FilesystemListingIndexTests : IDisposable
         Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose, "x", maxKeys: 1),
             Scan, _ => true, CancellationToken.None);
         var first = Read();
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var reads = new[] { first, Read(), Read(), Read(), Read() };
-        release.SetResult();
+        Task<ListingCandidates>[] reads;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            reads = [first, Read(), Read(), Read(), Read()];
+        }
+        finally { release.TrySetResult(); }
         var results = await Task.WhenAll(reads);
         Assert.Equal(1, scans);
+
+        var fallback = symlinks ? "symlink" : "budget_exhausted";
+        Assert.Equal((1L, fallback, "building"), Assert.Single(measurements.Removals));
+        Assert.Equal(reads.LongLength, measurements.Fallbacks.Sum(x => x.Value));
+        Assert.All(measurements.Fallbacks, sample => Assert.Equal(fallback, sample.Reason));
+        Assert.All(results, result => Assert.Equal("fallback_" + fallback, result.Statistics.IndexOutcome));
         Assert.Equal(7, results.Sum(result => result.Statistics.ScannedEntries));
         for (var i = 1; i < results.Length; i++)
         {
@@ -142,7 +157,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
         var storage = CreateStorage(sizeLimit: 1);
         var result = await storage.ListDataCandidatesAsync("bucket", new ListingQuery(BucketType.GeneralPurpose, "x", maxKeys: 1));
         Assert.Equal(new[] { "xa", "xb" }, result.Entries.Select(x => x.Name));
-        Assert.Equal("fallback_budget", result.Statistics.IndexOutcome);
+        Assert.Equal("fallback_budget_exhausted", result.Statistics.IndexOutcome);
         Assert.Equal(1, scans);
     }
 
@@ -171,7 +186,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
         var directScan = await CreateStorage(enabled: false).ListDataCandidatesAsync("bucket", query);
 
         Assert.Equal("build", fullBuild.Statistics.IndexOutcome);
-        Assert.Equal("fallback_budget", fallback.Statistics.IndexOutcome);
+        Assert.Equal("fallback_budget_exhausted", fallback.Statistics.IndexOutcome);
         Assert.Equal(new[] { "target/b", "target/c", "target/d" }, fallback.Entries.Select(x => x.Name));
         Assert.Equal(directScan.Entries, fallback.Entries);
         Assert.Equal(fullBuild.Entries, fallback.Entries);
@@ -291,21 +306,100 @@ public sealed class FilesystemListingIndexTests : IDisposable
     [Fact]
     public async Task SlidingExpiration_IsExtendedByReadsButAbsoluteExpirationIsNot()
     {
+        using var measurements = new ListingMeasurements();
         var time = new ManualClock();
-        var index = NewIndex(time: time);
+        await using var index = NewIndex(time: time);
         var scans = 0;
         Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
-            (observer, _) => { scans++; observer?.Invoke("a", false); return (new ListingCandidates([], new()), false); },
+            (observer, _) =>
+            {
+                if (++scans == 1) time.Advance(15 * 60);
+                observer?.Invoke("a", false);
+                return (new ListingCandidates([], new()), false);
+            },
             _ => true, CancellationToken.None);
-        await Read();
-        for (var i = 0; i < 59; i++) { time.Advance(5); await Read(); }
+        Assert.Equal("build", (await Read()).Statistics.IndexOutcome);
+        // Keep the 15-minute build hot until one second before its absolute deadline.
+        for (var elapsed = 15 * 60; elapsed < 3600 - 20; elapsed += 20)
+        {
+            time.Advance(20);
+            await Read();
+        }
+        time.Advance(19);
+        Assert.Equal("hit", (await Read()).Statistics.IndexOutcome);
         Assert.Equal(1, scans);
-        time.Advance(5);
+        Assert.Empty(measurements.Removals);
+        time.Advance(1);
         await Read();
         Assert.Equal(2, scans);
-        time.Advance(10);
+        Assert.Equal((1L, "absolute_ttl", "ready"), Assert.Single(measurements.Removals));
+        time.Advance(29);
+        Assert.Equal("hit", (await Read()).Statistics.IndexOutcome);
+        time.Advance(30);
         await Read();
         Assert.Equal(3, scans);
+        Assert.Collection(measurements.Removals,
+            sample => Assert.Equal((1L, "absolute_ttl", "ready"), sample),
+            sample => Assert.Equal((1L, "idle_ttl", "ready"), sample));
+        Assert.Empty(measurements.Fallbacks);
+    }
+
+    [Fact]
+    public async Task BuildThatReachesAbsoluteExpiration_FallsBackWithRemovalReason()
+    {
+        using var measurements = new ListingMeasurements();
+        var time = new ManualClock();
+        await using var index = NewIndex(time: time);
+        var result = await index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (_, _) =>
+            {
+                time.Advance(3600);
+                return (new ListingCandidates([new("a", false)], new()), false);
+            }, _ => true, CancellationToken.None);
+
+        Assert.Equal("a", Assert.Single(result.Entries).Name);
+        Assert.Equal("fallback_absolute_ttl", result.Statistics.IndexOutcome);
+        Assert.Equal((1L, "absolute_ttl", "building"), Assert.Single(measurements.Removals));
+        Assert.Equal((1L, "absolute_ttl"), Assert.Single(measurements.Fallbacks));
+    }
+
+    [Fact]
+    public async Task IndexThatExpiresAfterPublication_FallsBackWithReadyRemovalReason()
+    {
+        using var measurements = new ListingMeasurements();
+        var time = new ManualClock();
+        await using var index = NewIndex(time: time);
+        var releaseScan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var continuation = new ParkedContinuation();
+        var previous = SynchronizationContext.Current;
+        Task<ListingCandidates> read;
+        try
+        {
+            SynchronizationContext.SetSynchronizationContext(continuation);
+            read = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+                (observer, _) =>
+                {
+                    releaseScan.Task.GetAwaiter().GetResult();
+                    observer?.Invoke("a", false);
+                    return (new ListingCandidates([new("a", false)], new()), false);
+                }, _ => true, CancellationToken.None);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+            releaseScan.TrySetResult();
+        }
+
+        // The build has completed publication; the waiter has not resumed yet.
+        var resume = await continuation.Posted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        time.Advance(30);
+        resume();
+        var result = await read.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal("a", Assert.Single(result.Entries).Name);
+        Assert.Equal("fallback_idle_ttl", result.Statistics.IndexOutcome);
+        Assert.Equal((1L, "idle_ttl", "ready"), Assert.Single(measurements.Removals));
+        Assert.Equal((1L, "idle_ttl"), Assert.Single(measurements.Fallbacks));
     }
 
     [Fact]
@@ -346,6 +440,28 @@ public sealed class FilesystemListingIndexTests : IDisposable
         index.Changed("bucket", "b");
         release.SetResult();
         Assert.Equal("b", Assert.Single((await read).Entries).Name);
+    }
+
+    [Fact]
+    public async Task RepeatedWritesPreventingBuildPublication_FallBackWithRemovalReason()
+    {
+        using var measurements = new ListingMeasurements();
+        await using var index = NewIndex();
+        var result = await index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (_, _) =>
+            {
+                index.Changed("bucket", "a");
+                return (new ListingCandidates([new("a", false)], new()), false);
+            }, _ =>
+            {
+                index.Changed("bucket", "a"); // Change the revision during every reconciliation probe.
+                return true;
+            }, CancellationToken.None);
+
+        Assert.Equal("a", Assert.Single(result.Entries).Name);
+        Assert.Equal("fallback_write_race", result.Statistics.IndexOutcome);
+        Assert.Equal((1L, "write_race", "building"), Assert.Single(measurements.Removals));
+        Assert.Equal((1L, "write_race"), Assert.Single(measurements.Fallbacks));
     }
 
     [Fact]
@@ -425,6 +541,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
     [Fact]
     public async Task SaturatedBuilders_QueueFallbackUntilScanCapacityAvailable()
     {
+        using var measurements = new ListingMeasurements();
         await using var index = NewIndex();
         var entered = new SemaphoreSlim(0);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -451,7 +568,38 @@ public sealed class FilesystemListingIndexTests : IDisposable
         }
         finally { release.SetResult(); }
         await Task.WhenAll(first, second);
-        await third!;
+        Assert.Equal("fallback_build_saturation", (await third!).Statistics.IndexOutcome);
+        Assert.Equal((1L, "build_saturation"), Assert.Single(measurements.Fallbacks));
+        Assert.Empty(measurements.Removals);
+    }
+
+    [Fact]
+    public async Task BuildRejectedByFullScanQueue_RecordsRemovalWithoutFallback()
+    {
+        using var measurements = new ListingMeasurements();
+        var gate = new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings
+        {
+            MaxConcurrency = 1,
+            QueueCapacity = 1
+        }));
+        await using var index = new FilesystemListingIndex(Options.Create(new FilesystemListingIndexSettings()), scans: gate);
+        var active = await gate.AcquireAsync();
+        var queued = gate.AcquireAsync().AsTask();
+        try
+        {
+            Assert.True(gate.IsSaturated);
+            await Assert.ThrowsAsync<StorageOverloadedException>(() => index.GetAsync("bucket",
+                new ListingQuery(BucketType.GeneralPurpose), (_, _) => throw new InvalidOperationException("Scan was not admitted."),
+                _ => true, CancellationToken.None));
+
+            Assert.Equal((1L, "scan_admission_rejected", "building"), Assert.Single(measurements.Removals));
+            Assert.Empty(measurements.Fallbacks);
+        }
+        finally
+        {
+            active.Dispose();
+            (await queued).Dispose();
+        }
     }
 
     [Theory]
@@ -500,6 +648,445 @@ public sealed class FilesystemListingIndexTests : IDisposable
     }
 
     [Fact]
+    public async Task ConcurrentWritesToDifferentReadyEntries_KeepBothWithoutRebuilding()
+    {
+        using var measurements = new ListingMeasurements();
+        await using var index = NewIndex(time: new ManualClock());
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (observer, _) =>
+            {
+                observer?.Invoke("a", false);
+                return (new ListingCandidates([], new()), false);
+            }, entry =>
+            {
+                if (entry.Name == "c")
+                {
+                    entered.TrySetResult();
+                    release.Task.GetAwaiter().GetResult();
+                }
+                return true;
+            }, CancellationToken.None);
+
+        Assert.Equal("build", (await Read()).Statistics.IndexOutcome);
+        var first = Task.Run(() => index.Changed("bucket", "c"));
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Run(() => index.Changed("bucket", "d")).WaitAsync(TimeSpan.FromSeconds(5));
+            var during = await Task.Run(Read).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("hit", during.Statistics.IndexOutcome);
+            Assert.Equal(["a", "d"], during.Entries.Select(entry => entry.Name));
+        }
+        finally { release.TrySetResult(); }
+        await first.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var after = await Read();
+        Assert.Equal("hit", after.Statistics.IndexOutcome);
+        Assert.Equal(["a", "c", "d"], after.Entries.Select(entry => entry.Name));
+        Assert.Empty(measurements.Removals);
+        Assert.Empty(measurements.Fallbacks);
+    }
+
+    [Theory]
+    [InlineData(null, "c", "c", "c", false)]
+    [InlineData("/", "c/old", "c/new", "c/", false)]
+    [InlineData(null, "c", "c", "c", true)]
+    public async Task ConcurrentChangesToSameReadyEntry_IgnoreOlderProbe(
+        string? delimiter, string oldKey, string newKey, string indexedName, bool throwFromOldProbe)
+    {
+        using var measurements = new ListingMeasurements();
+        await using var index = NewIndex(time: new ManualClock());
+        var observed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var oldError = new IOException("Old probe failed");
+        var probes = 0;
+        var query = new ListingQuery(BucketType.GeneralPurpose, delimiter: delimiter);
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", query, (observer, _) =>
+        {
+            observer?.Invoke(indexedName, delimiter != null);
+            return (new ListingCandidates([], new()), false);
+        }, entry =>
+        {
+            Assert.Equal(new ListingEntry(indexedName, delimiter != null), entry);
+            if (Interlocked.Increment(ref probes) != 1) return false;
+            observed.SetResult();
+            release.Task.GetAwaiter().GetResult();
+            if (throwFromOldProbe) throw oldError;
+            return true;
+        }, CancellationToken.None);
+
+        Assert.Equal(indexedName, Assert.Single((await Read()).Entries).Name);
+        // For a CommonPrefix, deleting the first child leaves the prefix present;
+        // deleting the final child must remove it even if the first probe finishes last.
+        var firstChange = Task.Run(() => index.Changed("bucket", oldKey));
+        try
+        {
+            await observed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Run(() => index.Changed("bucket", newKey)).WaitAsync(TimeSpan.FromSeconds(5));
+            var afterDelete = await Task.Run(Read).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("hit", afterDelete.Statistics.IndexOutcome);
+            Assert.Empty(afterDelete.Entries);
+        }
+        finally { release.TrySetResult(); }
+        if (throwFromOldProbe)
+            Assert.Same(oldError, await Assert.ThrowsAsync<IOException>(() => firstChange.WaitAsync(TimeSpan.FromSeconds(5))));
+        else
+            await firstChange.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var afterOldProbeReturned = await Read();
+        Assert.Equal("hit", afterOldProbeReturned.Statistics.IndexOutcome);
+        Assert.Empty(afterOldProbeReturned.Entries);
+        Assert.Empty(measurements.Removals);
+        Assert.Empty(measurements.Fallbacks);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CaseAliasedCommonPrefix_RebuildsWithOnlyTheOnDiskSpelling(bool overlappingProbes)
+    {
+        using var measurements = new ListingMeasurements();
+        await using var index = NewIndex(time: new ManualClock());
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var query = new ListingQuery(BucketType.GeneralPurpose, delimiter: "/");
+        var directoryOnDisk = "logs/";
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", query, (observer, _) =>
+        {
+            observer?.Invoke(directoryOnDisk, true);
+            return (new ListingCandidates([], new()), false);
+        }, entry =>
+        {
+            if (entry.Name == "logs/")
+            {
+                entered.SetResult();
+                release.Task.GetAwaiter().GetResult();
+            }
+            // A probe resolves either spelling; enumeration returns only the real name.
+            return entry.Name.Equals(directoryOnDisk, StringComparison.OrdinalIgnoreCase);
+        }, CancellationToken.None);
+
+        Assert.Equal(new ListingEntry("logs/", true), Assert.Single((await Read()).Entries));
+        var delete = Task.Run(() => index.Changed("bucket", "logs/old"));
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            directoryOnDisk = "Logs/";
+            if (overlappingProbes)
+                await Task.Run(() => index.Changed("bucket", "Logs/new")).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally { release.TrySetResult(); }
+        await delete.WaitAsync(TimeSpan.FromSeconds(5));
+        if (!overlappingProbes) index.Changed("bucket", "Logs/new");
+
+        var after = await Read();
+        Assert.Equal("build", after.Statistics.IndexOutcome);
+        Assert.Equal(new ListingEntry("Logs/", true), Assert.Single(after.Entries));
+        Assert.Equal((1L, "directory_alias", "ready"), Assert.Single(measurements.Removals));
+    }
+
+    [Fact]
+    public async Task CaseAliasedObject_InvalidatesEvenTheIndexWhoseProbeHasNotStarted()
+    {
+        using var measurements = new ListingMeasurements();
+        await using var index = NewIndex(time: new ManualClock());
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nameOnDisk = "report";
+        Task<ListingCandidates> Read(string? delimiter) => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose, delimiter: delimiter),
+            (observer, _) =>
+            {
+                observer?.Invoke(nameOnDisk, false);
+                return (new ListingCandidates([], new()), false);
+            }, entry =>
+            {
+                if (entry.Name == "report" && entered.TrySetResult())
+                    release.Task.GetAwaiter().GetResult();
+                return entry.Name.Equals(nameOnDisk, StringComparison.OrdinalIgnoreCase);
+            }, CancellationToken.None);
+
+        Assert.Equal("report", Assert.Single((await Read("/")).Entries).Name);
+        Assert.Equal("report", Assert.Single((await Read(null)).Entries).Name);
+        var delete = Task.Run(() => index.Changed("bucket", "report"));
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            nameOnDisk = "Report";
+            await Task.Run(() => index.Changed("bucket", "Report")).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally { release.TrySetResult(); }
+        await delete.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal("Report", Assert.Single((await Read("/")).Entries).Name);
+        Assert.Equal("Report", Assert.Single((await Read(null)).Entries).Name);
+        Assert.Equal(2, measurements.Removals.Count);
+        Assert.All(measurements.Removals, sample => Assert.Equal((1L, "directory_alias", "ready"), sample));
+    }
+
+    [Fact]
+    public async Task MutationUsingDifferentCasing_InvalidatesAliasedDirectoryScope()
+    {
+        using var measurements = new ListingMeasurements();
+        await using var index = NewIndex(time: new ManualClock());
+        var query = new ListingQuery(BucketType.GeneralPurpose, prefix: "logs/");
+        var name = "logs/old";
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", query, (observer, _) =>
+        {
+            observer?.Invoke(name, false);
+            return (new ListingCandidates([], new()), false);
+        }, _ => true, CancellationToken.None);
+
+        Assert.Equal("logs/old", Assert.Single((await Read()).Entries).Name);
+        name = "logs/new";
+        index.Changed("bucket", "Logs/new");
+
+        Assert.Equal("logs/new", Assert.Single((await Read()).Entries).Name);
+        Assert.Equal((1L, "directory_alias", "ready"), Assert.Single(measurements.Removals));
+    }
+
+    [Fact]
+    public async Task ReadyProbesOnSameEntry_MakeProgressWithoutRetry()
+    {
+        await using var index = NewIndex(time: new ManualClock());
+        var oldEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var newEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseOld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseNew = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var probes = 0;
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (_, _) => (new ListingCandidates([], new()), false),
+            _ =>
+            {
+                switch (Interlocked.Increment(ref probes))
+                {
+                    case 1:
+                        oldEntered.SetResult();
+                        releaseOld.Task.GetAwaiter().GetResult();
+                        break;
+                    case 2:
+                        newEntered.SetResult();
+                        releaseNew.Task.GetAwaiter().GetResult();
+                        break;
+                }
+                return true;
+            }, CancellationToken.None);
+
+        Assert.Empty((await Read()).Entries);
+        var older = Task.Run(() => index.Changed("bucket", "c"));
+        Task? newer = null;
+        try
+        {
+            await oldEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            newer = Task.Run(() => index.Changed("bucket", "c"));
+            await newEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            releaseOld.SetResult();
+            await older.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var during = await Task.Run(Read).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(newer.IsCompleted);
+            Assert.Equal(2, Volatile.Read(ref probes));
+            Assert.Equal("hit", during.Statistics.IndexOutcome);
+            Assert.Equal("c", Assert.Single(during.Entries).Name);
+        }
+        finally
+        {
+            releaseOld.TrySetResult();
+            releaseNew.TrySetResult();
+        }
+
+        await newer!.WaitAsync(TimeSpan.FromSeconds(5));
+        var after = await Read();
+        Assert.Equal("hit", after.Statistics.IndexOutcome);
+        Assert.Equal("c", Assert.Single(after.Entries).Name);
+    }
+
+    [Fact]
+    public async Task CurrentReadyProbeFailure_DiscardsOnlyFailedIndexAndReconcilesOthers()
+    {
+        using var measurements = new ListingMeasurements();
+        await using var index = NewIndex(time: new ManualClock());
+        var rootQuery = new ListingQuery(BucketType.GeneralPurpose);
+        var prefixQuery = new ListingQuery(BucketType.GeneralPurpose, prefix: "c");
+        var error = new IOException("Probe failed");
+        ListingQuery? failedQuery = null;
+        var probes = 0;
+        var published = false;
+        Task<ListingCandidates> Read(ListingQuery query) => index.GetAsync("bucket", query, (observer, _) =>
+        {
+            if (published) observer?.Invoke("c", false);
+            return (new ListingCandidates([], new()), false);
+        }, _ =>
+        {
+            if (++probes != 1) return published;
+            failedQuery = query;
+            throw error;
+        }, CancellationToken.None);
+
+        Assert.Empty((await Read(rootQuery)).Entries);
+        Assert.Empty((await Read(prefixQuery)).Entries);
+        published = true;
+        Assert.Same(error, Assert.Throws<IOException>(() => index.Changed("bucket", "c")));
+        Assert.Equal(2, probes);
+        Assert.Equal((1L, "mutation_probe_error", "ready"), Assert.Single(measurements.Removals));
+
+        var healthy = await Read(failedQuery == rootQuery ? prefixQuery : rootQuery);
+        Assert.Equal("hit", healthy.Statistics.IndexOutcome);
+        Assert.Equal("c", Assert.Single(healthy.Entries).Name);
+        var rebuilt = await Read(failedQuery!);
+        Assert.Equal("build", rebuilt.Statistics.IndexOutcome);
+        Assert.Equal("c", Assert.Single(rebuilt.Entries).Name);
+    }
+
+    [Theory]
+    [InlineData(null, "repo/next/new")]
+    [InlineData("/", "repo/next/")]
+    public async Task PostPublicationProbePermissionError_InvalidatesInsteadOfTreatingNameAsMissing(
+        string? delimiter, string expectedName)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        const string bucket = "bucket";
+        const string newKey = "repo/next/new";
+        var parent = Path.Combine(_root, bucket, "repo");
+        var existing = Path.Combine(parent, "existing");
+        Directory.CreateDirectory(parent);
+        File.WriteAllText(existing, "old");
+        var originalMode = File.GetUnixFileMode(parent);
+        File.SetUnixFileMode(parent, UnixFileMode.None);
+        try { if (File.Exists(existing)) return; } // A privileged runner may bypass search permissions.
+        finally { File.SetUnixFileMode(parent, originalMode); }
+
+        using var measurements = new ListingMeasurements();
+        var activityId = Activity.Current!.Id;
+        var storage = CreateStorage();
+        var query = new ListingQuery(BucketType.GeneralPurpose, "repo/", delimiter);
+        Assert.Equal("repo/existing", Assert.Single((await storage.ListDataCandidatesAsync(bucket, query)).Entries).Name);
+        await using var write = await storage.BeginWriteAsync(bucket, newKey);
+        await write.Stream.WriteAsync(new byte[] { 1 });
+        using var prepared = await write.SealAsync();
+
+        // Change access after the atomic move, not while opening or writing the data.
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, sink) =>
+        {
+            if (instrument.Meter.Name == "Lamina.Storage.Operations" && instrument.Name == "storage.io.duration")
+                sink.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<double>((_, _, tags, _) =>
+        {
+            if (!OperatingSystem.IsWindows() && Activity.Current?.Id == activityId && tags[0].Value is "commit_data")
+                File.SetUnixFileMode(parent, UnixFileMode.None);
+        });
+        listener.Start();
+        try { await storage.CommitPreparedDataAsync(prepared); }
+        finally { File.SetUnixFileMode(parent, originalMode); }
+
+        var after = await storage.ListDataCandidatesAsync(bucket, query);
+        Assert.Equal("build", after.Statistics.IndexOutcome);
+        Assert.Equal(["repo/existing", expectedName], after.Entries.Select(entry => entry.Name));
+        Assert.Equal((1L, "mutation_probe_error", "ready"), Assert.Single(measurements.Removals));
+    }
+
+    [Fact]
+    public async Task MutationWithManyWarmScopes_DoesNotAllocateProjectedNamesBeforeFirstProbe()
+    {
+        await using var index = NewIndex(time: new ManualClock());
+        const int scopes = 250;
+        var key = string.Concat(Enumerable.Repeat("dir/", scopes)) + "object";
+        long start = 0, beforeFirstProbe = 0;
+        var probes = 0;
+        bool Exists(ListingEntry _)
+        {
+            if (++probes == 1) beforeFirstProbe = GC.GetAllocatedBytesForCurrentThread() - start;
+            return false;
+        }
+
+        for (var i = 0; i < scopes; i++)
+        {
+            var query = new ListingQuery(BucketType.GeneralPurpose, key[..(i * 4)], "/");
+            var ready = await index.GetAsync("bucket", query, (_, _) => (new ListingCandidates([], new()), false),
+                Exists, CancellationToken.None);
+            Assert.Equal("build", ready.Statistics.IndexOutcome);
+        }
+
+        start = GC.GetAllocatedBytesForCurrentThread();
+        index.Changed("bucket", key);
+
+        Assert.Equal(scopes, probes);
+        // One scope snapshot and one projected name, not hundreds of long strings.
+        Assert.InRange(beforeFirstProbe, 0, 64 * 1024);
+    }
+
+    [Fact]
+    public async Task OverwritesAndDeletionOfReadyEntry_WorkEvenAtExactBudget()
+    {
+        using var measurements = new ListingMeasurements();
+        // Exactly the state for "bucket" (524 bytes) plus one one-letter name (260 bytes).
+        await using var index = NewIndex(sizeLimit: 784, time: new ManualClock());
+        var probes = 0;
+        var exists = true;
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (observer, _) =>
+            {
+                if (exists) observer?.Invoke("c", false);
+                return (new ListingCandidates([], new()), false);
+            }, _ => { probes++; return exists; }, CancellationToken.None);
+
+        Assert.Equal("build", (await Read()).Statistics.IndexOutcome);
+        for (var i = 0; i < 10; i++) index.Changed("bucket", "c");
+
+        var after = await Read();
+        Assert.Equal("hit", after.Statistics.IndexOutcome);
+        Assert.Equal("c", Assert.Single(after.Entries).Name);
+
+        exists = false;
+        index.Changed("bucket", "c");
+        var afterDelete = await Read();
+        Assert.Equal("hit", afterDelete.Statistics.IndexOutcome);
+        Assert.Empty(afterDelete.Entries);
+        Assert.Equal(11, probes);
+        Assert.Empty(measurements.Removals);
+    }
+
+    [Fact]
+    public async Task ReadyProbeFromResetIndex_DoesNotChangeReplacementIndex()
+    {
+        using var measurements = new ListingMeasurements();
+        await using var index = NewIndex(time: new ManualClock());
+        var observed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        Task<ListingCandidates> Read(string name) => index.GetAsync("bucket", query, (observer, _) =>
+        {
+            observer?.Invoke(name, false);
+            return (new ListingCandidates([], new()), false);
+        }, _ =>
+        {
+            observed.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            return true;
+        }, CancellationToken.None);
+
+        Assert.Equal("a", Assert.Single((await Read("a")).Entries).Name);
+        var put = Task.Run(() => index.Changed("bucket", "c"));
+        try
+        {
+            await observed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Run(() => index.InvalidateBucket("bucket")).WaitAsync(TimeSpan.FromSeconds(5));
+            var rebuilt = await Read("d").WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("build", rebuilt.Statistics.IndexOutcome);
+            Assert.Equal("d", Assert.Single(rebuilt.Entries).Name);
+        }
+        finally { release.TrySetResult(); }
+        await put.WaitAsync(TimeSpan.FromSeconds(5));
+        var after = await Read("d");
+        Assert.Equal("hit", after.Statistics.IndexOutcome);
+        Assert.Equal("d", Assert.Single(after.Entries).Name);
+        Assert.Equal((1L, "explicit_bucket_reset", "ready"), Assert.Single(measurements.Removals));
+    }
+
+    [Fact]
     public async Task BucketInvalidationAndUnusualDelimiterMutation_ForceRebuild()
     {
         await using var index = NewIndex();
@@ -518,9 +1105,52 @@ public sealed class FilesystemListingIndexTests : IDisposable
         Assert.Equal(3, scans);
     }
 
+    [Theory]
+    [InlineData("unusual_delimiter")]
+    [InlineData("explicit_bucket_reset")]
+    [InlineData("explicit_global_reset")]
+    public async Task SharedBuild_InvalidationsPreserveFirstRemovalReason(string firstReason)
+    {
+        using var measurements = new ListingMeasurements();
+        await using var index = NewIndex();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose, delimiter: "-"),
+            (_, _) =>
+            {
+                entered.TrySetResult();
+                release.Task.GetAwaiter().GetResult();
+                return (new ListingCandidates([new("a-", true)], new()), false);
+            }, _ => true, CancellationToken.None);
+        var invalidations = new Dictionary<string, Action>
+        {
+            ["unusual_delimiter"] = () => index.Changed("bucket", "a-key"),
+            ["explicit_bucket_reset"] = () => index.InvalidateBucket("bucket"),
+            ["explicit_global_reset"] = index.InvalidateAll,
+        };
+        var owner = Read();
+        Task<ListingCandidates> waiter;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            waiter = Read();
+            invalidations[firstReason]();
+            foreach (var (reason, invalidate) in invalidations)
+                if (reason != firstReason) invalidate();
+        }
+        finally { release.TrySetResult(); }
+
+        var results = await Task.WhenAll(owner, waiter).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.All(results, result => Assert.Equal("fallback_" + firstReason, result.Statistics.IndexOutcome));
+        Assert.Equal((1L, firstReason, "building"), Assert.Single(measurements.Removals));
+        Assert.Equal(2L, measurements.Fallbacks.Sum(sample => sample.Value));
+        Assert.All(measurements.Fallbacks, sample => Assert.Equal(firstReason, sample.Reason));
+    }
+
     [Fact]
     public async Task MemoryPressure_EvictsLeastRecentlyUsedIndex()
     {
+        using var measurements = new ListingMeasurements();
         var time = new ManualClock();
         await using var index = NewIndex(sizeLimit: 1700, time: time);
         var scans = new Dictionary<string, int>();
@@ -536,9 +1166,12 @@ public sealed class FilesystemListingIndexTests : IDisposable
         await Read("b");
         time.Advance(1);
         await Read("a");
+        Assert.Empty(measurements.Removals);
         await Read("c");
         await Read("a");
         Assert.Equal(1, scans["a"]);
+        Assert.Equal((1L, "budget_eviction", "ready"), Assert.Single(measurements.Removals));
+        Assert.Empty(measurements.Fallbacks);
         await Read("b");
         Assert.Equal(2, scans["b"]);
     }
@@ -578,6 +1211,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
     public async Task MutationThroughDirectoryAlias_InvalidatesCachedTargetPrefix(bool anotherBucket)
     {
         if (OperatingSystem.IsWindows()) return;
+        using var measurements = new ListingMeasurements();
         var targetBucket = anotherBucket ? "target" : "bucket";
         Directory.CreateDirectory(Path.Combine(_root, "bucket"));
         Directory.CreateDirectory(Path.Combine(_root, targetBucket, "real"));
@@ -599,6 +1233,9 @@ public sealed class FilesystemListingIndexTests : IDisposable
         var afterDelete = await storage.ListDataCandidatesAsync(targetBucket, query);
         Assert.Equal("real/existing", Assert.Single(afterDelete.Entries).Name);
         Assert.True(afterDelete.Statistics.ScannedEntries > 0);
+        Assert.Collection(measurements.Removals,
+            sample => Assert.Equal((1L, "directory_alias", "ready"), sample),
+            sample => Assert.Equal((1L, "directory_alias", "ready"), sample));
     }
 
     [Theory]
@@ -608,6 +1245,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
     [InlineData("visible/.lamina-meta/file", "/")]
     public async Task HiddenNameMutation_MatchesColdScannerIncludingVisibleParent(string key, string? delimiter)
     {
+        using var measurements = new ListingMeasurements();
         Directory.CreateDirectory(Path.Combine(_root, "bucket"));
         var indexed = CreateStorage(metadataMode: MetadataStorageMode.SeparateDirectory);
         var scanner = CreateStorage(enabled: false, metadataMode: MetadataStorageMode.SeparateDirectory);
@@ -626,6 +1264,9 @@ public sealed class FilesystemListingIndexTests : IDisposable
         await indexed.DeleteDataAsync("bucket", key);
         Assert.Equal((await scanner.ListDataCandidatesAsync("bucket", query)).Entries,
             (await indexed.ListDataCandidatesAsync("bucket", query)).Entries);
+        Assert.Collection(measurements.Removals,
+            sample => Assert.Equal((1L, "hidden_key", "ready"), sample),
+            sample => Assert.Equal((1L, "hidden_key", "ready"), sample));
     }
 
     [Fact]
@@ -641,6 +1282,49 @@ public sealed class FilesystemListingIndexTests : IDisposable
                 return (new ListingCandidates([], new()), false);
             }, _ => true, CancellationToken.None);
         Assert.Equal(2, scans);
+    }
+
+    private sealed class ListingMeasurements : IDisposable
+    {
+        private readonly MeterListener _listener = new();
+        private readonly Activity _activity = new Activity("lamina-listing-index-test").Start();
+
+        public ConcurrentQueue<(long Value, string? Reason, string? State)> Removals { get; } = new();
+        public ConcurrentQueue<(long Value, string? Reason)> Fallbacks { get; } = new();
+
+        public ListingMeasurements()
+        {
+            _listener.InstrumentPublished = (instrument, listener) =>
+            {
+                if (instrument.Meter.Name == "Lamina.Storage.Listing" &&
+                    instrument.Name is "listing.index.removals" or "listing.index.fallbacks")
+                    listener.EnableMeasurementEvents(instrument);
+            };
+            _listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
+            {
+                if (Activity.Current?.Id != _activity.Id) return;
+                var labels = tags.ToArray().ToDictionary(x => x.Key, x => x.Value as string);
+                if (instrument.Name == "listing.index.removals")
+                    Removals.Enqueue((value, labels.GetValueOrDefault("reason"), labels.GetValueOrDefault("state")));
+                else
+                    Fallbacks.Enqueue((value, labels.GetValueOrDefault("reason")));
+            });
+            _listener.Start();
+        }
+
+        public void Dispose()
+        {
+            _listener.Dispose();
+            _activity.Dispose();
+        }
+    }
+
+    private sealed class ParkedContinuation : SynchronizationContext
+    {
+        public TaskCompletionSource<Action> Posted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override void Post(SendOrPostCallback callback, object? state) =>
+            Posted.SetResult(() => callback(state));
     }
 
     private sealed class ManualClock : TimeProvider

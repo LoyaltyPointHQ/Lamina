@@ -55,7 +55,8 @@ internal static class MetricCatalog
             ["path", "operation"], [0, 1, 10, 100, 1000, 10000, 100000, 250000, 500000, 1000000, 2500000, 5000000, 10000000]));
         Add("listing.index.hits", "Listing queries served by the in-memory index.");
         Add("listing.index.builds", "Index builds admitted.");
-        Add("listing.index.fallbacks", "Listing index fallbacks.", "reason");
+        Add("listing.index.fallbacks", "Requests taking the index fallback path, by cause (including build saturation without a removal).", "reason");
+        Add("listing.index.removals", "In-memory listing index generations discarded, counted once regardless of the number of waiting requests.", "reason", "state");
         Add("listing.index.estimated_bytes", "Estimated memory retained by the listing index.");
         Add("listing.phase.duration", "Duration of each LIST processing phase; phases are not additive.", "phase", "outcome");
 

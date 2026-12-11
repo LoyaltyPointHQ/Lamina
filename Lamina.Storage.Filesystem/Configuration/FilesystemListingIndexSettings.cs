@@ -4,8 +4,8 @@ namespace Lamina.Storage.Filesystem.Configuration;
 public sealed class FilesystemListingIndexSettings
 {
     public bool Enabled { get; set; } = true;
-    public int AbsoluteExpirationSeconds { get; set; } = 300;
-    public int SlidingExpirationSeconds { get; set; } = 10;
+    public int AbsoluteExpirationSeconds { get; set; } = 3600;
+    public int SlidingExpirationSeconds { get; set; } = 30;
     public long SizeLimit { get; set; } = 128 * 1024 * 1024;
     public int MaxConcurrentBuilds { get; set; } = 2;
 }

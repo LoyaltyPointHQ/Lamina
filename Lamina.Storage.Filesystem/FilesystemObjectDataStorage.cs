@@ -589,9 +589,22 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
             prefix, query.Delimiter);
         return await _listingIndex.GetAsync(Path.Combine(_dataDirectory, bucketName), query,
             (observer, isAbandoned, token) => Scan(query, observer, isAbandoned, token),
-            entry => entry.IsCommonPrefix ? Directory.Exists(GetDataPath(bucketName, entry.Name))
-                : File.Exists(GetDataPath(bucketName, entry.Name)), cancellationToken, indexQuery,
+            entry => ProbeListingEntry(bucketName, entry), cancellationToken, indexQuery,
             prefix == query.Prefix ? null : (observer, isAbandoned, token) => Scan(indexQuery, observer, isAbandoned, token));
+    }
+
+    private bool ProbeListingEntry(string bucketName, ListingEntry entry)
+    {
+        // Exists hides access and I/O failures. Only genuine absence or a type
+        // mismatch is evidence that this object or common prefix should be removed.
+        try
+        {
+            var path = Path.TrimEndingDirectorySeparator(GetDataPath(bucketName, entry.Name));
+            var attributes = File.GetAttributes(path);
+            return ((attributes & FileAttributes.Directory) != 0) == entry.IsCommonPrefix;
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
     }
 
     private bool HasIndexedDirectoryAlias(string dataPath)
@@ -606,11 +619,21 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
 
     private void NotifyListingChange(string bucketName, string key, bool aliasesDirectory)
     {
-        if (aliasesDirectory) _listingIndex?.InvalidateAll();
+        if (aliasesDirectory) _listingIndex?.InvalidateAll(ListingIndexRemovalReason.DirectoryAlias);
         // Hidden writes can still create visible parent directories/CommonPrefixes.
         // Rebuild instead of either publishing a hidden name or ignoring the mutation.
-        else if (!IsVisibleInListing(key)) _listingIndex?.InvalidateBucket(Path.Combine(_dataDirectory, bucketName));
-        else _listingIndex?.Changed(Path.Combine(_dataDirectory, bucketName), key);
+        else if (!IsVisibleInListing(key))
+            _listingIndex?.InvalidateBucket(Path.Combine(_dataDirectory, bucketName), ListingIndexRemovalReason.HiddenKey);
+        else
+        {
+            try { _listingIndex?.Changed(Path.Combine(_dataDirectory, bucketName), key); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
+            {
+                // Changed handles index invalidation. The mutation already succeeded;
+                // a cache probe must not prevent the caller's metadata bookkeeping.
+                _logger.LogWarning(ex, "Listing index probe failed after changing {Bucket}/{Key}", bucketName, key);
+            }
+        }
     }
 
     private string GetDataPath(string bucketName, string key)
