@@ -13,6 +13,7 @@ replicaCount: 1
 # Image configuration
 image:
   repository: ghcr.io/loyaltypointhq/lamina
+  tag: ""  # Defaults to Chart.AppVersion; use an immutable tag with ImageStream.
   pullPolicy: IfNotPresent
 
 # ImageStream configuration (OpenShift only)

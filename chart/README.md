@@ -62,7 +62,7 @@ Key configuration options:
 | `platform.type` | Platform type (`auto`, `kubernetes`, `openshift`) | `auto` |
 | `replicaCount` | Number of replicas | `1` |
 | `image.repository` | Container image repository | `ghcr.io/loyaltypointhq/lamina` |
-| `image.tag` | Container image tag | `Chart.AppVersion` |
+| `image.tag` | Container image tag; use an immutable version with ImageStream | `Chart.AppVersion` |
 | `imageStream.enabled` | Enable ImageStream (OpenShift) | `auto` |
 | `service.type` | Kubernetes service type | `ClusterIP` |
 | `service.port` | Service port | `80` |
@@ -279,6 +279,33 @@ imageStream:
   enabled: true
 ```
 
+#### Versioned ImageStreams on OpenShift
+
+With ImageStream enabled, both the imported tag and the Deployment's image in
+the integrated registry use `image.tag` (or `Chart.AppVersion` if unset). A new
+tag changes the Pod template and triggers a rollout, even if nothing else in
+the chart changes. Import is asynchronous: new Pods retry if the new tag is not
+yet available. Periodic import remains enabled so OpenShift can retry after an
+upstream outage. The chart rejects `image.tag: latest` in ImageStream mode. Use
+a new tag whenever the image content changes; don't republish a release tag.
+
+`referencePolicy: Local` uses the integrated registry for ImageStream-based
+pull references. The registry can serve cached images during an upstream outage,
+but importing a tag alone does not copy its layers. For offline upgrades and
+rollbacks, mirror the required images (including manifests and layers for the
+target architectures) ahead of time into a registry with persistent storage
+and verify they can be pulled without the source registry. See the [OpenShift
+ImageStream API](https://docs.redhat.com/en/documentation/openshift_container_platform/4.18/html/image_apis/imagestream-image-openshift-io-v1).
+
+When upgrading a release that previously used `:latest`, keep the same
+ImageStream and upgrade it in place. The chart stops tracking `latest`; it does
+not repoint it to the new version. Retain the old imported tags and registry
+content while existing Pods or Helm rollback revisions still reference them.
+Check that the old reference is pullable before upgrading; rolling back to a
+pre-migration chart still uses `:latest`. If `imageStream.namespace` points to a
+different project, ensure the matching version tag exists in that shared
+ImageStream too.
+
 ## Usage Examples
 
 ### Deploy to OpenShift with Persistent Storage
@@ -386,17 +413,15 @@ kubectl delete namespace lamina
 
 ### ImagePullBackOff on OpenShift
 
-If using ImageStream and getting image pull errors:
+If the integrated registry cannot serve the version used by the Deployment,
+check or retry the import of that tag. For a release named `lamina` in the
+`lamina` namespace using version `1.3.3` and the default ImageStream name:
 
-1. Check the ImageStream:
-   ```bash
-   oc get imagestream lamina -o yaml
-   ```
-
-2. Manually import the image:
-   ```bash
-   oc import-image lamina:latest --from=docker.io/yourreg/lamina:latest --confirm
-   ```
+```bash
+oc get imagestream lamina-lamina-chart -n lamina
+oc get istag lamina-lamina-chart:1.3.3 -n lamina
+oc import-image lamina-lamina-chart:1.3.3 -n lamina
+```
 
 ### Permission Denied on OpenShift
 
@@ -481,6 +506,14 @@ helm install lamina oci://ghcr.io/loyaltypointhq/lamina/lamina --dry-run --debug
 
 # Template specific values
 helm template lamina oci://ghcr.io/loyaltypointhq/lamina/lamina -f values-prod.yaml
+```
+
+Run the ImageStream render regression checks with Helm, Mike Farah `yq` v4 and
+`jq` after fetching chart dependencies:
+
+```bash
+helm dependency update chart
+bash tests/chart/imagestream.sh
 ```
 
 ## License

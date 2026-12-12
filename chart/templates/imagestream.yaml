@@ -9,12 +9,12 @@ spec:
   lookupPolicy:
     local: false
   tags:
-    - name: latest
+    - name: {{ include "lamina.imageTag" . | quote }}
       from:
         kind: DockerImage
-        name: {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+        name: {{ include "lamina.sourceImage" . | quote }}
       importPolicy:
         scheduled: true
       referencePolicy:
-        type: Source
+        type: Local
 {{- end }}

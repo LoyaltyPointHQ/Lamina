@@ -126,16 +126,30 @@ Determine if ImageStream should be enabled
 {{- end }}
 
 {{/*
+Resolve the version shared by the upstream image and its ImageStream tag.
+*/}}
+{{- define "lamina.imageTag" -}}
+{{- $tag := .Values.image.tag | default .Chart.AppVersion | toString -}}
+{{- if and (eq $tag "latest") (eq (include "lamina.imageStreamEnabled" .) "true") -}}
+{{- fail "image.tag must not be latest when ImageStream is enabled; use an immutable version tag" -}}
+{{- end -}}
+{{- $tag -}}
+{{- end -}}
+
+{{- define "lamina.sourceImage" -}}
+{{- printf "%s:%s" .Values.image.repository (include "lamina.imageTag" .) -}}
+{{- end -}}
+
+{{/*
 Get the image reference
 */}}
 {{- define "lamina.image" -}}
-{{- if eq (toString (include "lamina.imageStreamEnabled" .)) "true" }}
+{{- if eq (include "lamina.imageStreamEnabled" .) "true" }}
 {{- $namespace := .Values.imageStream.namespace | default .Release.Namespace }}
 {{- $imageName := .Values.imageStream.name | default (include "lamina.fullname" .) }}
-{{- printf "image-registry.openshift-image-registry.svc:5000/%s/%s:latest" $namespace $imageName }}
+{{- printf "image-registry.openshift-image-registry.svc:5000/%s/%s:%s" $namespace $imageName (include "lamina.imageTag" .) }}
 {{- else }}
-{{- $tag := .Values.image.tag | default .Chart.AppVersion }}
-{{- printf "%s:%s" .Values.image.repository $tag }}
+{{- include "lamina.sourceImage" . }}
 {{- end }}
 {{- end }}
 

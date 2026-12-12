@@ -780,6 +780,11 @@ mkdir -p /tmp/laminas/data/test-bucket/new-folder
 ## Helm Chart Features
 
 - **Platform detection**: Kubernetes vs OpenShift
+- **OpenShift ImageStream**: The Deployment pulls the release tag from the
+  integrated registry (`image.tag` or `Chart.AppVersion`), not `latest`.
+  Scheduled imports retry after upstream failures; `referencePolicy: Local`
+  supports pull-through caching. Offline rollout and rollback require images
+  mirrored ahead of time, including their layers. See the [chart guide](chart/README.md#versioned-imagestreams-on-openshift).
 - **Storage options**: In-memory or filesystem with PVs
 - **Redis integration**: Optional distributed locking
 - **Security**: Automatic secret management
