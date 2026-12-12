@@ -99,5 +99,4 @@ jobs:
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ${{ env.REGISTRY }} --username ${{ github.actor }} --password-stdin
 
           # Push the chart
-          CHART_FILE=$(ls lamina-*.tgz)
-          helm push $CHART_FILE oci://${{ env.REGISTRY }}/$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')/
+          helm push lamina-*.tgz "oci://${REGISTRY}/${IMAGE_NAME,,}"
