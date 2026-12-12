@@ -303,7 +303,7 @@ Note: Authentication now uses the standard ASP.NET Core authentication framework
 `LockManager` setting is rejected at startup. Both providers expose the existing
 file and object publication locks. Redis also provides a shared filesystem LIST
 index when enabled. Both use the same `Redis:Database` (default `0`) and optional
-`Redis:KeyPrefix` (default empty). See the [deployment and activation procedure](README.md#shared-filesystem-list-index).
+`Redis:KeyPrefix` (default empty). See the [deployment and recovery guidance](README.md#shared-filesystem-list-index).
 
 Redis lock acquisition failures are infrastructure errors, not evidence of a missing
 bucket/upload. Multipart requests return safe `InternalError` XML (HTTP 500), not
@@ -505,7 +505,7 @@ is independently opt-in. Example settings with both enabled:
 {
   "ListingIndex": {
     "Enabled": true,
-    "AbsoluteExpirationSeconds": 3600,
+    "AbsoluteExpirationSeconds": 1800,
     "SlidingExpirationSeconds": 30,
     "SizeLimit": 134217728,
     "MaxConcurrentBuilds": 2
@@ -528,10 +528,10 @@ is independently opt-in. Example settings with both enabled:
   It stores objects and common prefixes,
   including visible empty directories. Multipart prefixes remain freshly merged
   by the facade. GeneralPurpose/Directory ordering and token formats are unchanged.
-- Absolute lifetime is measured from scan start; listing reads extend only the
-  30-second idle lifetime. Mutations do not extend either lifetime. Expired indexes
-  are rebuilt before serving; no stale-while-revalidate. A pause of at least 30 seconds
-  or a traversal of at least one hour can cause additional scans.
+- The absolute lifetime defaults to 30 minutes from scan start; listing reads extend
+  only the 30-second idle lifetime. Mutations do not extend either lifetime. Expired
+  indexes are rebuilt before serving; no stale-while-revalidate. A pause of at least
+  30 seconds or a traversal of at least 30 minutes can cause additional scans.
 - In memory mode publish/delete operations update cached names; unusual delimiters and
   directory aliases use conservative invalidation/fallback. Other replicas and
   direct filesystem changes are observed on rebuild, so the enabled index weakens
@@ -539,10 +539,14 @@ is independently opt-in. Example settings with both enabled:
   or a frozen pagination snapshot.
 - In Redis mode, GeneralPurpose shares a canonical directory index and Directory
   indexes the exact request prefix, so each read returns only the bounded ordered page.
-  Visible mutations fence the relevant generation before touching the filesystem and
-  invalidate it again on completion. Reads and builders cannot use old generations;
-  when coordination is unavailable, LIST uses the bounded scanner. A restart
-  without an activation key cannot automatically re-enable the index.
+  Visible mutations mark the relevant generation before touching the filesystem and
+  invalidate the current generation on completion, even after an epoch change.
+  Completion preserves other writers' markers. Reads and builders cannot use old
+  generations; LIST uses the bounded scanner when coordination is unavailable or
+  there are active markers. Lamina creates the internal index epoch on demand without
+  operator activation. If both the marker and completion notification are lost,
+  a rebuilt index can remain stale until absolute expiration. This behavior applies
+  to the name index, not to recovery of lost Redis locks.
 - The estimated 128 MiB local budget includes names, build state and mutation journals.
   Memory pressure evicts least-recently-used indexes. Oversized/unstable builds,
   directory symlinks and build saturation fall back to the bounded scanner.

@@ -320,7 +320,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
             _ => true, CancellationToken.None);
         Assert.Equal("build", (await Read()).Statistics.IndexOutcome);
         // Keep the 15-minute build hot until one second before its absolute deadline.
-        for (var elapsed = 15 * 60; elapsed < 3600 - 20; elapsed += 20)
+        for (var elapsed = 15 * 60; elapsed < 30 * 60 - 20; elapsed += 20)
         {
             time.Advance(20);
             await Read();
@@ -353,7 +353,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
         var result = await index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
             (_, _) =>
             {
-                time.Advance(3600);
+                time.Advance(30 * 60);
                 return (new ListingCandidates([new("a", false)], new()), false);
             }, _ => true, CancellationToken.None);
 

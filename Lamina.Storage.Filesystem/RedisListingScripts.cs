@@ -1,6 +1,6 @@
 namespace Lamina.Storage.Filesystem;
 
-/// <summary>Single-primary Redis transactions. The activation key is only ever written by an operator.</summary>
+/// <summary>Single-primary Redis transactions for the disposable LIST index.</summary>
 internal static class RedisListingScripts
 {
     // StackExchange.Redis gates the general-purpose IServer.Info API behind
@@ -11,10 +11,16 @@ internal static class RedisListingScripts
         """;
 
     private const string State = """
-        local function active_epoch()
+        local function current_epoch()
             local epoch = redis.call('GET', KEYS[1])
             if epoch and #epoch == 32 and string.match(epoch, '^[0-9a-fA-F]+$') and
                 redis.call('PTTL', KEYS[1]) == -1 then return epoch end
+        end
+        local function ensure_epoch(candidate)
+            local epoch = current_epoch()
+            if epoch then return epoch end
+            redis.call('SET', KEYS[1], candidate)
+            return candidate
         end
         local function generation(key, epoch)
             if redis.call('HGET', key, 'epoch') == epoch then
@@ -34,10 +40,9 @@ internal static class RedisListingScripts
         end
         """ + "\n";
 
-    // KEYS: activation, mutation state. ARGV: mutation ID (also a fresh generation).
+    // KEYS: epoch, mutation state. ARGV: mutation ID (also a fresh generation).
     internal const string BeginMutation = State + """
-        local epoch = active_epoch()
-        if not epoch then return false end
+        local epoch = ensure_epoch(ARGV[1])
         if redis.call('HGET', KEYS[2], 'epoch') ~= epoch then redis.call('DEL', KEYS[2]) end
         -- A potentially paused writer must never become untracked just because time passes.
         redis.call('PERSIST', KEYS[2])
@@ -47,15 +52,18 @@ internal static class RedisListingScripts
 
     // ARGV: owning epoch, mutation ID, new generation, clean state lifetime.
     internal const string EndMutation = State + """
-        if active_epoch() ~= ARGV[1] or redis.call('HGET', KEYS[2], 'epoch') ~= ARGV[1] or
-            redis.call('HEXISTS', KEYS[2], ARGV[2]) == 0 then return 0 end
+        local epoch = current_epoch()
+        -- With no current state, no ready or in-progress index can reference it.
+        if not epoch or redis.call('HGET', KEYS[2], 'epoch') ~= epoch then return 1 end
+        -- The disk change still invalidates the current generation after an epoch loss,
+        -- but it never clears a marker owned by a different mutation or epoch.
         redis.call('HSET', KEYS[2], 'generation', ARGV[3])
-        redis.call('HDEL', KEYS[2], ARGV[2])
+        if epoch == ARGV[1] then redis.call('HDEL', KEYS[2], ARGV[2]) end
         if redis.call('HLEN', KEYS[2]) == 2 then redis.call('PEXPIRE', KEYS[2], ARGV[4]) end
         return 1
         """;
 
-    // Scope KEYS: activation, volume state, bucket state, manifest, scope lease,
+    // Scope KEYS: epoch, volume state, bucket state, manifest, scope lease,
     // volume lease deadlines, reservation charges, reservation deadlines.
     private const string Scope = State + """
         local function now_ms()
@@ -84,8 +92,7 @@ internal static class RedisListingScripts
     // ARGV: payload key prefix, lower/upper lex bounds, candidate limit, idle TTL,
     // build ID, absolute TTL, build lease TTL, concurrent build limit.
     internal const string ReadOrAcquire = Scope + """
-        local epoch = active_epoch()
-        if not epoch then return { 'inactive' } end
+        local epoch = ensure_epoch(ARGV[6])
         local volume, volume_dirty = generation(KEYS[2], epoch)
         local bucket, bucket_dirty = generation(KEYS[3], epoch)
         if volume_dirty or bucket_dirty then return { 'dirty' } end
@@ -124,7 +131,7 @@ internal static class RedisListingScripts
     // build's reservation and its scope lease are both live.
     private const string Build = Scope + """
         local function is_current()
-            local epoch = active_epoch()
+            local epoch = current_epoch()
             if epoch ~= ARGV[1] or redis.call('GET', KEYS[5]) ~= ARGV[4] then return false end
             local volume, volume_dirty = generation(KEYS[2], epoch)
             local bucket, bucket_dirty = generation(KEYS[3], epoch)

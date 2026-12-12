@@ -23,7 +23,7 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
     private readonly FilesystemScanCoordinator _scans;
     private readonly ILogger<RedisFilesystemListingIndex> _logger;
     private readonly string _root;
-    private readonly string _activation;
+    private readonly string _epochKey;
     private readonly string _volume;
     private readonly long _absoluteMilliseconds;
     private readonly long _idleMilliseconds;
@@ -44,7 +44,7 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
             throw new ArgumentException("Listing index expiration, size and concurrency limits must be valid.", nameof(settings));
         _database = redis.GetDatabase(options.Database);
         _root = options.QualifyKey("lamina:list:v1");
-        _activation = _root + ":active";
+        _epochKey = _root + ":active";
         _volume = _root + ":volume-state";
         _absoluteMilliseconds = _settings.AbsoluteExpirationSeconds * 1000L;
         _idleMilliseconds = _settings.SlidingExpirationSeconds * 1000L;
@@ -55,7 +55,7 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
     public async ValueTask<IAsyncDisposable> BeginMutationAsync(string bucket, bool volumeWide, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        RedisKey[] keys = [_activation, volumeWide ? _volume : BucketState(bucket)];
+        RedisKey[] keys = [_epochKey, volumeWide ? _volume : BucketState(bucket)];
         var id = NewId();
         try
         {
@@ -83,7 +83,7 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
             FilesystemListingIndex.RecordUnconfirmedMutation("begin");
         }
         cancellationToken.ThrowIfCancellationRequested();
-        throw new StorageOverloadedException("Shared LIST coordination is unavailable or has not been activated.");
+        throw new StorageOverloadedException("Shared LIST coordination is unavailable.");
     }
 
     public async Task<ListingCandidates> GetAsync(string bucket, ListingQuery query, ListingQuery indexQuery,
@@ -144,7 +144,6 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
         }
         return await ScanAsync(scan, status switch
         {
-            "inactive" => "redis_inactive",
             "dirty" => "redis_mutation_in_progress",
             "busy" => "build_saturation",
             _ => "redis_unavailable"
@@ -277,7 +276,7 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
         var identity = FormattableString.Invariant($"{bucket.Length}:{bucket}:{(int)indexQuery.Order}:{indexQuery.Delimiter}:{indexQuery.Prefix}");
         var scope = _root + ":index:" + Digest(identity);
         return new(indexQuery.Order, scope + ":names:",
-            [_activation, _volume, BucketState(bucket), scope + ":manifest", scope + ":lease",
+            [_epochKey, _volume, BucketState(bucket), scope + ":manifest", scope + ":lease",
                 _root + ":builds", _root + ":charges", _root + ":deadlines"]);
     }
 
@@ -317,15 +316,14 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
             // acknowledgement after the disk operation has actually stopped.
             try
             {
-                if ((long)await index.EvaluateAsync(RedisListingScripts.EndMutation, keys,
-                    [epoch, id, NewId(), index._absoluteMilliseconds]) == 1) return;
-                index._logger.LogWarning("Redis LIST mutation {MutationId} no longer belongs to the active epoch", id);
+                await index.EvaluateAsync(RedisListingScripts.EndMutation, keys,
+                    [epoch, id, NewId(), index._absoluteMilliseconds]);
             }
             catch (Exception ex) when (IsRedisFailure(ex))
             {
-                index._logger.LogWarning(ex, "Could not close the Redis LIST mutation marker {MutationId}; no filesystem rollback was attempted", id);
+                index._logger.LogWarning(ex, "Could not confirm the final Redis LIST invalidation for mutation {MutationId}; no filesystem rollback was attempted", id);
+                FilesystemListingIndex.RecordUnconfirmedMutation("end");
             }
-            FilesystemListingIndex.RecordUnconfirmedMutation("end");
         }
     }
 }

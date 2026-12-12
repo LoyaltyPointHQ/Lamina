@@ -302,9 +302,12 @@ bucket names, paths, tenants, digests, request IDs, credentials or exception tex
 
 For filesystem listing acceleration (enabled by default), see
 [Listing Index and Background Integrity Persistence](CLAUDE.md#listing-index-and-background-integrity-persistence).
-The name index uses a 1-hour absolute / 30-second sliding lifetime and a bounded
-memory budget. External changes can remain invisible until rebuild; with the local
-index this also applies to changes from other replicas. Use the
+Both local and shared name indexes default to a 30-minute absolute lifetime and a
+30-second idle timeout, with a bounded memory budget. Configure these defaults with
+`ListingIndex:AbsoluteExpirationSeconds` and `ListingIndex:SlidingExpirationSeconds`.
+Existing Redis entries retain the absolute deadline recorded when they were built.
+External changes can remain invisible until rebuild; with the local index this also
+applies to changes from other replicas. Use the
 [shared index](#shared-filesystem-list-index) for coordinated multi-replica writes.
 Generated ETags can also be persisted through an independently enabled background
 queue, which remains disabled by default. Set `ListingIndex:Enabled` to `false`
@@ -409,7 +412,7 @@ and Helm values (`config.StorageCoordinator`). Lamina rejects the old setting ev
 one is present. Replace any `Redis:LockKeyPrefix` or `Redis:StorageNamespace` with the single
 optional `Redis:KeyPrefix`. An empty prefix preserves the standard `lamina:lock:...` keys.
 Changing the prefix or database also changes the lock namespace; quiesce all writers
-before switching, then activate the index in the new namespace.
+before switching. The index initializes on demand in a fresh namespace.
 
 ```json
 {
@@ -449,32 +452,31 @@ server overhead, and other namespaces. Names beyond the budget use the bounded s
 
 Use an authoritative standalone Redis 6.2+ primary with `maxmemory-policy noeviction`. Its Lamina
 user must be allowed to query `INFO` for topology and eviction-policy checks,
-in addition to the commands used by locks and the index. AOF is not required; automatic failover,
+in addition to the commands used by locks and the index. Automatic failover,
 dynamic policy changes, and restoring older Redis state are not supported in this mode.
-Before first activation or after losing Redis state:
 
-1. Stop or quiesce **all** processes that can write to the volume, including jobs and old
-   replicas. Verify previously admitted filesystem operations have actually finished; a lost
-   pod heartbeat or expired Redis lock is not sufficient.
-2. Select the configured database in the Redis console (e.g. `SELECT 2` for `Database: 2`).
-   Explicitly activate the index with a fresh 32-digit hexadecimal UUID (no dashes):
-   `SET lamina:list:v1:active <new-UUID> NX` with an empty prefix, or
-   `SET media:lamina:list:v1:active <new-UUID> NX` with `KeyPrefix: media`.
-   For recovery of a namespace that still has an activation key and orphaned mutation markers,
-   select a new key prefix or database for all replicas, or remove the old activation key only
-   while quiesced and then activate a fresh UUID. Never reuse an activation UUID.
-3. Resume writes only with the same configuration on all writers.
+Lamina creates the index's internal epoch on demand, including after loss of the LIST epoch.
+No manual activation is required. Lamina marks visible filesystem mutations before the disk
+operation and invalidates the current generation on completion, even if the epoch changed.
+Completion does not clear other writers' markers. LIST name selection scans disk when Redis
+coordination is unavailable or the affected generation has active markers. New visible
+mutations cannot start without Redis coordination; LIST fallback does not bypass Redis locks.
 
-Without an active epoch, LIST name selection scans disk and new visible mutations cannot start.
-If Redis itself is unreachable, metadata operations that need a Redis lock can still fail;
-the name index fallback does not bypass those locks. A mutation
-invalidates the generation before and after the disk operation. If finishing coordination fails
-after a rename, Lamina does not revert the file; the relevant index stays unusable until
-coordination is resolved. An abandoned marker does not expire on its own. Changes made outside
-Lamina still become visible on index rebuild, not immediately.
+If the mutation marker was lost and the completion notification does not reach Redis, a rebuilt
+index can miss that change until its absolute lifetime expires. An orphaned marker that still
+exists does not expire on its own; LIST keeps scanning the affected scopes. Do not clear live
+coordination state. Changes made outside Lamina also become visible on index rebuild, not
+immediately.
 
-Monitor `lamina_listing_index_fallbacks_total` (notably `redis_unavailable`,
-`redis_inactive` and `redis_mutation_in_progress`) and
+**Index recovery does not recover publication locks.** Redis must not resume serving writers
+against reset lock state while earlier filesystem operations can still complete. If Redis loses
+its locks, keep writers from reaching it until all writers, including jobs and old replicas,
+have stopped and all admitted filesystem operations have finished. A lost pod heartbeat or
+expired Redis lock is not sufficient. In particular, automatic restart of memory-only Redis
+with active writers on a shared volume is not supported.
+
+Monitor `lamina_listing_index_fallbacks_total` (notably `redis_unavailable` and
+`redis_mutation_in_progress`) and
 `lamina_listing_index_redis_mutation_unconfirmed_total` (by `phase`).
 
 #### Docker Compose Examples

@@ -243,9 +243,16 @@ For the shared filesystem LIST index, enable `config.ListingIndex.Enabled`.
 `config.Redis.Database` (default `0`) and `config.Redis.KeyPrefix` (default empty)
 apply to both locks and the index. Use the same values on all writers. Remove the
 old `config.Redis.LockKeyPrefix` and `config.Redis.StorageNamespace` settings.
-Before accepting writes, follow the [epoch activation procedure](../README.md#shared-filesystem-list-index).
-The Redis subchart's memory-only standalone mode can be used, but size it for the shared
-index and keep `maxmemory-policy noeviction`. A Redis pod restart will require reactivation.
+Lamina versions with automatic LIST epoch creation need no manual activation. The absolute
+index lifetime defaults to 30 minutes (`config.ListingIndex.AbsoluteExpirationSeconds`);
+the 30-second idle timeout is unchanged. Size Redis for the shared index and keep
+`maxmemory-policy noeviction`.
+
+The Redis subchart defaults to memory-only standalone mode. A Redis pod restart in this mode
+loses publication locks as well as the cache. Automatic index recovery does not make that
+restart safe with active writers on a shared volume. If lock state is lost, prevent writers
+from reaching Redis again until all previously admitted filesystem operations have finished.
+See [shared index deployment and recovery](../README.md#shared-filesystem-list-index).
 
 ### Platform-Specific Configuration
 

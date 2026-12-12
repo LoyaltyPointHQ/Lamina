@@ -51,7 +51,10 @@ public sealed class RedisFilesystemListingIndexTests
     {
         await using var redis = await Replicas.ConnectAsync(database: 2);
         var query = new ListingQuery(BucketType.GeneralPurpose);
+        Assert.False(await redis.Database.KeyExistsAsync(redis.ActiveKey));
         Assert.Equal("build", (await Get(redis.A, Bucket, query, query, ["report"])).Statistics.IndexOutcome);
+        Assert.True(Guid.TryParseExact((string?)await redis.Database.StringGetAsync(redis.ActiveKey), "N", out _));
+        Assert.Null(await redis.Database.KeyTimeToLiveAsync(redis.ActiveKey));
         Assert.Equal("report", Assert.Single((await GetWithoutScan(redis.B, Bucket, query, query)).Entries).Name);
 
         var settings = Options.Create(redis.Settings);
@@ -110,9 +113,22 @@ public sealed class RedisFilesystemListingIndexTests
     }
 
     [RedisFact]
-    public async Task StaleColdBuild_CannotPublishAfterAnotherReplicaCompletesMutation()
+    public Task StaleColdBuild_CannotPublishAfterAnotherReplicaCompletesMutation() =>
+        AssertStaleBuildCannotPublish(loseEpoch: false);
+
+    [RedisFact]
+    public Task StaleColdBuild_CannotPublishAfterAnotherReplicaCompletesMutationFromLostEpoch() =>
+        AssertStaleBuildCannotPublish(loseEpoch: true);
+
+    private static async Task AssertStaleBuildCannotPublish(bool loseEpoch)
     {
         await using var redis = await Replicas.ConnectAsync();
+        await using var previousEpochMutation = loseEpoch
+            ? await redis.B.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None)
+            : null;
+        if (loseEpoch)
+            Assert.True(await redis.Database.KeyDeleteAsync(redis.ActiveKey));
+
         var query = new ListingQuery(BucketType.GeneralPurpose);
         var scanStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var finishScan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -133,7 +149,10 @@ public sealed class RedisFilesystemListingIndexTests
             var beganOrCompleted = await Task.WhenAny(scanStarted.Task, oldBuild).WaitAsync(TestTimeout);
             if (beganOrCompleted == oldBuild) await oldBuild;
             Assert.True(scanStarted.Task.IsCompletedSuccessfully, "Expected a cold scan to be admitted to build the index.");
-            await using var mutation = await redis.B.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None);
+            if (previousEpochMutation != null)
+                await previousEpochMutation.DisposeAsync();
+            else
+                await using (await redis.B.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None)) { }
         }
         finally
         {
@@ -183,28 +202,59 @@ public sealed class RedisFilesystemListingIndexTests
     }
 
     [RedisFact]
-    public async Task LostActivation_UsesTheScannerAndDoesNotActivatePublicationAutomatically()
+    public async Task LostEpoch_BuildsOnDemandAndLateCompletionInvalidatesTheRebuiltIndex()
     {
         await using var redis = await Replicas.ConnectAsync();
         var query = new ListingQuery(BucketType.GeneralPurpose);
         await Get(redis.A, Bucket, query, query, ["old"]);
 
+        var oldEpoch = await redis.Database.StringGetAsync(redis.ActiveKey);
         await using (await redis.A.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None))
         {
-            // Deliberately leave old payloads/markers behind. Losing only the gate
-            // is sufficient to stop trusting the index, including on another client.
+            // Leave all other keys intact, including old payloads and active markers.
             Assert.True(await redis.Database.KeyDeleteAsync(redis.ActiveKey));
-            Assert.Equal("disk", Assert.Single((await FallbackOnly(redis.B, Bucket, query, ["disk"])).Entries).Name);
+            var rebuilt = await Get(redis.B, Bucket, query, query, ["read-before-publication"]);
+            Assert.Equal("build", rebuilt.Statistics.IndexOutcome);
+            Assert.NotEqual(oldEpoch, await redis.Database.StringGetAsync(redis.ActiveKey));
+            Assert.Equal(rebuilt.Entries, (await GetWithoutScan(redis.A, Bucket, query, query)).Entries);
         }
 
-        await Assert.ThrowsAsync<StorageOverloadedException>(() => redis.B.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None).AsTask());
-        Assert.False(await redis.Database.KeyExistsAsync(redis.ActiveKey));
+        Assert.Equal("published", Assert.Single((await Get(redis.B, Bucket, query, query, ["published"])).Entries).Name);
+        Assert.Equal("published", Assert.Single((await GetWithoutScan(redis.A, Bucket, query, query)).Entries).Name);
+    }
 
-        // Reactivation happens after the old disk operation has finished. Any old
-        // payload or marker left in Redis is outside the newly activated epoch.
-        await redis.ActivateAsync();
-        Assert.Equal("disk", Assert.Single((await Get(redis.B, Bucket, query, query, ["disk"])).Entries).Name);
-        Assert.Equal("disk", Assert.Single((await GetWithoutScan(redis.A, Bucket, query, query)).Entries).Name);
+    [RedisFact]
+    public async Task LostEpoch_LateCompletionDoesNotRemoveAnotherWritersMarker()
+    {
+        await using var redis = await Replicas.ConnectAsync();
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        await using var oldMutation = await redis.A.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None);
+        Assert.True(await redis.Database.KeyDeleteAsync(redis.ActiveKey));
+        await using (await redis.B.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None))
+        {
+            await oldMutation.DisposeAsync();
+            var during = await FallbackOnly(redis.A, Bucket, query, ["still-writing"]);
+            Assert.Equal("fallback_redis_mutation_in_progress", during.Statistics.IndexOutcome);
+        }
+
+        Assert.Equal("build", (await Get(redis.A, Bucket, query, query, ["finished"])).Statistics.IndexOutcome);
+    }
+
+    [RedisFact]
+    public async Task LostEpoch_RebuildingIndexDoesNotReleaseObjectPublicationLock()
+    {
+        await using var redis = await Replicas.ConnectAsync();
+        redis.Settings.AcquisitionTimeoutMs = 100;
+        var settings = Options.Create(redis.Settings);
+        var first = new RedisObjectPublicationLock(redis.Connection, settings, NullLogger<RedisObjectPublicationLock>.Instance);
+        var second = new RedisObjectPublicationLock(redis.OtherConnection, settings, NullLogger<RedisObjectPublicationLock>.Instance);
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        await Get(redis.A, Bucket, query, query, ["report"]);
+        await using var held = await first.AcquireAsync(Bucket, "report");
+
+        Assert.True(await redis.Database.KeyDeleteAsync(redis.ActiveKey));
+        Assert.Equal("build", (await Get(redis.B, Bucket, query, query, ["report"])).Statistics.IndexOutcome);
+        await Assert.ThrowsAsync<LockAcquisitionException>(() => second.AcquireAsync(Bucket, "report").AsTask());
     }
 
     [RedisFact]
@@ -237,7 +287,7 @@ public sealed class RedisFilesystemListingIndexTests
     }
 
     [RedisFact]
-    public async Task LostActivationAfterStaging_PreventsRenamingOverThePublishedFile()
+    public async Task CommitPreparedData_WithoutPriorListCreatesEpochAndPublishesFile()
     {
         await using var redis = await Replicas.ConnectAsync();
         var root = Path.Combine(Path.GetTempPath(), $"lamina-shared-list-{Guid.NewGuid():N}");
@@ -251,10 +301,12 @@ public sealed class RedisFilesystemListingIndexTests
             await using var write = await storage.BeginWriteAsync(Bucket, "report");
             await write.Stream.WriteAsync("new"u8.ToArray());
             using var ready = await write.SealAsync();
-            Assert.True(await redis.Database.KeyDeleteAsync(redis.ActiveKey));
+            Assert.False(await redis.Database.KeyExistsAsync(redis.ActiveKey));
 
-            await Assert.ThrowsAsync<StorageOverloadedException>(() => storage.CommitPreparedDataAsync(ready));
-            Assert.Equal("old", await File.ReadAllTextAsync(published));
+            await storage.CommitPreparedDataAsync(ready);
+            Assert.True(Guid.TryParseExact((string?)await redis.Database.StringGetAsync(redis.ActiveKey), "N", out _));
+            Assert.Null(await redis.Database.KeyTimeToLiveAsync(redis.ActiveKey));
+            Assert.Equal("new", await File.ReadAllTextAsync(published));
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -444,6 +496,7 @@ public sealed class RedisFilesystemListingIndexTests
         public ISharedFilesystemListingIndex B { get; }
         public RedisSettings Settings { get; }
         public ConnectionMultiplexer Connection => _left;
+        public ConnectionMultiplexer OtherConnection => _right;
         public IDatabase Database => _left.GetDatabase(Settings.Database);
         public RedisKey ActiveKey => $"{_prefix}:active";
 
@@ -472,16 +525,12 @@ public sealed class RedisFilesystemListingIndexTests
                 var right = await ConnectionMultiplexer.ConnectAsync(config);
                 try
                 {
-                    var fixture = new Replicas(left, right, indexSettings ?? new(), database);
-                    await fixture.ActivateAsync();
-                    return fixture;
+                    return new Replicas(left, right, indexSettings ?? new(), database);
                 }
                 catch { right.Dispose(); throw; }
             }
             catch { left.Dispose(); throw; }
         }
-
-        public async Task ActivateAsync() => Assert.True(await Database.StringSetAsync(ActiveKey, Guid.NewGuid().ToString("N"), when: When.NotExists));
 
         public async Task<IReadOnlyList<string>> KeysAsync(int database, string pattern)
         {
