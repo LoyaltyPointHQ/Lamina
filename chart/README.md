@@ -205,18 +205,26 @@ config:
             Permissions: ["*"]
 ```
 
-### Redis Configuration with Authentication
+### Storage Coordination via Redis
+
+For Lamina images that support `StorageCoordinator`, migrate `config.LockManager` to
+`config.StorageCoordinator` and remove the old value. This is a breaking application
+configuration change; remove any old `LockManager` environment variable too.
+Set `config.ListingIndex.Enabled=false` on all writers if only Redis locks are needed.
 
 When using Redis with authentication, connection strings with passwords are automatically moved to secrets:
 
 ```yaml
 config:
-  LockManager: Redis
+  StorageCoordinator: Redis
+  ListingIndex:
+    Enabled: false
   Redis:
     ConnectionString: "redis://:password@redis-host:6379/0"  # Will be moved to secret automatically
     LockExpirySeconds: 30
     RetryCount: 3
     Database: 0
+    KeyPrefix: ""
 
 secrets:
   create: true  # Automatically moves Redis password to secret
@@ -225,10 +233,19 @@ secrets:
 Install with Redis secrets:
 ```bash
 helm install lamina ./chart \
-  --set config.LockManager=Redis \
+  --set config.StorageCoordinator=Redis \
+  --set config.ListingIndex.Enabled=false \
   --set secrets.create=true \
   --set-string config.Redis.ConnectionString="redis://:mypassword@redis:6379/0"
 ```
+
+For the shared filesystem LIST index, enable `config.ListingIndex.Enabled`.
+`config.Redis.Database` (default `0`) and `config.Redis.KeyPrefix` (default empty)
+apply to both locks and the index. Use the same values on all writers. Remove the
+old `config.Redis.LockKeyPrefix` and `config.Redis.StorageNamespace` settings.
+Before accepting writes, follow the [epoch activation procedure](../README.md#shared-filesystem-list-index).
+The Redis subchart's memory-only standalone mode can be used, but size it for the shared
+index and keep `maxmemory-policy noeviction`. A Redis pod restart will require reactivation.
 
 ### Platform-Specific Configuration
 

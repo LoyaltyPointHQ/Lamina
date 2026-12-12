@@ -14,6 +14,17 @@ public class RedisSettingsTests
     }
 
     [Fact]
+    public void KeyPrefixAndDatabase_DefaultToEmptyAndZero()
+    {
+        var settings = new RedisSettings();
+        settings.Validate();
+        Assert.Equal("", settings.KeyPrefix);
+        Assert.Equal(0, settings.Database);
+        Assert.Equal("lamina:lock:item", settings.QualifyKey("lamina:lock:item"));
+        Assert.Equal("lamina:list:v1:active", settings.QualifyKey("lamina:list:v1:active"));
+    }
+
+    [Fact]
     public void LegacyTimeout_IsUsedUnlessExplicitlyOverridden()
     {
         var settings = new RedisSettings { RetryCount = 7, RetryDelayMs = 20 };
@@ -31,7 +42,7 @@ public class RedisSettingsTests
             new() { RetryDelayMs = -1 }, new() { RetryCount = int.MaxValue, RetryDelayMs = int.MaxValue },
             new() { MinBusyWaitSleepTimeMs = -1 }, new() { MaxBusyWaitSleepTimeMs = 0 },
             new() { MinBusyWaitSleepTimeMs = 100, MaxBusyWaitSleepTimeMs = 10 },
-            new() { Database = -1 }, new() { LockKeyPrefix = " " }
+            new() { Database = -1 }, new() { KeyPrefix = " " }, new() { KeyPrefix = "ns\nother" }
         ];
         foreach (var settings in invalid) Assert.Throws<OptionsValidationException>(settings.Validate);
     }

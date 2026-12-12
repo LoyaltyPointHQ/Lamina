@@ -53,10 +53,11 @@ internal static class MetricCatalog
             ["path", "outcome", "operation"], [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 2.5, 5, 15, 30, 60, 90, 120, 180, 300, 450, 600, 900, 1200, 1800, 2700, 3600, 14400, 43200]));
         catalog.Add((meter, "listing.page.entries_scanned"), new("Filesystem entries inspected for a completed LIST page; shared scans are not charged to each waiter.",
             ["path", "operation"], [0, 1, 10, 100, 1000, 10000, 100000, 250000, 500000, 1000000, 2500000, 5000000, 10000000]));
-        Add("listing.index.hits", "Listing queries served by the in-memory index.");
+        Add("listing.index.hits", "Listing queries served by the filesystem name index.");
         Add("listing.index.builds", "Index builds admitted.");
         Add("listing.index.fallbacks", "Requests taking the index fallback path, by cause (including build saturation without a removal).", "reason");
         Add("listing.index.removals", "In-memory listing index generations discarded, counted once regardless of the number of waiting requests.", "reason", "state");
+        Add("listing.index.redis_mutation_unconfirmed", "Shared LIST mutation markers whose creation or completion was not confirmed.", "phase");
         Add("listing.index.estimated_bytes", "Estimated memory retained by the listing index.");
         Add("listing.phase.duration", "Duration of each LIST processing phase; phases are not additive.", "phase", "outcome");
 

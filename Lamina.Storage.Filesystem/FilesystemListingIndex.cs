@@ -22,6 +22,7 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
     private static readonly Counter<long> Builds = Meter.CreateCounter<long>("listing.index.builds");
     private static readonly Counter<long> Fallbacks = Meter.CreateCounter<long>("listing.index.fallbacks");
     private static readonly Counter<long> Removals = Meter.CreateCounter<long>("listing.index.removals");
+    private static readonly Counter<long> UnconfirmedMutations = Meter.CreateCounter<long>("listing.index.redis_mutation_unconfirmed");
     private static readonly UpDownCounter<long> RetainedBytes = Meter.CreateUpDownCounter<long>("listing.index.estimated_bytes", "By");
     private static readonly Histogram<double> ScanDuration = Meter.CreateHistogram<double>("listing.scan.duration", "ms");
     private static readonly Counter<long> ScannedEntries = Meter.CreateCounter<long>("listing.scan.entries");
@@ -31,6 +32,11 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         ScannedEntries.Add(statistics.ScannedEntries);
         ScanDuration.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
     }
+
+    internal static void RecordIndexHit() => Hits.Add(1);
+    internal static void RecordIndexBuild() => Builds.Add(1);
+    internal static void RecordIndexFallback(string reason) => Fallbacks.Add(1, new KeyValuePair<string, object?>("reason", reason));
+    internal static void RecordUnconfirmedMutation(string phase) => UnconfirmedMutations.Add(1, new KeyValuePair<string, object?>("phase", phase));
 
     private readonly FilesystemListingIndexSettings _settings;
     private readonly TimeProvider _clock;

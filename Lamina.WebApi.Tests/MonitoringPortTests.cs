@@ -21,7 +21,7 @@ public class MonitoringPortTests
         {
             ["StorageType"] = "InMemory",
             ["MetadataStorageType"] = "InMemory",
-            ["LockManager"] = "InMemory",
+            ["StorageCoordinator"] = "InMemory",
             ["Authentication:Enabled"] = "false",
             ["AutoBucketCreation:Enabled"] = "false",
             ["MultipartUploadCleanup:Enabled"] = "false",

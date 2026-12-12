@@ -18,6 +18,7 @@ public sealed class RedisObjectPublicationLock : IObjectPublicationLock
 {
     private readonly IDatabase _database;
     private readonly RedisSettings _settings;
+    private readonly string _keyRoot;
     private readonly ILogger<RedisObjectPublicationLock> _logger;
 
     public RedisObjectPublicationLock(ConnectionMultiplexer redis, IOptions<RedisSettings> settings,
@@ -26,13 +27,14 @@ public sealed class RedisObjectPublicationLock : IObjectPublicationLock
         _settings = settings.Value;
         _settings.Validate();
         _database = redis.GetDatabase(_settings.Database);
+        _keyRoot = _settings.QualifyKey(RedisLockManager.LockKeyRoot);
         _logger = logger;
     }
 
     public async ValueTask<IAsyncDisposable> AcquireAsync(string bucketName, string key, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var name = GetLockName(_settings.LockKeyPrefix, bucketName, key);
+        var name = GetLockName(_keyRoot, bucketName, key);
         var distributed = new RedisDistributedReaderWriterLock(name, _database, options =>
         {
             options.Expiry(TimeSpan.FromSeconds(_settings.LockExpirySeconds));

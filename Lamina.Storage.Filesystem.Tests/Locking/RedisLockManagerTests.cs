@@ -28,7 +28,7 @@ public sealed class RedisLockManagerTests : IDisposable
         AcquisitionTimeoutMs = 100,
         MinBusyWaitSleepTimeMs = 5,
         MaxBusyWaitSleepTimeMs = 10,
-        LockKeyPrefix = $"lamina-test:{Guid.NewGuid():N}"
+        KeyPrefix = $"lamina-test:{Guid.NewGuid():N}"
     };
     private ConnectionMultiplexer? _redis;
     private string FilePath => Path.Combine(_directory, "metadata.json");
@@ -37,7 +37,7 @@ public sealed class RedisLockManagerTests : IDisposable
         ?? throw new InvalidOperationException("An isolated test Redis must be explicitly configured."));
     private RedisLockManager Manager => new(Redis, Options.Create(_settings), NullLogger<RedisLockManager>.Instance);
     private RedisDistributedReaderWriterLock RawLock => new(
-        $"{_settings.LockKeyPrefix}:{Path.GetFullPath(FilePath).ToLowerInvariant()}", Redis.GetDatabase());
+        $"{_settings.KeyPrefix}:lamina:lock:{Path.GetFullPath(FilePath).ToLowerInvariant()}", Redis.GetDatabase(_settings.Database));
 
     [RedisFact]
     public async Task WriteReadUpdateDelete_RoundTrips()
@@ -184,11 +184,11 @@ public sealed class RedisLockManagerTests : IDisposable
         await Manager.UpdateFileAsync(FilePath, async _ =>
         {
             var server = Redis.GetServer(Redis.GetEndPoints().Single());
-            var keys = server.Keys(pattern: $"{_settings.LockKeyPrefix}:*").ToArray();
+            var keys = server.Keys(_settings.Database, $"{_settings.KeyPrefix}:lamina:lock:*").ToArray();
             Assert.NotEmpty(keys);
             foreach (var key in keys)
             {
-                var remaining = await Redis.GetDatabase().KeyTimeToLiveAsync(key);
+                var remaining = await Redis.GetDatabase(_settings.Database).KeyTimeToLiveAsync(key);
                 Assert.NotNull(remaining);
                 Assert.InRange(remaining.Value, TimeSpan.Zero, TimeSpan.FromSeconds(2));
             }

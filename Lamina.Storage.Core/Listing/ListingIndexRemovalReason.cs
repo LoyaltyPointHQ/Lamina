@@ -34,5 +34,7 @@ public sealed class ListingIndexRemovalReason
         FallbackPaths.Add(FallbackPath);
     }
 
-    internal static bool IsFallbackPath(string path) => FallbackPaths.Contains(path);
+    // Redis can bypass acceleration without a generation to remove.
+    internal static bool IsFallbackPath(string path) => FallbackPaths.Contains(path) || path is
+        "fallback_redis_unavailable" or "fallback_redis_inactive" or "fallback_redis_mutation_in_progress" or "fallback_redis_unsupported_name";
 }

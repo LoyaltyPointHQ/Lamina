@@ -30,8 +30,9 @@ public class InlineObjectMetadataStorage : FilesystemJsonObjectMetadataStorageBa
         NetworkFileSystemHelper networkHelper,
         ILogger<InlineObjectMetadataStorage> logger,
         IMemoryCache? cache = null,
-        FilesystemListingReadLimiter? listingReads = null)
-        : base(bucketStorage, dataStorage, lockManager, networkHelper, cacheSettingsOptions.Value, logger, cache, listingReads)
+        FilesystemListingReadLimiter? listingReads = null,
+        ISharedFilesystemListingIndex? sharedListingIndex = null)
+        : base(bucketStorage, dataStorage, lockManager, networkHelper, cacheSettingsOptions.Value, logger, cache, listingReads, sharedListingIndex)
     {
         var settings = settingsOptions.Value;
 

@@ -1,3 +1,4 @@
+using Lamina.Storage.Core;
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Listing;
 using Lamina.Storage.Filesystem.Configuration;
@@ -11,6 +12,7 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
 {
     private readonly string _dataDirectory;
     private readonly FilesystemListingIndex? _listingIndex;
+    private readonly ISharedFilesystemListingIndex? _sharedListingIndex;
     private readonly string _inlineMetadataDirectoryName;
     private readonly MetadataStorageMode _metadataMode;
     private readonly NetworkFileSystemHelper _networkHelper;
@@ -19,10 +21,12 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
     public FilesystemBucketDataStorage(
         IOptions<FilesystemStorageSettings> settingsOptions,
         NetworkFileSystemHelper networkHelper,
-        ILogger<FilesystemBucketDataStorage> logger, FilesystemListingIndex? listingIndex = null)
+        ILogger<FilesystemBucketDataStorage> logger, FilesystemListingIndex? listingIndex = null,
+        ISharedFilesystemListingIndex? sharedListingIndex = null)
     {
         var settings = settingsOptions.Value;
         _listingIndex = listingIndex;
+        _sharedListingIndex = sharedListingIndex;
         _dataDirectory = settings.DataDirectory;
         _inlineMetadataDirectoryName = settings.InlineMetadataDirectoryName;
         _metadataMode = settings.MetadataMode;
@@ -49,10 +53,14 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
                 return false;
             }
 
+            await using var mutation = await BeginListingMutationAsync(bucketName, bucketPath, cancellationToken, volumeWide: true);
             await _networkHelper.EnsureDirectoryExistsAsync(bucketPath, $"CreateBucket-{bucketName}", cancellationToken);
-            _listingIndex?.InvalidateBucket(bucketPath, ListingIndexRemovalReason.BucketCreated);
+            if (_sharedListingIndex == null)
+                _listingIndex?.InvalidateBucket(bucketPath, ListingIndexRemovalReason.BucketCreated);
             return true;
         }
+        catch (StorageOverloadedException) { throw; }
+        catch (OperationCanceledException) when (_sharedListingIndex != null && cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to create bucket directory: {BucketName}", bucketName);
@@ -71,6 +79,8 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
                 return DeleteBucketResult.NotFound;
             }
 
+            await using var mutation = await BeginListingMutationAsync(bucketName, bucketPath, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             if (force)
             {
                 Directory.Delete(bucketPath, recursive: true);
@@ -80,19 +90,26 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
                 return DeleteBucketResult.NotEmpty;
             }
 
-            _listingIndex?.InvalidateBucket(bucketPath, ListingIndexRemovalReason.BucketDeleted);
+            if (_sharedListingIndex == null)
+                _listingIndex?.InvalidateBucket(bucketPath, ListingIndexRemovalReason.BucketDeleted);
             return DeleteBucketResult.Success;
         }
         catch (OperationCanceledException)
         {
             throw;
         }
+        catch (StorageOverloadedException) { throw; }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to delete bucket directory: {BucketName}", bucketName);
             return DeleteBucketResult.NotFound;
         }
     }
+
+    private async ValueTask<IAsyncDisposable?> BeginListingMutationAsync(string bucket, string path, CancellationToken token, bool volumeWide = false) =>
+        _sharedListingIndex == null
+            ? null
+            : await _sharedListingIndex.BeginMutationAsync(bucket, volumeWide || FilesystemStorageHelper.HasDirectoryAlias(path), token);
 
     public Task<bool> BucketExistsAsync(string bucketName, CancellationToken cancellationToken = default)
     {

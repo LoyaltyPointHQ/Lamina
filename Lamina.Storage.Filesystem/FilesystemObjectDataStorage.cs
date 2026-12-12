@@ -18,6 +18,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
 {
     private readonly string _dataDirectory;
     private readonly FilesystemListingIndex? _listingIndex;
+    private readonly ISharedFilesystemListingIndex? _sharedListingIndex;
     private readonly FilesystemListingReadLimiter _listingReads;
     private readonly FilesystemScanCoordinator _scans;
     private readonly MetadataStorageMode _metadataMode;
@@ -35,11 +36,13 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
         ILogger<FilesystemObjectDataStorage> logger,
         FilesystemListingIndex? listingIndex = null,
         FilesystemListingReadLimiter? listingReads = null,
-        FilesystemScanCoordinator? scans = null
+        FilesystemScanCoordinator? scans = null,
+        ISharedFilesystemListingIndex? sharedListingIndex = null
     )
     {
         var settings = settingsOptions.Value;
         _listingIndex = listingIndex;
+        _sharedListingIndex = sharedListingIndex;
         _scans = scans ?? FilesystemScanCoordinator.Shared;
         _listingReads = listingReads ?? FilesystemListingReadLimiter.Shared;
         _dataDirectory = settings.DataDirectory;
@@ -60,7 +63,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
         if (FilesystemStorageHelper.IsKeyForbidden(key, _tempFilePrefix, _metadataMode, _inlineMetadataDirectoryName))
             throw new InvalidOperationException($"Cannot store data with key '{key}' as it conflicts with temporary file pattern '{_tempFilePrefix}' or metadata directory '{_inlineMetadataDirectoryName}'");
         var directory = Path.GetDirectoryName(GetDataPath(bucketName, key))!;
-        await _networkHelper.EnsureDirectoryExistsAsync(directory, $"StoreObject-{bucketName}/{key}", cancellationToken);
+        await EnsureStagingDirectoryAsync(bucketName, directory, $"StoreObject-{bucketName}/{key}", cancellationToken);
         var path = Path.Combine(directory, $"{_tempFilePrefix}{Guid.NewGuid():N}");
         var stream = StorageMetrics.ObserveIo("open_write", () => ObservedFileStream.Wrap(
             new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true), "write"));
@@ -103,6 +106,8 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
 
         var dataPath = GetDataPath(preparedData.BucketName, preparedData.Key);
         var aliasesDirectory = HasIndexedDirectoryAlias(dataPath);
+        await using var mutation = await BeginListingMutationAsync(preparedData.BucketName, dataPath, aliasesDirectory, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         await StorageMetrics.ObserveIoAsync("commit_data", () => _networkHelper.AtomicMoveAsync(tempPath, dataPath, overwrite: true));
         NotifyListingChange(preparedData.BucketName, preparedData.Key, aliasesDirectory);
     }
@@ -128,7 +133,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
 
             var dataPath = GetDataPath(bucketName, key);
             var dataDir = Path.GetDirectoryName(dataPath)!;
-            await _networkHelper.EnsureDirectoryExistsAsync(dataDir, $"StoreMultipartObject-{bucketName}/{key}", cancellationToken);
+            await EnsureStagingDirectoryAsync(bucketName, dataDir, $"StoreMultipartObject-{bucketName}/{key}", cancellationToken);
 
             var tempPath = Path.Combine(dataDir, $"{_tempFilePrefix}{Guid.NewGuid():N}");
             long totalBytesWritten = 0;
@@ -201,7 +206,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
 
         var dataPath = GetDataPath(bucketName, key);
         var dataDir = Path.GetDirectoryName(dataPath)!;
-        await _networkHelper.EnsureDirectoryExistsAsync(dataDir, $"StoreMultipartObject-{bucketName}/{key}", cancellationToken);
+        await EnsureStagingDirectoryAsync(bucketName, dataDir, $"StoreMultipartObject-{bucketName}/{key}", cancellationToken);
 
         var tempPath = Path.Combine(dataDir, $"{_tempFilePrefix}{Guid.NewGuid():N}");
         long totalBytesWritten = 0;
@@ -329,7 +334,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
 
         var destPath = GetDataPath(destBucketName, destKey);
         var destDir = Path.GetDirectoryName(destPath)!;
-        await _networkHelper.EnsureDirectoryExistsAsync(destDir, $"CopyObject-{destBucketName}/{destKey}", cancellationToken);
+        await EnsureStagingDirectoryAsync(destBucketName, destDir, $"CopyObject-{destBucketName}/{destKey}", cancellationToken);
 
         var tempPath = Path.Combine(destDir, $"{_tempFilePrefix}{Guid.NewGuid():N}");
         try
@@ -463,6 +468,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
         }
 
         var aliasesDirectory = HasIndexedDirectoryAlias(dataPath);
+        await using var mutation = await BeginListingMutationAsync(bucketName, dataPath, aliasesDirectory, cancellationToken);
         await _networkHelper.ExecuteWithRetryAsync(() =>
             {
                 File.Delete(dataPath);
@@ -577,17 +583,28 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
             }
             finally { FilesystemListingIndex.RecordScan(selector.Statistics, started); }
         }
-        if (_listingIndex == null)
+        // Multipart and bucket metadata do not change names in normal buckets.
+        // A request targeting the internal directory itself (e.g. in Xattr mode)
+        // may see its children in the scanner; never share a snapshot of that root.
+        var internalBucket = _sharedListingIndex != null && _metadataMode != MetadataStorageMode.SeparateDirectory
+            && bucketName.Equals(_inlineMetadataDirectoryName, StringComparison.OrdinalIgnoreCase);
+        if (internalBucket || (_listingIndex == null && _sharedListingIndex == null))
         {
             using var admission = await _scans.AcquireAsync(cancellationToken);
             var page = Scan(query, null, null, cancellationToken).Page;
-            page.Statistics.IndexOutcome = "fallback_disabled";
+            page.Statistics.IndexOutcome = internalBucket ? ListingIndexRemovalReason.HiddenKey.FallbackPath : "fallback_disabled";
             return page;
         }
-        var prefix = query.Delimiter is null or "/" ? query.Prefix[..(query.Prefix.LastIndexOf('/') + 1)] : query.Prefix;
+        var canonicalPrefix = query.Delimiter is null or "/" ? query.Prefix[..(query.Prefix.LastIndexOf('/') + 1)] : query.Prefix;
+        var prefix = _sharedListingIndex != null && query.Order == ListingOrder.DirectoryHashV1 ? query.Prefix : canonicalPrefix;
         var indexQuery = new ListingQuery(query.Order == ListingOrder.DirectoryHashV1 ? BucketType.Directory : BucketType.GeneralPurpose,
             prefix, query.Delimiter);
-        return await _listingIndex.GetAsync(Path.Combine(_dataDirectory, bucketName), query,
+        if (_sharedListingIndex != null)
+            return await _sharedListingIndex.GetAsync(bucketName, query, indexQuery,
+                (observer, isAbandoned, token) => Scan(query, observer, isAbandoned, token),
+                (observer, isAbandoned, token) => Scan(indexQuery, observer, isAbandoned, token), cancellationToken);
+
+        return await _listingIndex!.GetAsync(Path.Combine(_dataDirectory, bucketName), query,
             (observer, isAbandoned, token) => Scan(query, observer, isAbandoned, token),
             entry => ProbeListingEntry(bucketName, entry), cancellationToken, indexQuery,
             prefix == query.Prefix ? null : (observer, isAbandoned, token) => Scan(indexQuery, observer, isAbandoned, token));
@@ -609,16 +626,34 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
 
     private bool HasIndexedDirectoryAlias(string dataPath)
     {
-        if (_listingIndex is not { Enabled: true }) return false;
+        if (_listingIndex is not { Enabled: true } && _sharedListingIndex == null) return false;
         // Check before deleting: empty-directory cleanup may remove the alias itself.
         // Links can target another bucket, so their mutations invalidate the shared index.
-        for (var directory = new DirectoryInfo(Path.GetDirectoryName(dataPath)!); directory != null; directory = directory.Parent)
-            if (directory.LinkTarget != null) return true;
-        return false;
+        return FilesystemStorageHelper.HasDirectoryAlias(Path.GetDirectoryName(dataPath)!);
+    }
+
+    private async ValueTask<IAsyncDisposable?> BeginListingMutationAsync(
+        string bucket, string path, bool volumeWide, CancellationToken cancellationToken) =>
+        _sharedListingIndex == null
+            ? null
+            : await _sharedListingIndex.BeginMutationAsync(bucket,
+                volumeWide || FilesystemStorageHelper.IsOutsideBucket(Path.Combine(_dataDirectory, bucket), path), cancellationToken);
+
+    private async Task EnsureStagingDirectoryAsync(
+        string bucket, string directory, string operation, CancellationToken cancellationToken)
+    {
+        // On the shared fast path never call a helper that could recreate a directory
+        // if it disappeared between our existence check and the helper's mkdir.
+        if (_sharedListingIndex != null && Directory.Exists(directory)) return;
+        // A newly created directory can also change the classification of a
+        // previously dangling symlink in a different bucket.
+        await using var mutation = await BeginListingMutationAsync(bucket, directory, volumeWide: true, cancellationToken);
+        await _networkHelper.EnsureDirectoryExistsAsync(directory, operation, cancellationToken);
     }
 
     private void NotifyListingChange(string bucketName, string key, bool aliasesDirectory)
     {
+        if (_sharedListingIndex != null) return;
         if (aliasesDirectory) _listingIndex?.InvalidateAll(ListingIndexRemovalReason.DirectoryAlias);
         // Hidden writes can still create visible parent directories/CommonPrefixes.
         // Rebuild instead of either publishing a hidden name or ignoring the mutation.

@@ -210,7 +210,7 @@ volumeMounts: []
 volumes: []
 
 # Redis subchart configuration
-# When enabled, provides Redis instance for distributed locking
+# When enabled, provides Redis for storage coordination (locks and optional shared LIST index)
 redis:
   enabled: false
 

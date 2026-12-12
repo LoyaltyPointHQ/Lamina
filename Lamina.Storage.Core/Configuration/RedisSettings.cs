@@ -14,7 +14,9 @@ public class RedisSettings
     public int? MinBusyWaitSleepTimeMs { get; set; }
     public int? MaxBusyWaitSleepTimeMs { get; set; }
     public int Database { get; set; } = 0;
-    public string LockKeyPrefix { get; set; } = "lamina:lock";
+    public string KeyPrefix { get; set; } = "";
+
+    public string QualifyKey(string key) => string.IsNullOrEmpty(KeyPrefix) ? key : KeyPrefix + ":" + key;
 
     public TimeSpan GetAcquisitionTimeout() => TimeSpan.FromMilliseconds(
         AcquisitionTimeoutMs ?? (long)RetryCount * RetryDelayMs);
@@ -34,7 +36,8 @@ public class RedisSettings
         if (min <= 0 || max < min)
             errors.Add("Busy-wait intervals must be positive and maximum must be at least minimum.");
         if (Database < 0) errors.Add("Database cannot be negative.");
-        if (string.IsNullOrWhiteSpace(LockKeyPrefix)) errors.Add("LockKeyPrefix cannot be empty.");
+        if (!string.IsNullOrEmpty(KeyPrefix) && (KeyPrefix != KeyPrefix.Trim() || KeyPrefix.Any(char.IsControl)))
+            errors.Add("KeyPrefix cannot contain leading or trailing whitespace or control characters.");
         if (errors.Count > 0) throw new OptionsValidationException(nameof(RedisSettings), typeof(RedisSettings), errors);
     }
 }

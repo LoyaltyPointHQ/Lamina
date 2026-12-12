@@ -1,3 +1,5 @@
+using Lamina.Storage.Filesystem.Configuration;
+
 namespace Lamina.WebApi.Services;
 
 public static class ConfigurationValidator
@@ -5,9 +7,29 @@ public static class ConfigurationValidator
     public static void ValidateConfiguration(IConfiguration configuration)
     {
         var storageType = configuration["StorageType"] ?? "InMemory";
+        var storageCoordinator = configuration["StorageCoordinator"] ?? "InMemory";
+        if (ContainsSetting(configuration, "LockManager"))
+            throw new InvalidOperationException("Configuration error: LockManager has been replaced by StorageCoordinator. Rename the setting and remove LockManager.");
+        if (ContainsSetting(configuration, "Redis:LockKeyPrefix") || ContainsSetting(configuration, "Redis:StorageNamespace"))
+            throw new InvalidOperationException("Configuration error: Redis:LockKeyPrefix and Redis:StorageNamespace have been replaced by the optional Redis:KeyPrefix. Remove the old settings.");
+        if (!storageCoordinator.Equals("InMemory", StringComparison.OrdinalIgnoreCase)
+            && !storageCoordinator.Equals("Redis", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Configuration error: StorageCoordinator must be 'InMemory' or 'Redis'.");
 
         if (storageType.Equals("Filesystem", StringComparison.OrdinalIgnoreCase))
         {
+            var sharedListing = storageCoordinator.Equals("Redis", StringComparison.OrdinalIgnoreCase)
+                && configuration.GetValue("ListingIndex:Enabled", true);
+            if (sharedListing)
+            {
+                var filesystem = configuration.GetSection("FilesystemStorage").Get<FilesystemStorageSettings>()
+                    ?? new FilesystemStorageSettings();
+                if (!IsFilesystemSegment(filesystem.TempFilePrefix) || filesystem.TempFilePrefix.IndexOfAny(['*', '?']) >= 0)
+                    throw new InvalidOperationException("Configuration error: The Redis filesystem LIST index requires a nonempty FilesystemStorage:TempFilePrefix without path separators or wildcards.");
+                if (!IsFilesystemSegment(filesystem.InlineMetadataDirectoryName) || filesystem.InlineMetadataDirectoryName is "." or "..")
+                    throw new InvalidOperationException("Configuration error: The Redis filesystem LIST index requires FilesystemStorage:InlineMetadataDirectoryName to be a single directory name other than '.' or '..'.");
+            }
+
             var dataDirectory = configuration["FilesystemStorage:DataDirectory"];
             var metadataDirectory = configuration["FilesystemStorage:MetadataDirectory"];
             var metadataMode = configuration["FilesystemStorage:MetadataMode"] ?? "SeparateDirectory";
@@ -37,6 +59,11 @@ public static class ConfigurationValidator
                         "Configuration error: FilesystemStorage:DataDirectory and FilesystemStorage:MetadataDirectory must be different paths.");
                 }
 
+                // The data backend also stages multipart parts in MetadataDirectory,
+                // regardless of where object metadata itself is stored.
+                if (sharedListing && (ContainsPath(dataDirectory, metadataDirectory) || ContainsPath(metadataDirectory, dataDirectory)))
+                    throw new InvalidOperationException("Configuration error: The Redis filesystem LIST index requires disjoint FilesystemStorage:DataDirectory and FilesystemStorage:MetadataDirectory in SeparateDirectory mode.");
+
                 // Log the configuration
                 Console.WriteLine($"Filesystem Storage Configuration:");
                 Console.WriteLine($"  Mode: SeparateDirectory");
@@ -45,6 +72,7 @@ public static class ConfigurationValidator
             }
             else if (metadataMode.Equals("Inline", StringComparison.OrdinalIgnoreCase))
             {
+                if (sharedListing) ValidateHiddenMetadataRoot(dataDirectory, inlineMetadataDirectoryName);
                 // Log the configuration for inline mode
                 Console.WriteLine($"Filesystem Storage Configuration:");
                 Console.WriteLine($"  Mode: Inline");
@@ -53,6 +81,7 @@ public static class ConfigurationValidator
             }
             else if (metadataMode.Equals("Xattr", StringComparison.OrdinalIgnoreCase))
             {
+                if (sharedListing) ValidateHiddenMetadataRoot(dataDirectory, inlineMetadataDirectoryName);
                 var xattrPrefix = configuration["FilesystemStorage:XattrPrefix"] ?? "user.lamina";
 
                 // Check platform compatibility
@@ -139,5 +168,34 @@ public static class ConfigurationValidator
             Console.WriteLine($"  Cleanup Interval: {cleanupInterval} minutes");
             Console.WriteLine($"  Upload Timeout: {uploadTimeout} hours");
         }
+    }
+
+    private static bool ContainsSetting(IConfiguration configuration, string key) =>
+        configuration.GetSection(key).Exists()
+        || configuration is IConfigurationRoot root && root.Providers.Any(provider => provider.TryGet(key, out _));
+
+    private static bool ContainsPath(string directory, string path)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        var candidate = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        return root.Equals(candidate, StringComparison.OrdinalIgnoreCase)
+            || candidate.StartsWith(Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsFilesystemSegment(string? value) =>
+        !string.IsNullOrWhiteSpace(value)
+        && value.IndexOfAny(['/', '\\']) < 0
+        && value.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
+
+    private static void ValidateHiddenMetadataRoot(string dataDirectory, string metadataDirectoryName)
+    {
+        var root = Path.Combine(dataDirectory, metadataDirectoryName);
+        // The layout is assumed stable after startup. Do not descend into an
+        // operator-owned volume just to discover initialized multipart uploads.
+        if (new DirectoryInfo(root).LinkTarget != null ||
+            new DirectoryInfo(Path.Combine(root, "_buckets")).LinkTarget != null ||
+            new DirectoryInfo(Path.Combine(root, "_multipart_uploads")).LinkTarget != null)
+            throw new InvalidOperationException("Configuration error: The Redis filesystem LIST index requires the internal metadata tree (FilesystemStorage:InlineMetadataDirectoryName) not to be a directory alias.");
     }
 }

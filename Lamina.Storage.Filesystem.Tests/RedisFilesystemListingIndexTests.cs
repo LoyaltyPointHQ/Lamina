@@ -1,0 +1,519 @@
+using System.Net;
+using System.Net.Sockets;
+using Lamina.Core.Models;
+using Lamina.Storage.Core;
+using Lamina.Storage.Core.Configuration;
+using Lamina.Storage.Core.Listing;
+using Lamina.Storage.Filesystem.Configuration;
+using Lamina.Storage.Filesystem.Helpers;
+using Lamina.Storage.Filesystem.Locking;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using StackExchange.Redis;
+
+namespace Lamina.Storage.Filesystem.Tests;
+
+[Collection("Redis")]
+public sealed class RedisFilesystemListingIndexTests
+{
+    private const string Bucket = "bucket";
+    private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(15);
+
+    [Fact]
+    public async Task UnavailableRedis_FallsBackForListAndRejectsVisibleMutation()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var options = new ConfigurationOptions
+        {
+            AbortOnConnectFail = false,
+            ConnectRetry = 0,
+            ConnectTimeout = 100,
+            AsyncTimeout = 100,
+            SyncTimeout = 100,
+            BacklogPolicy = BacklogPolicy.FailFast
+        };
+        options.EndPoints.Add((IPEndPoint)listener.LocalEndpoint);
+        using var redis = await ConnectionMultiplexer.ConnectAsync(options);
+        var index = new RedisFilesystemListingIndex(redis,
+            Options.Create(new RedisSettings()),
+            Options.Create(new FilesystemListingIndexSettings()),
+            new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings())),
+            NullLogger<RedisFilesystemListingIndex>.Instance);
+
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        Assert.Equal("disk-only", Assert.Single((await FallbackOnly(index, Bucket, query, ["disk-only"])).Entries).Name);
+        await Assert.ThrowsAsync<StorageOverloadedException>(() => index.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None).AsTask());
+    }
+
+    [RedisFact]
+    public async Task KeyPrefixAndNonDefaultDatabase_AreSharedByBothLockKindsAndTheIndex()
+    {
+        await using var redis = await Replicas.ConnectAsync(database: 2);
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        Assert.Equal("build", (await Get(redis.A, Bucket, query, query, ["report"])).Statistics.IndexOutcome);
+        Assert.Equal("report", Assert.Single((await GetWithoutScan(redis.B, Bucket, query, query)).Entries).Name);
+
+        var settings = Options.Create(redis.Settings);
+        var publications = new RedisObjectPublicationLock(redis.Connection, settings, NullLogger<RedisObjectPublicationLock>.Instance);
+        var metadata = new RedisLockManager(redis.Connection, settings, NullLogger<RedisLockManager>.Instance);
+        var path = Path.Combine(Path.GetTempPath(), $"lamina-{Guid.NewGuid():N}", "metadata.json");
+        var prefix = redis.Settings.KeyPrefix;
+
+        await using var publication = await publications.AcquireAsync(Bucket, "report");
+        Assert.False(await metadata.UpdateFileAsync(path, async _ =>
+        {
+            var keys = await redis.KeysAsync(redis.Settings.Database, $"{prefix}:lamina:*");
+            Assert.Contains($"{prefix}:lamina:list:v1:active", keys);
+            Assert.Contains(keys, key => key.StartsWith($"{prefix}:lamina:list:v1:index:", StringComparison.Ordinal));
+            Assert.Contains(keys, key => key.StartsWith($"{prefix}:lamina:lock:object-publication:", StringComparison.Ordinal));
+            Assert.Contains(keys, key => key.StartsWith($"{prefix}:lamina:lock:{Path.GetFullPath(path).ToLowerInvariant()}", StringComparison.Ordinal));
+            Assert.Empty(await redis.KeysAsync(0, $"{prefix}:lamina:*"));
+            return null;
+        }));
+    }
+
+    [RedisFact]
+    public async Task WarmDirectoryScope_ServesPartialPrefixAndUtf8PageOnAnotherReplicaWithoutScan()
+    {
+        await using var redis = await Replicas.ConnectAsync();
+        string[] names = ["dir/earlier", "dir/log", "dir/logs", "dir/logs/daily/today", "dir/log\uE000", "dir/log\U00010000", "dir/upper"];
+        var indexQuery = new ListingQuery(BucketType.GeneralPurpose, "dir/", "/");
+        var query = new ListingQuery(BucketType.GeneralPurpose, "dir/log", "/", maxKeys: 2);
+
+        var built = await Get(redis.A, Bucket, query, indexQuery, names);
+        Assert.Equal(Scan(query, names).Entries, built.Entries);
+        Assert.Equal(query.CandidateLimit, built.Entries.Count);
+
+        var after = new ListingPosition(query.Order, built.Entries[1].Name);
+        var next = new ListingQuery(BucketType.GeneralPurpose, "dir/log", "/", after, maxKeys: 2);
+        var hit = await GetWithoutScan(redis.B, Bucket, next, indexQuery);
+        Assert.Equal(Scan(next, names).Entries, hit.Entries);
+        Assert.Equal("dir/log\U00010000", hit.Entries[^1].Name);
+    }
+
+    [RedisFact]
+    public async Task DirectoryOrder_ServesExclusiveCursorAcrossHashCollisionOnAnotherReplica()
+    {
+        await using var redis = await Replicas.ConnectAsync();
+        const string lower = "wanted/1r1y4ma";
+        const string upper = "wanted/1v9c8f8";
+        Assert.Equal(ListingNameComparer.DirectoryHash(lower), ListingNameComparer.DirectoryHash(upper));
+        string[] names = [upper, "outside", lower, "wanted/z", "wanted/\U00010000"];
+        var indexQuery = new ListingQuery(BucketType.Directory, "wanted/");
+        await Get(redis.A, Bucket, indexQuery, indexQuery, names);
+
+        var query = new ListingQuery(BucketType.Directory, "wanted/", after: new ListingPosition(indexQuery.Order, lower), maxKeys: 1);
+        var hit = await GetWithoutScan(redis.B, Bucket, query, indexQuery);
+        Assert.Equal(Scan(query, names).Entries, hit.Entries);
+        Assert.Equal(upper, hit.Entries[0].Name);
+    }
+
+    [RedisFact]
+    public async Task StaleColdBuild_CannotPublishAfterAnotherReplicaCompletesMutation()
+    {
+        await using var redis = await Replicas.ConnectAsync();
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        var scanStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishScan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        (ListingCandidates, bool) BuildScan(ListingEntryObserver? observe, Func<bool>? abandoned, CancellationToken token)
+        {
+            var previous = Scan(query, ["old"], observe);
+            if (observe != null)
+            {
+                scanStarted.SetResult();
+                finishScan.Task.WaitAsync(TestTimeout, token).GetAwaiter().GetResult();
+            }
+            return previous;
+        }
+        var oldBuild = Task.Run(() => redis.A.GetAsync(Bucket, query, query, BuildScan, BuildScan, CancellationToken.None));
+
+        try
+        {
+            var beganOrCompleted = await Task.WhenAny(scanStarted.Task, oldBuild).WaitAsync(TestTimeout);
+            if (beganOrCompleted == oldBuild) await oldBuild;
+            Assert.True(scanStarted.Task.IsCompletedSuccessfully, "Expected a cold scan to be admitted to build the index.");
+            await using var mutation = await redis.B.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None);
+        }
+        finally
+        {
+            finishScan.TrySetResult();
+            await oldBuild.WaitAsync(TestTimeout);
+        }
+
+        // The rejected scan may serve its original request's fallback page, but it
+        // must not become the index used by any subsequent request.
+        var current = await Get(redis.B, Bucket, query, query, ["new"]);
+        Assert.Equal("new", Assert.Single(current.Entries).Name);
+        Assert.Equal(current.Entries, (await GetWithoutScan(redis.A, Bucket, query, query)).Entries);
+    }
+
+    [RedisFact]
+    public async Task OutOfOrderCompletion_RemovesOnlyItsOwnMutationMarker()
+    {
+        await using var redis = await Replicas.ConnectAsync();
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        await Get(redis.A, Bucket, query, query, ["old"]);
+        var first = await redis.A.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None);
+        try
+        {
+            await using (await redis.B.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None)) { }
+            var during = await FallbackOnly(redis.B, Bucket, query, ["new"]);
+            Assert.Equal("new", Assert.Single(during.Entries).Name);
+        }
+        finally { await first.DisposeAsync(); }
+
+        await Get(redis.B, Bucket, query, query, ["final"]);
+        Assert.Equal("final", Assert.Single((await GetWithoutScan(redis.A, Bucket, query, query)).Entries).Name);
+    }
+
+    [RedisFact]
+    public async Task VolumeWideMutation_InvalidatesOtherBucketScopes()
+    {
+        await using var redis = await Replicas.ConnectAsync();
+        const string target = "target";
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        await Get(redis.A, target, query, query, ["old"]);
+
+        await using (await redis.B.BeginMutationAsync("alias", volumeWide: true, CancellationToken.None))
+            Assert.Equal("now", Assert.Single((await FallbackOnly(redis.A, target, query, ["now"])).Entries).Name);
+
+        Assert.Equal("now", Assert.Single((await Get(redis.A, target, query, query, ["now"])).Entries).Name);
+        Assert.Equal("now", Assert.Single((await GetWithoutScan(redis.B, target, query, query)).Entries).Name);
+    }
+
+    [RedisFact]
+    public async Task LostActivation_UsesTheScannerAndDoesNotActivatePublicationAutomatically()
+    {
+        await using var redis = await Replicas.ConnectAsync();
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        await Get(redis.A, Bucket, query, query, ["old"]);
+
+        await using (await redis.A.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None))
+        {
+            // Deliberately leave old payloads/markers behind. Losing only the gate
+            // is sufficient to stop trusting the index, including on another client.
+            Assert.True(await redis.Database.KeyDeleteAsync(redis.ActiveKey));
+            Assert.Equal("disk", Assert.Single((await FallbackOnly(redis.B, Bucket, query, ["disk"])).Entries).Name);
+        }
+
+        await Assert.ThrowsAsync<StorageOverloadedException>(() => redis.B.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None).AsTask());
+        Assert.False(await redis.Database.KeyExistsAsync(redis.ActiveKey));
+
+        // Reactivation happens after the old disk operation has finished. Any old
+        // payload or marker left in Redis is outside the newly activated epoch.
+        await redis.ActivateAsync();
+        Assert.Equal("disk", Assert.Single((await Get(redis.B, Bucket, query, query, ["disk"])).Entries).Name);
+        Assert.Equal("disk", Assert.Single((await GetWithoutScan(redis.A, Bucket, query, query)).Entries).Name);
+    }
+
+    [RedisFact]
+    public async Task SharedFilesystem_PublishAndDeleteInvalidateTheOtherReplicaIncludingEmptyIndex()
+    {
+        await using var redis = await Replicas.ConnectAsync();
+        var root = Path.Combine(Path.GetTempPath(), $"lamina-shared-list-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(root, Bucket));
+        try
+        {
+            var a = CreateStorage(root, redis.A);
+            var b = CreateStorage(root, redis.B);
+            var query = new ListingQuery(BucketType.GeneralPurpose);
+            // An empty committed index is a usable snapshot, not an absent Redis set.
+            Assert.Empty((await b.ListDataCandidatesAsync(Bucket, query)).Entries);
+            Assert.Empty((await GetWithoutScan(redis.A, Bucket, query, query)).Entries);
+            await using (var write = await a.BeginWriteAsync(Bucket, "dir/report"))
+            {
+                await write.Stream.WriteAsync("payload"u8.ToArray());
+                using var ready = await write.SealAsync();
+                await a.CommitPreparedDataAsync(ready);
+            }
+            Assert.Equal("dir/report", Assert.Single((await b.ListDataCandidatesAsync(Bucket, query)).Entries).Name);
+
+            Assert.True(await a.DeleteDataAsync(Bucket, "dir/report"));
+            Assert.Empty((await b.ListDataCandidatesAsync(Bucket, query)).Entries);
+            Assert.Empty((await GetWithoutScan(redis.A, Bucket, query, query)).Entries);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [RedisFact]
+    public async Task LostActivationAfterStaging_PreventsRenamingOverThePublishedFile()
+    {
+        await using var redis = await Replicas.ConnectAsync();
+        var root = Path.Combine(Path.GetTempPath(), $"lamina-shared-list-{Guid.NewGuid():N}");
+        var bucketPath = Path.Combine(root, Bucket);
+        Directory.CreateDirectory(bucketPath);
+        try
+        {
+            var storage = CreateStorage(root, redis.A);
+            var published = Path.Combine(bucketPath, "report");
+            await File.WriteAllTextAsync(published, "old");
+            await using var write = await storage.BeginWriteAsync(Bucket, "report");
+            await write.Stream.WriteAsync("new"u8.ToArray());
+            using var ready = await write.SealAsync();
+            Assert.True(await redis.Database.KeyDeleteAsync(redis.ActiveKey));
+
+            await Assert.ThrowsAsync<StorageOverloadedException>(() => storage.CommitPreparedDataAsync(ready));
+            Assert.Equal("old", await File.ReadAllTextAsync(published));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [RedisFact]
+    public async Task NestedListUnderSymlinkedBucket_IsNotPublishedForAnotherReplica()
+    {
+        if (OperatingSystem.IsWindows()) return; // Windows test runs may lack symlink permission.
+        await using var redis = await Replicas.ConnectAsync();
+        var root = Path.Combine(Path.GetTempPath(), $"lamina-shared-list-{Guid.NewGuid():N}");
+        var nested = Path.Combine(root, "actual", "nested");
+        Directory.CreateDirectory(nested);
+        try
+        {
+            Directory.CreateSymbolicLink(Path.Combine(root, Bucket), Path.Combine(root, "actual"));
+            var oldPath = Path.Combine(nested, "old");
+            await File.WriteAllTextAsync(oldPath, "data");
+            var query = new ListingQuery(BucketType.GeneralPurpose, "nested/");
+            var first = await CreateStorage(root, redis.A).ListDataCandidatesAsync(Bucket, query);
+            Assert.Equal("nested/old", Assert.Single(first.Entries).Name);
+            Assert.Equal("fallback_symlink", first.Statistics.IndexOutcome);
+
+            File.Move(oldPath, Path.Combine(nested, "new"));
+            var second = await CreateStorage(root, redis.B).ListDataCandidatesAsync(Bucket, query);
+            Assert.Equal("nested/new", Assert.Single(second.Entries).Name);
+            Assert.Equal("fallback_symlink", second.Statistics.IndexOutcome);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [RedisFact]
+    public async Task StagingCreatesDirectoryTarget_ChangesDanglingAliasInOtherBucketBeforeCommit()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        await using var redis = await Replicas.ConnectAsync();
+        var root = Path.Combine(Path.GetTempPath(), $"lamina-shared-list-{Guid.NewGuid():N}");
+        const string aliasBucket = "aliases";
+        var aliasPath = Path.Combine(root, aliasBucket);
+        var target = Path.Combine(root, Bucket, "target");
+        Directory.CreateDirectory(aliasPath);
+        Directory.CreateDirectory(Path.Combine(root, Bucket));
+        try
+        {
+            File.CreateSymbolicLink(Path.Combine(aliasPath, "link"), target);
+            var query = new ListingQuery(BucketType.GeneralPurpose, delimiter: "/");
+            var reader = CreateStorage(root, redis.A);
+            var writer = CreateStorage(root, redis.B);
+            var page = await reader.ListDataCandidatesAsync(aliasBucket, query);
+            Assert.Equal(new ListingEntry("link", IsCommonPrefix: false), Assert.Single(page.Entries));
+            Assert.Equal("hit", (await reader.ListDataCandidatesAsync(aliasBucket, query)).Statistics.IndexOutcome);
+
+            // Staging is private, but creating its parent makes the dangling
+            // symlink in the other bucket resolve to a visible directory now.
+            await using var write = await writer.BeginWriteAsync(Bucket, "target/report");
+            var whileStaging = await reader.ListDataCandidatesAsync(aliasBucket, query);
+            Assert.Equal(new ListingEntry("link/", IsCommonPrefix: true), Assert.Single(whileStaging.Entries));
+            await write.Stream.WriteAsync("payload"u8.ToArray());
+            using var ready = await write.SealAsync();
+            await writer.CommitPreparedDataAsync(ready);
+            Assert.Equal(whileStaging.Entries, (await reader.ListDataCandidatesAsync(aliasBucket, query)).Entries);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [RedisFact]
+    public async Task RemoteBudgetIsSharedAcrossReplicasAndKeepsExistingIndex()
+    {
+        await using var redis = await Replicas.ConnectAsync(new FilesystemListingIndexSettings { RedisSizeLimit = 4096 });
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        string[] names = [new string('a', 512)];
+        await Get(redis.A, Bucket, query, query, names);
+        await GetWithoutScan(redis.B, Bucket, query, query);
+
+        // Either scope fits by itself. Retaining both would exceed this namespace's budget.
+        await Get(redis.B, "other", query, query, names);
+        var scans = 0;
+        (ListingCandidates, bool) MeasuredScan(ListingEntryObserver? observe, Func<bool>? abandoned, CancellationToken token)
+        {
+            scans++;
+            return Scan(query, names, observe);
+        }
+
+        var other = await redis.A.GetAsync("other", query, query, MeasuredScan, MeasuredScan, CancellationToken.None);
+        Assert.Equal(names[0], Assert.Single(other.Entries).Name);
+        Assert.True(scans > 0);
+        await GetWithoutScan(redis.A, Bucket, query, query);
+    }
+
+    [RedisFact]
+    public async Task Budget_ReclaimsChargeForANaturallyExpiredIndexFromAnotherScope()
+    {
+        await using var redis = await Replicas.ConnectAsync(new FilesystemListingIndexSettings
+        {
+            RedisSizeLimit = 4096,
+            SlidingExpirationSeconds = 1,
+            AbsoluteExpirationSeconds = 30
+        });
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        string[] names = [new string('b', 512)];
+        Assert.Equal("build", (await Get(redis.A, Bucket, query, query, names)).Statistics.IndexOutcome);
+        var manifest = await redis.GetSingleManifestAsync();
+        Assert.InRange((await redis.Database.KeyTimeToLiveAsync(manifest))!.Value, TimeSpan.Zero, TimeSpan.FromSeconds(1));
+
+        // Poll Redis key expiry without accessing the page (which would extend
+        // its idle lifetime) or manually altering any budget/accounting keys.
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        while (await redis.Database.KeyExistsAsync(manifest).WaitAsync(timeout.Token))
+            await Task.Delay(TimeSpan.FromMilliseconds(20), timeout.Token);
+
+        var replacement = await Get(redis.B, "replacement", query, query, names);
+        Assert.Equal("build", replacement.Statistics.IndexOutcome);
+        Assert.Equal(replacement.Entries, (await GetWithoutScan(redis.A, "replacement", query, query)).Entries);
+    }
+
+    [RedisFact]
+    public async Task Hit_CannotExtendManifestPastExistingAbsoluteDeadline()
+    {
+        await using var redis = await Replicas.ConnectAsync(new FilesystemListingIndexSettings
+        {
+            AbsoluteExpirationSeconds = 30,
+            SlidingExpirationSeconds = 60
+        });
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        Assert.Equal("build", (await Get(redis.A, Bucket, query, query, ["name"])).Statistics.IndexOutcome);
+        var manifest = await redis.GetSingleManifestAsync();
+        var deadline = await ReadDeadlineAsync();
+
+        // Advance the clock before the hit to distinguish a fixed absolute cap
+        // from incorrectly assigning a new absolute lifetime on every lookup.
+        await Task.Delay(TimeSpan.FromMilliseconds(50));
+        await GetWithoutScan(redis.B, Bucket, query, query);
+        Assert.InRange(await ReadDeadlineAsync() - deadline, -2, 2);
+
+        async Task<long> ReadDeadlineAsync() => (long)await redis.Database.ScriptEvaluateAsync("""
+            local now = redis.call('TIME')
+            local ttl = redis.call('PTTL', KEYS[1])
+            if ttl < 0 then return redis.error_reply('expected a live manifest with TTL') end
+            return tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) + ttl
+            """, [manifest]);
+    }
+
+    private static FilesystemObjectDataStorage CreateStorage(string root, ISharedFilesystemListingIndex index)
+    {
+        var settings = Options.Create(new FilesystemStorageSettings { DataDirectory = root });
+        return new FilesystemObjectDataStorage(settings,
+            new NetworkFileSystemHelper(settings, NullLogger<NetworkFileSystemHelper>.Instance),
+            new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance),
+            NullLogger<FilesystemObjectDataStorage>.Instance, sharedListingIndex: index);
+    }
+
+    private static Task<ListingCandidates> Get(ISharedFilesystemListingIndex index, string bucket, ListingQuery query,
+        ListingQuery indexQuery, string[] names) => index.GetAsync(bucket, query, indexQuery,
+        (observe, _, _) => Scan(query, names, observe), (observe, _, _) =>
+        {
+            Scan(indexQuery, names, observe);
+            return Scan(query, names, observer: null);
+        }, CancellationToken.None);
+
+    private static Task<ListingCandidates> GetWithoutScan(ISharedFilesystemListingIndex index, string bucket,
+        ListingQuery query, ListingQuery indexQuery) => index.GetAsync(bucket, query, indexQuery, UnexpectedScan, UnexpectedScan, CancellationToken.None);
+
+    private static Task<ListingCandidates> FallbackOnly(ISharedFilesystemListingIndex index, string bucket,
+        ListingQuery query, string[] names) => index.GetAsync(bucket, query, query,
+        (observe, _, _) => Scan(query, names, observe), UnexpectedScan, CancellationToken.None);
+
+    private static (ListingCandidates, bool) UnexpectedScan(ListingEntryObserver? observer, Func<bool>? abandoned,
+        CancellationToken token) => throw new InvalidOperationException("This page must not scan/build.");
+
+    private static (ListingCandidates Page, bool HasSymlinks) Scan(ListingQuery query, string[] names, ListingEntryObserver? observer) =>
+        (Scan(query, names, observer, new ListingStatistics { ScannedEntries = names.Length }), false);
+
+    private static ListingCandidates Scan(ListingQuery query, string[] names) => Scan(query, names, observer: null, new());
+
+    private static ListingCandidates Scan(ListingQuery query, string[] names, ListingEntryObserver? observer, ListingStatistics stats)
+    {
+        var selector = new ListingPageSelector(query, stats, observer);
+        foreach (var name in names) selector.ConsiderKey(name);
+        return selector.Finish();
+    }
+
+    private sealed class Replicas : IAsyncDisposable
+    {
+        private readonly ConnectionMultiplexer _left;
+        private readonly ConnectionMultiplexer _right;
+        private readonly string _prefix;
+        public ISharedFilesystemListingIndex A { get; }
+        public ISharedFilesystemListingIndex B { get; }
+        public RedisSettings Settings { get; }
+        public ConnectionMultiplexer Connection => _left;
+        public IDatabase Database => _left.GetDatabase(Settings.Database);
+        public RedisKey ActiveKey => $"{_prefix}:active";
+
+        private Replicas(ConnectionMultiplexer left, ConnectionMultiplexer right, FilesystemListingIndexSettings indexSettings, int? database)
+        {
+            _left = left;
+            _right = right;
+            Settings = new RedisSettings { KeyPrefix = $"test-{Guid.NewGuid():N}", Database = database ?? left.GetDatabase().Database };
+            _prefix = $"{Settings.KeyPrefix}:lamina:list:v1";
+            var settings = Options.Create(Settings);
+            A = NewIndex(_left);
+            B = NewIndex(_right);
+            RedisFilesystemListingIndex NewIndex(ConnectionMultiplexer connection) => new(connection, settings,
+                Options.Create(indexSettings),
+                new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings())),
+                NullLogger<RedisFilesystemListingIndex>.Instance);
+        }
+
+        public static async Task<Replicas> ConnectAsync(FilesystemListingIndexSettings? indexSettings = null, int? database = null)
+        {
+            var config = ConfigurationOptions.Parse(Environment.GetEnvironmentVariable("LAMINA_TEST_REDIS_CONNECTION_STRING")
+                ?? throw new InvalidOperationException("An isolated test Redis must be explicitly configured."));
+            var left = await ConnectionMultiplexer.ConnectAsync(config);
+            try
+            {
+                var right = await ConnectionMultiplexer.ConnectAsync(config);
+                try
+                {
+                    var fixture = new Replicas(left, right, indexSettings ?? new(), database);
+                    await fixture.ActivateAsync();
+                    return fixture;
+                }
+                catch { right.Dispose(); throw; }
+            }
+            catch { left.Dispose(); throw; }
+        }
+
+        public async Task ActivateAsync() => Assert.True(await Database.StringSetAsync(ActiveKey, Guid.NewGuid().ToString("N"), when: When.NotExists));
+
+        public async Task<IReadOnlyList<string>> KeysAsync(int database, string pattern)
+        {
+            var keys = new List<string>();
+            var server = _left.GetServer(Assert.Single(_left.GetEndPoints()));
+            await foreach (var key in server.KeysAsync(database, pattern))
+                keys.Add(key.ToString());
+            return keys;
+        }
+
+        public async Task<RedisKey> GetSingleManifestAsync()
+        {
+            var manifestKeys = new List<RedisKey>();
+            var server = _left.GetServer(Assert.Single(_left.GetEndPoints()));
+            await foreach (var key in server.KeysAsync(Database.Database, $"{_prefix}:index:*:manifest"))
+                manifestKeys.Add(key);
+            return Assert.Single(manifestKeys);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                var server = _left.GetServer(Assert.Single(_left.GetEndPoints()));
+                await foreach (var key in server.KeysAsync(Database.Database, $"{_prefix}:*"))
+                    await Database.KeyDeleteAsync(key);
+            }
+            finally
+            {
+                _right.Dispose();
+                _left.Dispose();
+            }
+        }
+    }
+}

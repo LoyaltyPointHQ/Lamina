@@ -22,7 +22,7 @@ public class RedisObjectPublicationLockTests
     public async Task LeaseRenewsAndReleaseAllowsAnotherReplica()
     {
         using var redis = await ConnectionMultiplexer.ConnectAsync(Environment.GetEnvironmentVariable("LAMINA_TEST_REDIS_CONNECTION_STRING")!);
-        var settings = Options.Create(new RedisSettings { LockExpirySeconds = 1, AcquisitionTimeoutMs = 50, LockKeyPrefix = $"lamina-test:{Guid.NewGuid():N}" });
+        var settings = Options.Create(new RedisSettings { LockExpirySeconds = 1, AcquisitionTimeoutMs = 50, KeyPrefix = $"lamina-test:{Guid.NewGuid():N}" });
         var first = new RedisObjectPublicationLock(redis, settings, NullLogger<RedisObjectPublicationLock>.Instance);
         var second = new RedisObjectPublicationLock(redis, settings, NullLogger<RedisObjectPublicationLock>.Instance);
         var held = await first.AcquireAsync("bucket", "key");
@@ -39,7 +39,7 @@ public class RedisObjectPublicationLockTests
     public async Task ReplicasSerializeSameLogicalObjectAndRespectCancellation()
     {
         using var redis = await ConnectionMultiplexer.ConnectAsync(Environment.GetEnvironmentVariable("LAMINA_TEST_REDIS_CONNECTION_STRING")!);
-        var settings = Options.Create(new RedisSettings { AcquisitionTimeoutMs = 100, LockKeyPrefix = $"lamina-test:{Guid.NewGuid():N}" });
+        var settings = Options.Create(new RedisSettings { AcquisitionTimeoutMs = 100, KeyPrefix = $"lamina-test:{Guid.NewGuid():N}" });
         var first = new RedisObjectPublicationLock(redis, settings, NullLogger<RedisObjectPublicationLock>.Instance);
         var second = new RedisObjectPublicationLock(redis, settings, NullLogger<RedisObjectPublicationLock>.Instance);
         await using var held = await first.AcquireAsync("bucket", "key");

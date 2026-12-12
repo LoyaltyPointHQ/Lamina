@@ -67,8 +67,9 @@ internal sealed class FilesystemListingWalker : IDisposable
         }
 
         // ResolveLinkTarget on the final directory does not reveal links in its
-        // ancestors. A prefix may start below an aliased subtree.
+        // ancestors. A prefix may start below an aliased subtree or bucket.
         var ancestorPath = _bucketPath;
+        HasSymlinks |= _detectSymlinks && new DirectoryInfo(ancestorPath).LinkTarget != null;
         foreach (var component in _detectSymlinks ? relativeStart.Split('/', StringSplitOptions.RemoveEmptyEntries) : [])
         {
             ancestorPath = Path.Combine(ancestorPath, component);

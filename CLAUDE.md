@@ -284,18 +284,26 @@ public async Task<IActionResult> PutObject(string bucketName, string key)
 
 Note: Authentication now uses the standard ASP.NET Core authentication framework with S3-specific handlers.
 
-### Redis Distributed Locking
+### Storage Coordination
 
 ```json
 {
-  "LockManager": "Redis",
+  "StorageCoordinator": "Redis",
   // "InMemory" (default) or "Redis"
   "Redis": {
     "ConnectionString": "localhost:6379",
+    "Database": 0,
+    "KeyPrefix": "",
     "LockExpirySeconds": 30
   }
 }
 ```
+
+`StorageCoordinator` selects `InMemory` (default) or `Redis`; the former
+`LockManager` setting is rejected at startup. Both providers expose the existing
+file and object publication locks. Redis also provides a shared filesystem LIST
+index when enabled. Both use the same `Redis:Database` (default `0`) and optional
+`Redis:KeyPrefix` (default empty). See the [deployment and activation procedure](README.md#shared-filesystem-list-index).
 
 Redis lock acquisition failures are infrastructure errors, not evidence of a missing
 bucket/upload. Multipart requests return safe `InternalError` XML (HTTP 500), not
@@ -513,7 +521,7 @@ is independently opt-in. Example settings with both enabled:
   To disable the index, set `ListingIndex:Enabled` to `false` or the environment
   variable `ListingIndex__Enabled=false`, then restart Lamina.
   Other values shown are defaults; numeric limits must be positive and are validated at startup.
-- The filesystem name index is keyed by storage root/bucket, canonical directory
+- In memory mode the filesystem name index is keyed by storage root/bucket, canonical directory
   prefix, delimiter and order, not token/page size. Partial prefixes within one
   directory share scans for absent or `/` delimiters; unusual delimiters retain
   query-specific indexing. Broader shared indexes use the same memory budget.
@@ -524,12 +532,18 @@ is independently opt-in. Example settings with both enabled:
   30-second idle lifetime. Mutations do not extend either lifetime. Expired indexes
   are rebuilt before serving; no stale-while-revalidate. A pause of at least 30 seconds
   or a traversal of at least one hour can cause additional scans.
-- Local publish/delete operations update cached names; unusual delimiters and
+- In memory mode publish/delete operations update cached names; unusual delimiters and
   directory aliases use conservative invalidation/fallback. Other replicas and
   direct filesystem changes are observed on rebuild, so the enabled index weakens
   cross-replica listing freshness. It is not an AWS strong-consistency guarantee
   or a frozen pagination snapshot.
-- The estimated 128 MiB budget includes names, build state and mutation journals.
+- In Redis mode, GeneralPurpose shares a canonical directory index and Directory
+  indexes the exact request prefix, so each read returns only the bounded ordered page.
+  Visible mutations fence the relevant generation before touching the filesystem and
+  invalidate it again on completion. Reads and builders cannot use old generations;
+  when coordination is unavailable, LIST uses the bounded scanner. A restart
+  without an activation key cannot automatically re-enable the index.
+- The estimated 128 MiB local budget includes names, build state and mutation journals.
   Memory pressure evicts least-recently-used indexes. Oversized/unstable builds,
   directory symlinks and build saturation fall back to the bounded scanner.
   GeneralPurpose lookup uses a binary-search prefix range; Directory partial-prefix

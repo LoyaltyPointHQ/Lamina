@@ -1,6 +1,7 @@
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Integrity;
 using Lamina.Storage.Filesystem;
+using Lamina.Storage.Filesystem.Locking;
 using Lamina.WebApi.Services;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -36,7 +37,6 @@ public class ListingOptimizationRegistrationTests
                         ["FilesystemStorage:MetadataDirectory"] = Path.Combine(root, "metadata"),
                         ["FilesystemStorage:MetadataMode"] = "SeparateDirectory",
                         ["IntegrityPersistence:Enabled"] = "true",
-                        ["LockManager"] = "InMemory",
                         ["Authentication:Enabled"] = "false",
                         ["MultipartUploadCleanup:Enabled"] = "false",
                         ["MetadataCleanup:Enabled"] = "false",
@@ -49,7 +49,14 @@ public class ListingOptimizationRegistrationTests
                 });
             });
             using var client = factory.CreateClient();
-            Assert.Equal(expectedIndexEnabled, factory.Services.GetRequiredService<FilesystemListingIndex>().Enabled);
+            var index = factory.Services.GetRequiredService<FilesystemListingIndex>();
+            Assert.Equal(expectedIndexEnabled, index.Enabled);
+            var coordinator = factory.Services.GetRequiredService<IStorageCoordinator>();
+            Assert.Same(index, coordinator.LocalListingIndex);
+            Assert.IsType<InMemoryLockManager>(coordinator.FileLocks);
+            Assert.Same(coordinator.FileLocks, factory.Services.GetRequiredService<IFileSystemLockManager>());
+            Assert.Same(coordinator.PublicationLocks, factory.Services.GetRequiredService<IObjectPublicationLock>());
+            Assert.Null(coordinator.SharedListingIndex);
             Assert.True(factory.Services.GetRequiredService<IntegrityPersistenceQueue>().Enabled);
             (await client.PutAsync("/test-bucket", null)).EnsureSuccessStatusCode();
             await File.WriteAllTextAsync(Path.Combine(root, "data", "test-bucket", "external.txt"), "payload");

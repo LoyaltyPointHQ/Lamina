@@ -265,7 +265,7 @@ class Server:
                 "FilesystemStorage__DataDirectory": str(self.data_dir),
                 "FilesystemStorage__MetadataDirectory": str(self.metadata_dir),
                 "FilesystemStorage__MetadataMode": storage.mode,
-                "LockManager": "InMemory",
+                "StorageCoordinator": "InMemory",
                 "Authentication__Enabled": "true",
                 "Authentication__Users__0__AccessKeyId": self.access_key,
                 "Authentication__Users__0__SecretAccessKey": self.secret_key,

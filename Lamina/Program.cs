@@ -104,10 +104,15 @@ builder.Services.AddSingleton<IChunkedDataParser, ChunkedDataParser>();
 // Register auto bucket creation service
 builder.Services.AddScoped<IAutoBucketCreationService, AutoBucketCreationService>();
 
-// Configure and register lock manager based on configuration
-var lockManagerType = builder.Configuration["LockManager"] ?? "InMemory";
+var storageType = builder.Configuration["StorageType"] ?? "InMemory";
+var metadataStorageType = builder.Configuration["MetadataStorageType"] ?? storageType;
+var usesFilesystemData = storageType.Equals("Filesystem", StringComparison.OrdinalIgnoreCase);
+var usesFilesystemMetadata = metadataStorageType.Equals("Filesystem", StringComparison.OrdinalIgnoreCase);
+var storageCoordinator = builder.Configuration["StorageCoordinator"] ?? "InMemory";
+var usesRedis = storageCoordinator.Equals("Redis", StringComparison.OrdinalIgnoreCase);
+var usesSharedListing = usesRedis && usesFilesystemData && builder.Configuration.GetValue("ListingIndex:Enabled", true);
 
-if (lockManagerType.Equals("Redis", StringComparison.OrdinalIgnoreCase))
+if (usesRedis)
 {
     // Configure Redis settings
     builder.Services.AddOptions<RedisSettings>()
@@ -120,19 +125,39 @@ if (lockManagerType.Equals("Redis", StringComparison.OrdinalIgnoreCase))
     {
         var redisSettings = provider.GetRequiredService<IOptions<RedisSettings>>().Value;
         var configuration = ConfigurationOptions.Parse(redisSettings.ConnectionString);
+        configuration.DefaultDatabase = redisSettings.Database;
+        if (usesSharedListing)
+        {
+            configuration.AbortOnConnectFail = false;
+            configuration.BacklogPolicy = BacklogPolicy.FailFast;
+        }
         return ConnectionMultiplexer.Connect(configuration);
     });
 
-    // Register Redis-based lock manager
-    builder.Services.AddSingleton<IFileSystemLockManager, RedisLockManager>();
-    builder.Services.AddSingleton<IObjectPublicationLock, RedisObjectPublicationLock>();
+    builder.Services.AddSingleton<RedisLockManager>();
+    builder.Services.AddSingleton<RedisObjectPublicationLock>();
+    builder.Services.AddSingleton<IStorageCoordinator>(provider => new StorageCoordinator(
+        provider.GetRequiredService<RedisLockManager>(),
+        provider.GetRequiredService<RedisObjectPublicationLock>(),
+        SharedListingIndex: provider.GetService<RedisFilesystemListingIndex>()));
+    if (usesSharedListing)
+    {
+        builder.Services.AddSingleton<RedisFilesystemListingIndex>();
+        builder.Services.AddSingleton<ISharedFilesystemListingIndex>(
+            provider => provider.GetRequiredService<IStorageCoordinator>().SharedListingIndex!);
+    }
 }
 else
 {
-    // Register in-memory lock manager (default)
-    builder.Services.AddSingleton<IFileSystemLockManager, InMemoryLockManager>();
-    builder.Services.AddSingleton<IObjectPublicationLock, InMemoryObjectPublicationLock>();
+    builder.Services.AddSingleton<InMemoryLockManager>();
+    builder.Services.AddSingleton<InMemoryObjectPublicationLock>();
+    builder.Services.AddSingleton<IStorageCoordinator>(provider => new StorageCoordinator(
+        provider.GetRequiredService<InMemoryLockManager>(),
+        provider.GetRequiredService<InMemoryObjectPublicationLock>(),
+        provider.GetService<FilesystemListingIndex>()));
 }
+builder.Services.AddSingleton<IFileSystemLockManager>(provider => provider.GetRequiredService<IStorageCoordinator>().FileLocks);
+builder.Services.AddSingleton<IObjectPublicationLock>(provider => provider.GetRequiredService<IStorageCoordinator>().PublicationLocks);
 
 builder.Services.AddOptions<IntegrityPersistenceSettings>()
     .Bind(builder.Configuration.GetSection("IntegrityPersistence"))
@@ -165,10 +190,6 @@ if (metadataCacheSettings.Enabled)
         options.SizeLimit = metadataCacheSettings.SizeLimit;
     });
 }
-
-// Register S3 services based on configuration
-var storageType = builder.Configuration["StorageType"] ?? "InMemory";
-var metadataStorageType = builder.Configuration["MetadataStorageType"] ?? storageType;
 
 // Configure SQL metadata storage if needed
 if (metadataStorageType.Equals("Sql", StringComparison.OrdinalIgnoreCase))
@@ -214,9 +235,6 @@ if (metadataStorageType.Equals("Sql", StringComparison.OrdinalIgnoreCase))
     });
 }
 
-var usesFilesystemData = storageType.Equals("Filesystem", StringComparison.OrdinalIgnoreCase);
-var usesFilesystemMetadata = metadataStorageType.Equals("Filesystem", StringComparison.OrdinalIgnoreCase);
-
 // Shared filesystem-only infrastructure. Needed whenever either the data side or the
 // metadata side is filesystem-backed - the metadata stores (SeparateDirectory / Inline /
 // Xattr) reuse FilesystemStorageSettings and NetworkFileSystemHelper even when the data
@@ -248,8 +266,10 @@ if (usesFilesystemData)
         .Validate(settings => settings.AbsoluteExpirationSeconds > 0 && settings.SlidingExpirationSeconds > 0
             && settings.SizeLimit > 0 && settings.MaxConcurrentBuilds > 0,
             "ListingIndex expiration, size and concurrency limits must be positive.")
+        .Validate(settings => !usesSharedListing || settings.RedisSizeLimit is > 0 and <= FilesystemListingIndexSettings.MaxRedisSizeLimit,
+            "ListingIndex:RedisSizeLimit must be greater than zero and at most 1 TiB.")
         .ValidateOnStart();
-    builder.Services.AddSingleton<FilesystemListingIndex>();
+    if (!usesRedis) builder.Services.AddSingleton<FilesystemListingIndex>();
     // LinuxZeroCopyHelper is only needed by the data side (copy_file_range multipart fast path)
     builder.Services.AddSingleton<LinuxZeroCopyHelper>();
 

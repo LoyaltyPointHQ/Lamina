@@ -11,8 +11,10 @@ namespace Lamina.Storage.Filesystem.Locking;
 
 public class RedisLockManager : IFileSystemLockManager
 {
+    internal const string LockKeyRoot = "lamina:lock";
     private readonly IDatabase _database;
     private readonly RedisSettings _settings;
+    private readonly string _keyRoot;
     private readonly ILogger<RedisLockManager> _logger;
 
     public RedisLockManager(ConnectionMultiplexer redis, IOptions<RedisSettings> settingsOptions,
@@ -21,6 +23,7 @@ public class RedisLockManager : IFileSystemLockManager
         _settings = settingsOptions.Value;
         _settings.Validate();
         _database = redis.GetDatabase(_settings.Database);
+        _keyRoot = _settings.QualifyKey(LockKeyRoot);
         _logger = logger;
     }
 
@@ -32,24 +35,34 @@ public class RedisLockManager : IFileSystemLockManager
         return string.IsNullOrWhiteSpace(content) ? default : await readOperation(content);
     }, cancellationToken);
 
-    public async Task WriteFileAsync(string filePath, string content, CancellationToken cancellationToken = default)
-    {
-        await WithLockAsync(filePath, "write", async () =>
+    public Task WriteFileAsync(string filePath, string content, CancellationToken cancellationToken = default)
+        => WriteFileAsync(filePath, content, createDirectory: true, cancellationToken);
+
+    internal Task WriteFileInExistingDirectoryAsync(string filePath, string content, CancellationToken cancellationToken)
+        => WriteFileAsync(filePath, content, createDirectory: false, cancellationToken);
+
+    private Task WriteFileAsync(string filePath, string content, bool createDirectory, CancellationToken cancellationToken)
+        => WithLockAsync(filePath, "write", async () =>
         {
-            await WriteAtomicAsync(filePath, content, cancellationToken);
+            await WriteAtomicAsync(filePath, content, createDirectory, cancellationToken);
             return true;
         }, cancellationToken);
-    }
 
     public Task<bool> UpdateFileAsync(string filePath, Func<string?, Task<string?>> transform,
-        CancellationToken cancellationToken = default) => WithLockAsync(filePath, "update", async () =>
+        CancellationToken cancellationToken = default) => UpdateFileAsync(filePath, transform, createDirectory: true, cancellationToken);
+
+    internal Task<bool> UpdateFileInExistingDirectoryAsync(string filePath, Func<string?, Task<string?>> transform,
+        CancellationToken cancellationToken) => UpdateFileAsync(filePath, transform, createDirectory: false, cancellationToken);
+
+    private Task<bool> UpdateFileAsync(string filePath, Func<string?, Task<string?>> transform, bool createDirectory,
+        CancellationToken cancellationToken) => WithLockAsync(filePath, "update", async () =>
     {
         var current = File.Exists(filePath)
             ? await StorageMetrics.ObserveIoAsync("metadata_read", () => File.ReadAllTextAsync(filePath, cancellationToken))
             : null;
         var updated = await transform(current);
         if (updated == null) return false;
-        await WriteAtomicAsync(filePath, updated, cancellationToken);
+        await WriteAtomicAsync(filePath, updated, createDirectory, cancellationToken);
         return true;
     }, cancellationToken);
 
@@ -111,8 +124,8 @@ public class RedisLockManager : IFileSystemLockManager
         }
     }
 
-    private static Task WriteAtomicAsync(string filePath, string content, CancellationToken cancellationToken) =>
-        StorageMetrics.ObserveIoAsync("metadata_commit", () => WriteAtomicCoreAsync(filePath, content, cancellationToken));
+    private static Task WriteAtomicAsync(string filePath, string content, bool createDirectory, CancellationToken cancellationToken) =>
+        StorageMetrics.ObserveIoAsync("metadata_commit", () => WriteAtomicCoreAsync(filePath, content, createDirectory, cancellationToken));
 
     // A historically valid but concurrently removed sidecar is not a storage failure.
     private static Task<string?> ReadMetadataFileAsync(string filePath, CancellationToken cancellationToken) =>
@@ -123,10 +136,10 @@ public class RedisLockManager : IFileSystemLockManager
             catch (DirectoryNotFoundException) { return null; }
         });
 
-    private static async Task WriteAtomicCoreAsync(string filePath, string content, CancellationToken cancellationToken)
+    private static async Task WriteAtomicCoreAsync(string filePath, string content, bool createDirectory, CancellationToken cancellationToken)
     {
         var directory = Path.GetDirectoryName(filePath);
-        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+        if (createDirectory && !string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
         var tempPath = Path.Combine(directory ?? ".", $".lamina-tmp-{Guid.NewGuid():N}");
         try
         {
@@ -143,7 +156,7 @@ public class RedisLockManager : IFileSystemLockManager
 
     private string GetLockName(string filePath)
     {
-        try { return $"{_settings.LockKeyPrefix}:{Path.GetFullPath(filePath).ToLowerInvariant()}"; }
-        catch { return $"{_settings.LockKeyPrefix}:{filePath.ToLowerInvariant()}"; }
+        try { return $"{_keyRoot}:{Path.GetFullPath(filePath).ToLowerInvariant()}"; }
+        catch { return $"{_keyRoot}:{filePath.ToLowerInvariant()}"; }
     }
 }

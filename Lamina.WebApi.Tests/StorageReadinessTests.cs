@@ -132,7 +132,7 @@ public class StorageReadinessTests
                     ["StorageType"] = "InMemory",
                     ["MetadataStorageType"] = "InMemory",
                     ["Authentication:Enabled"] = "false",
-                    ["LockManager"] = "InMemory",
+                    ["StorageCoordinator"] = "InMemory",
                     ["AutoBucketCreation:Enabled"] = "false",
                     ["MultipartUploadCleanup:Enabled"] = "false",
                     ["MetadataCleanup:Enabled"] = "false",

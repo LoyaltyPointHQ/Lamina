@@ -5,6 +5,20 @@ namespace Lamina.Storage.Filesystem;
 
 public static class FilesystemStorageHelper
 {
+    internal static bool HasDirectoryAlias(string directoryPath)
+    {
+        for (var directory = new DirectoryInfo(directoryPath); directory != null; directory = directory.Parent)
+            if (directory.LinkTarget != null) return true;
+        return false;
+    }
+
+    internal static bool IsOutsideBucket(string bucketPath, string path)
+    {
+        var relative = Path.GetRelativePath(bucketPath, path);
+        return Path.IsPathRooted(relative) || relative == ".."
+            || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+    }
+
     internal static (long Size, DateTime LastModified)? StatFile(string path, string operation) =>
         StorageMetrics.ObserveIo<(long, DateTime)?>(operation, () =>
         {

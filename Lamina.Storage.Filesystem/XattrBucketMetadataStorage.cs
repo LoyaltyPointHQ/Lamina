@@ -14,6 +14,7 @@ public class XattrBucketMetadataStorage : IBucketMetadataStorage
     private readonly IBucketDataStorage _dataStorage;
     private readonly XattrHelper _xattrHelper;
     private readonly ILogger<XattrBucketMetadataStorage> _logger;
+    private readonly ISharedFilesystemListingIndex? _sharedListingIndex;
 
     private const string TypeAttributeName = "type";
     private const string StorageClassAttributeName = "storage-class";
@@ -26,13 +27,15 @@ public class XattrBucketMetadataStorage : IBucketMetadataStorage
         NetworkFileSystemHelper networkHelper,
         IBucketDataStorage dataStorage,
         ILogger<XattrBucketMetadataStorage> logger,
-        ILoggerFactory loggerFactory)
+        ILoggerFactory loggerFactory,
+        ISharedFilesystemListingIndex? sharedListingIndex = null)
     {
         var settings = settingsOptions.Value;
         _dataDirectory = settings.DataDirectory;
         _networkHelper = networkHelper;
         _dataStorage = dataStorage;
         _logger = logger;
+        _sharedListingIndex = sharedListingIndex;
 
         _xattrHelper = new XattrHelper(settings.XattrPrefix, loggerFactory.CreateLogger<XattrHelper>());
 
@@ -324,7 +327,17 @@ public class XattrBucketMetadataStorage : IBucketMetadataStorage
         }
 
         var path = GetBucketSupplementPath(bucketName);
+        if (lifecycle == null && !File.Exists(path)) return true;
 
+        // Unlike the xattrs themselves, this existing sidecar is visible to the
+        // scanner. Its creation and removal change the shared name index.
+        var directory = Path.GetDirectoryName(path)!;
+        var ensureDirectory = _sharedListingIndex == null || (lifecycle != null && !Directory.Exists(directory));
+        await using var mutation = _sharedListingIndex == null ? null :
+            await _sharedListingIndex.BeginMutationAsync(bucketName, ensureDirectory
+                || FilesystemStorageHelper.HasDirectoryAlias(directory)
+                || (lifecycle != null && new FileInfo(path).LinkTarget != null), cancellationToken);
+        if (_sharedListingIndex != null) cancellationToken.ThrowIfCancellationRequested();
         if (lifecycle == null)
         {
             if (File.Exists(path))
@@ -334,7 +347,7 @@ public class XattrBucketMetadataStorage : IBucketMetadataStorage
             return true;
         }
 
-        _networkHelper.EnsureDirectoryExists(Path.GetDirectoryName(path)!);
+        if (ensureDirectory) _networkHelper.EnsureDirectoryExists(directory);
         var json = System.Text.Json.JsonSerializer.Serialize(
             new BucketSupplement { Lifecycle = lifecycle },
             new System.Text.Json.JsonSerializerOptions { WriteIndented = true });

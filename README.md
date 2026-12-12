@@ -303,14 +303,16 @@ bucket names, paths, tenants, digests, request IDs, credentials or exception tex
 For filesystem listing acceleration (enabled by default), see
 [Listing Index and Background Integrity Persistence](CLAUDE.md#listing-index-and-background-integrity-persistence).
 The name index uses a 1-hour absolute / 30-second sliding lifetime and a bounded
-memory budget; external and other-replica changes can remain invisible until rebuild.
+memory budget. External changes can remain invisible until rebuild; with the local
+index this also applies to changes from other replicas. Use the
+[shared index](#shared-filesystem-list-index) for coordinated multi-replica writes.
 Generated ETags can also be persisted through an independently enabled background
 queue, which remains disabled by default. Set `ListingIndex:Enabled` to `false`
 (environment variable `ListingIndex__Enabled=false`) to opt out of the name index;
 bounded filesystem page reads work without it. Multi-replica background persistence
 requires shared Redis publication locks.
 
-On a ready index, writes to distinct names can check the filesystem concurrently;
+On a ready local index, writes to distinct names can check the filesystem concurrently;
 the in-memory updates are applied under the cache lock. If two writes affect the
 same listed name (including different children under one common prefix), a late
 result cannot overwrite a newer update that was already applied. Each notification
@@ -322,7 +324,8 @@ rather than guessing the on-disk spelling. A current probe's I/O failure discard
 its index instead of treating the name as missing or failing an already published
 mutation.
 
-Partial prefixes in the same directory share a name index. All object-listing
+Partial prefixes in the same directory share a name index in the local backend and
+for GeneralPurpose listings in Redis. All object-listing
 scans, including uncached fallbacks, use bounded admission (`FilesystemScans`:
 `MaxConcurrency=2`, `QueueCapacity=64`, `MaxBackgroundConcurrency=1`). Cleanup
 shares that budget with foreground priority. Integrity rereads have a separate
@@ -392,28 +395,91 @@ For PostgreSQL metadata storage (recommended for multi-instance deployments):
 }
 ```
 
-### Distributed Locking
+### Storage Coordination
 
-**Redis is only required for multi-instance deployments with file-based metadata storage.** Single-instance deployments or those using SQL metadata storage do not need Redis.
+`StorageCoordinator` selects `InMemory` (default, local locks and local filesystem LIST index) or
+`Redis` (distributed locks and a shared filesystem LIST index). Replicas writing to the same
+filesystem must use the same Redis endpoint, database, key prefix, and listing-index
+configuration. If the replicas share filesystem metadata, keep its mount paths identical because
+the existing file locks use absolute paths. Use `ListingIndex:Enabled=false` on all replicas for
+Redis locking without indexing.
 
-For multi-instance deployments, enable Redis-based distributed locking to ensure safe concurrent access to shared storage:
+**Breaking change:** rename `LockManager` to `StorageCoordinator` in JSON, environment variables,
+and Helm values (`config.StorageCoordinator`). Lamina rejects the old setting even when the new
+one is present. Replace any `Redis:LockKeyPrefix` or `Redis:StorageNamespace` with the single
+optional `Redis:KeyPrefix`. An empty prefix preserves the standard `lamina:lock:...` keys.
+Changing the prefix or database also changes the lock namespace; quiesce all writers
+before switching, then activate the index in the new namespace.
 
 ```json
 {
-  "LockManager": "Redis",
+  "StorageCoordinator": "Redis",
   "Redis": {
     "ConnectionString": "redis:6379",
+    "Database": 0,
+    "KeyPrefix": "",
     "LockExpirySeconds": 30,
     "RetryCount": 3,
-    "RetryDelayMs": 100,
-    "LockKeyPrefix": "lamina:lock"
+    "RetryDelayMs": 100
   }
 }
 ```
 
+#### Shared filesystem LIST index
+
+The index shares names and common prefixes, not object metadata or file contents. A replica
+reads at most one page of candidates from Redis and still stats files and reads metadata as
+before. `Redis:Database` selects the logical database for both locks and LIST (default `0`).
+`Redis:KeyPrefix` optionally prepends the same prefix to both sets of keys (default `""`).
+For example, `media` yields `media:lamina:lock:...` and `media:lamina:list:v1:...`.
+Deployments with different filesystems sharing a Redis server must use different databases
+or prefixes. A prefix must not contain a per-pod name or mount path.
+In Filesystem SeparateDirectory mode, data and metadata roots must be physically
+disjoint, including when accessed via symlinks or bind mounts. The data backend also
+uses the metadata directory for multipart parts when object metadata is provided by SQL.
+Keep the configured temporary-file prefix (without glob wildcards) and inline metadata
+directory as single path components. The internal metadata tree must not alias visible
+data through symlinks or bind mounts. All replicas must observe the same filesystem
+namespace; invalidating an index cannot override filesystem client caching.
+`ListingIndex:RedisSizeLimit` sets the estimated aggregate byte budget per storage namespace,
+including builds (default 128 MiB). Builds have a two-minute lease (or the absolute index
+lifetime if shorter); a slower scan can still return its bounded page without publishing.
+Size Redis with headroom for locks, coordination keys,
+server overhead, and other namespaces. Names beyond the budget use the bounded scanner.
+
+Use an authoritative standalone Redis 6.2+ primary with `maxmemory-policy noeviction`. Its Lamina
+user must be allowed to query `INFO` for topology and eviction-policy checks,
+in addition to the commands used by locks and the index. AOF is not required; automatic failover,
+dynamic policy changes, and restoring older Redis state are not supported in this mode.
+Before first activation or after losing Redis state:
+
+1. Stop or quiesce **all** processes that can write to the volume, including jobs and old
+   replicas. Verify previously admitted filesystem operations have actually finished; a lost
+   pod heartbeat or expired Redis lock is not sufficient.
+2. Select the configured database in the Redis console (e.g. `SELECT 2` for `Database: 2`).
+   Explicitly activate the index with a fresh 32-digit hexadecimal UUID (no dashes):
+   `SET lamina:list:v1:active <new-UUID> NX` with an empty prefix, or
+   `SET media:lamina:list:v1:active <new-UUID> NX` with `KeyPrefix: media`.
+   For recovery of a namespace that still has an activation key and orphaned mutation markers,
+   select a new key prefix or database for all replicas, or remove the old activation key only
+   while quiesced and then activate a fresh UUID. Never reuse an activation UUID.
+3. Resume writes only with the same configuration on all writers.
+
+Without an active epoch, LIST name selection scans disk and new visible mutations cannot start.
+If Redis itself is unreachable, metadata operations that need a Redis lock can still fail;
+the name index fallback does not bypass those locks. A mutation
+invalidates the generation before and after the disk operation. If finishing coordination fails
+after a rename, Lamina does not revert the file; the relevant index stays unusable until
+coordination is resolved. An abandoned marker does not expire on its own. Changes made outside
+Lamina still become visible on index rebuild, not immediately.
+
+Monitor `lamina_listing_index_fallbacks_total` (notably `redis_unavailable`,
+`redis_inactive` and `redis_mutation_in_progress`) and
+`lamina_listing_index_redis_mutation_unconfirmed_total` (by `phase`).
+
 #### Docker Compose Examples
 
-**Multi-Instance with Redis Locking:**
+**Multi-Instance with Redis locking only (enable the shared index using the procedure above):**
 
 ```yaml
 version: '3.8'
@@ -427,11 +493,14 @@ services:
   lamina-1:
     image: ghcr.io/loyaltypointhq/lamina:latest
     environment:
-      - LockManager=Redis
+      - StorageCoordinator=Redis
+      - ListingIndex__Enabled=false
       - Redis__ConnectionString=redis:6379
-      - Redis__LockKeyPrefix=lamina-prod:lock
+      - Redis__Database=0
+      - Redis__KeyPrefix=lamina-prod
       - StorageType=Filesystem
       - FilesystemStorage__DataDirectory=/app/data
+      - FilesystemStorage__MetadataMode=Inline
     volumes:
       - ./data:/app/data
     ports:
@@ -442,11 +511,14 @@ services:
   lamina-2:
     image: ghcr.io/loyaltypointhq/lamina:latest
     environment:
-      - LockManager=Redis
+      - StorageCoordinator=Redis
+      - ListingIndex__Enabled=false
       - Redis__ConnectionString=redis:6379
-      - Redis__LockKeyPrefix=lamina-prod:lock
+      - Redis__Database=0
+      - Redis__KeyPrefix=lamina-prod
       - StorageType=Filesystem
       - FilesystemStorage__DataDirectory=/app/data
+      - FilesystemStorage__MetadataMode=Inline
     volumes:
       - ./data:/app/data
     ports:
