@@ -55,6 +55,8 @@ internal static class MetricCatalog
             ["path", "operation"], [0, 1, 10, 100, 1000, 10000, 100000, 250000, 500000, 1000000, 2500000, 5000000, 10000000]));
         Add("listing.index.hits", "Listing queries served by the filesystem name index.");
         Add("listing.index.builds", "Index builds admitted.");
+        Add("listing.index.shared_waiters", "Requests waiting for a shared Redis LIST index build.");
+        Add("listing.index.shared_wait_rejected", "Requests rejected because the shared Redis LIST wait queue is full.");
         Add("listing.index.fallbacks", "Requests taking the index fallback path, by cause (including build saturation without a removal).", "reason");
         Add("listing.index.removals", "In-memory listing index generations discarded, counted once regardless of the number of waiting requests.", "reason", "state");
         Add("listing.index.redis_mutation_unconfirmed", "Shared LIST mutation markers whose creation or completion was not confirmed.", "phase");

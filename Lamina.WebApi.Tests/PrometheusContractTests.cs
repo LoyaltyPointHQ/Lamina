@@ -19,9 +19,14 @@ public sealed class PrometheusContractTests
         var wait = source.CreateHistogram<double>("listing.phase.duration", "ms");
         var started = source.CreateCounter<long>("listing.index.builds");
         var active = source.CreateUpDownCounter<long>("listing.scan.active");
+        var sharedWaiters = source.CreateUpDownCounter<long>("listing.index.shared_waiters");
+        var sharedWaitRejected = source.CreateCounter<long>("listing.index.shared_wait_rejected");
         source.CreateCounter<long>("unreviewed.metric").Add(17);
         active.Add(2);
         active.Add(-1);
+        sharedWaiters.Add(3);
+        sharedWaiters.Add(-1);
+        sharedWaitRejected.Add(1);
         for (int i = 0; i < 2000; i++)
         {
             wait.Record(125, new("phase", "scan"), new("outcome", "completed"),
@@ -35,6 +40,8 @@ public sealed class PrometheusContractTests
         Assert.Contains("# TYPE lamina_listing_index_builds_total counter", a);
         Assert.Contains("lamina_listing_index_builds_total 2000", a);
         Assert.Contains("lamina_listing_scan_active 1", a);
+        Assert.Contains("lamina_listing_index_shared_waiters 2", a);
+        Assert.Contains("lamina_listing_index_shared_wait_rejected_total 1", a);
         Assert.Contains("lamina_build_info{", a);
         Assert.DoesNotContain("object_key", a);
         Assert.DoesNotContain("never-export-this", a);

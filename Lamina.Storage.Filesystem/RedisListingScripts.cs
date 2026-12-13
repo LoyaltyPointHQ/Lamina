@@ -90,7 +90,9 @@ internal static class RedisListingScripts
         """ + "\n";
 
     // ARGV: payload key prefix, lower/upper lex bounds, candidate limit, idle TTL,
-    // build ID, absolute TTL, build lease TTL, concurrent build limit.
+    // build ID, absolute TTL, build lease TTL, concurrent build limit,
+    // whether this call is allowed to acquire a build lease.
+    // KEYS[9] is a short-lived, generation-fenced uncacheable marker.
     internal const string ReadOrAcquire = Scope + """
         local epoch = ensure_epoch(ARGV[6])
         local volume, volume_dirty = generation(KEYS[2], epoch)
@@ -114,16 +116,22 @@ internal static class RedisListingScripts
             end
         end
 
+        local negative = redis.call('HMGET', KEYS[9], 'epoch', 'volume', 'bucket', 'reason')
+        if volume and bucket and negative[1] == epoch and negative[2] == volume and negative[3] == bucket and negative[4] then
+            return { 'uncacheable', negative[4] }
+        end
+
         if redis.call('EXISTS', KEYS[5]) == 1 then return { 'busy' } end
         redis.call('ZREMRANGEBYSCORE', KEYS[6], '-inf', now)
         if redis.call('ZCARD', KEYS[6]) >= tonumber(ARGV[9]) then return { 'busy' } end
+        if ARGV[10] ~= '1' then return { 'miss' } end
         volume = initialize(KEYS[2], epoch, ARGV[6], ARGV[7])
         bucket = initialize(KEYS[3], epoch, ARGV[6], ARGV[7])
         -- The slot and scope lease expire together; no process can publish merely by
         -- holding an old token in memory after a slow filesystem call.
         redis.call('ZADD', KEYS[6], now + tonumber(ARGV[8]), ARGV[6])
         redis.call('SET', KEYS[5], ARGV[6], 'PX', ARGV[8])
-        return { 'build', epoch, volume, bucket }
+        return { 'build', epoch, volume, bucket, string.format('%.0f', now + tonumber(ARGV[7])) }
         """;
 
     // Upload/publish add KEYS[9] = staged payload. Shared ARGV: epoch, volume and
@@ -138,6 +146,39 @@ internal static class RedisListingScripts
             return not volume_dirty and not bucket_dirty and volume == ARGV[2] and bucket == ARGV[3]
         end
         """ + "\n";
+
+    // Additional ARGV: lease TTL and absolute build deadline (Redis time).
+    // Renewal never creates an expired lease or
+    // extends a published index, and preserves fencing across mutations.
+    internal const string Renew = Build + """
+        if not is_current() then return 0 end
+        local now = now_ms()
+        local lease_expiry = tonumber(redis.call('ZSCORE', KEYS[6], ARGV[4]))
+        if not lease_expiry or lease_expiry <= now then return 0 end
+        local deadline = math.min(now + tonumber(ARGV[5]), tonumber(ARGV[6]))
+        if deadline <= now then return 0 end
+        expires_at(KEYS[5], deadline)
+        redis.call('ZADD', KEYS[6], deadline, ARGV[4])
+        -- Reserve creates these only after the filesystem scan. Renew their
+        -- lifetimes as one transaction if publication is still in progress.
+        if redis.call('HGET', KEYS[7], ARGV[4]) then
+            redis.call('ZADD', KEYS[8], deadline, ARGV[4])
+            if redis.call('EXISTS', KEYS[9]) == 1 then expires_at(KEYS[9], deadline) end
+        end
+        return 1
+        """;
+
+    // KEYS[10] is the uncacheable marker. A stale owner or a concurrent
+    // mutation cannot prevent a newer generation from being indexed.
+    internal const string MarkUncacheable = Build + """
+        if not is_current() then return 0 end
+        local now = now_ms()
+        local lease_expiry = tonumber(redis.call('ZSCORE', KEYS[6], ARGV[4]))
+        if not lease_expiry or lease_expiry <= now then return 0 end
+        redis.call('HSET', KEYS[10], 'epoch', ARGV[1], 'volume', ARGV[2], 'bucket', ARGV[3], 'reason', ARGV[5])
+        redis.call('PEXPIRE', KEYS[10], ARGV[6])
+        return 1
+        """;
 
     // Additional ARGV: estimated bytes, namespace budget, payload key prefix.
     internal const string Reserve = Build + """
@@ -181,12 +222,13 @@ internal static class RedisListingScripts
         return 1
         """;
 
-    // Additional ARGV: remaining absolute lifetime, idle TTL.
+    // Additional ARGV: remaining absolute lifetime, idle TTL, build deadline.
     internal const string Publish = Build + """
         if not is_current() or not redis.call('ZSCORE', KEYS[9], '') then return 0 end
         if tonumber(ARGV[5]) <= 0 then return 0 end
         local now = now_ms()
-        local absolute = now + tonumber(ARGV[5])
+        local absolute = math.min(now + tonumber(ARGV[5]), tonumber(ARGV[7]))
+        if absolute <= now then return 0 end
         local expires = math.min(absolute, now + tonumber(ARGV[6]))
         retain_charge_until(ARGV[4], expires)
         redis.call('ZREM', KEYS[9], '')
@@ -199,6 +241,11 @@ internal static class RedisListingScripts
         -- from admission to a queue. Retain the clean generations at least that long.
         if redis.call('PTTL', KEYS[2]) < absolute - now then expires_at(KEYS[2], absolute) end
         if redis.call('PTTL', KEYS[3]) < absolute - now then expires_at(KEYS[3], absolute) end
+        -- End the build lease atomically with publication. A racing renewal
+        -- cannot shorten or extend the published index's own lifetime.
+        redis.call('DEL', KEYS[5])
+        redis.call('ZREM', KEYS[6], ARGV[4])
+        redis.call('DEL', KEYS[10])
         return 1
         """;
 

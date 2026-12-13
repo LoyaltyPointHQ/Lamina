@@ -21,6 +21,8 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
     private static readonly Counter<long> Hits = Meter.CreateCounter<long>("listing.index.hits");
     private static readonly Counter<long> Builds = Meter.CreateCounter<long>("listing.index.builds");
     private static readonly Counter<long> Fallbacks = Meter.CreateCounter<long>("listing.index.fallbacks");
+    private static readonly UpDownCounter<long> SharedWaiters = Meter.CreateUpDownCounter<long>("listing.index.shared_waiters");
+    private static readonly Counter<long> SharedWaitRejected = Meter.CreateCounter<long>("listing.index.shared_wait_rejected");
     private static readonly Counter<long> Removals = Meter.CreateCounter<long>("listing.index.removals");
     private static readonly Counter<long> UnconfirmedMutations = Meter.CreateCounter<long>("listing.index.redis_mutation_unconfirmed");
     private static readonly UpDownCounter<long> RetainedBytes = Meter.CreateUpDownCounter<long>("listing.index.estimated_bytes", "By");
@@ -36,6 +38,8 @@ public sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
     internal static void RecordIndexHit() => Hits.Add(1);
     internal static void RecordIndexBuild() => Builds.Add(1);
     internal static void RecordIndexFallback(string reason) => Fallbacks.Add(1, new KeyValuePair<string, object?>("reason", reason));
+    internal static void RecordSharedWaiter(long change) => SharedWaiters.Add(change);
+    internal static void RecordSharedWaitRejected() => SharedWaitRejected.Add(1);
     internal static void RecordUnconfirmedMutation(string phase) => UnconfirmedMutations.Add(1, new KeyValuePair<string, object?>("phase", phase));
 
     private readonly FilesystemListingIndexSettings _settings;

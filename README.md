@@ -246,7 +246,10 @@ sum by (path) (rate(lamina_listing_page_entries_scanned_sum{operation="ListObjec
 still spend time reading metadata; a `shared_build` page can wait a long time
 with zero filesystem entries charged to it. `fallback_budget_exhausted` and
 `fallback_build_saturation` distinguish memory pressure on the index from too
-many concurrent builds. Entry counts describe completed filesystem pages,
+many concurrent builds in the in-memory index. Redis-backed requests wait for
+shared builds instead; monitor `lamina_listing_index_shared_waiters` and
+`lamina_listing_index_shared_wait_rejected_total` for that queue. Entry counts
+describe completed filesystem pages,
 not metadata reads or HTTP payloads. Compare with `lamina_listing_scan_wait_seconds`
 (queued acquisitions only) and `lamina_listing_scan_duration_seconds` (physical
 walk after admission). These populations differ: their p95s are not additive.
@@ -264,8 +267,8 @@ sum by (pod, reason) (increase(lamina_listing_index_fallbacks_total[10m]))
 A removal counts one index generation, whether it was still `building`
 (including waiting for scan admission) or already `ready`. The counters are
 not one-to-one: many requests can fall back after losing a shared build;
-evicting a ready index can cause no immediate fallback. A saturated build
-queue can cause a fallback without creating or removing an index.
+evicting a ready index can cause no immediate fallback. In the in-memory index,
+a saturated build queue can cause a fallback without creating or removing an index.
 
 The **first cause wins**: when a removed index makes a request fall back, the
 removal and fallback counters have the same `reason`, and the LIST page
@@ -445,10 +448,23 @@ directory as single path components. The internal metadata tree must not alias v
 data through symlinks or bind mounts. All replicas must observe the same filesystem
 namespace; invalidating an index cannot override filesystem client caching.
 `ListingIndex:RedisSizeLimit` sets the estimated aggregate byte budget per storage namespace,
-including builds (default 128 MiB). Builds have a two-minute lease (or the absolute index
-lifetime if shorter); a slower scan can still return its bounded page without publishing.
-Size Redis with headroom for locks, coordination keys,
-server overhead, and other namespaces. Names beyond the budget use the bounded scanner.
+including builds (default 128 MiB). Concurrent LIST requests for the same index scope wait
+for one build across replicas, then read their own page from Redis. The configured
+`ListingIndex:MaxConcurrentBuilds` limits builds across different scopes. Waiters do not
+hold filesystem scan slots; their queue is bounded per replica by
+`FilesystemScans:QueueCapacity` and exceeding it returns `503 SlowDown`.
+
+A builder first obtains filesystem scan admission and then acquires its Redis lease.
+The two-minute lease is renewed during scanning and publication, but never beyond the
+absolute index lifetime counted from lease acquisition. If a build cannot safely be indexed,
+for example because of a symlink or budget limit, the scope is marked briefly and waiting
+requests use their own bounded filesystem scans instead of repeatedly rebuilding it. A
+request can cancel its own wait without canceling the other waiters. If the initiating
+request disconnects, cancellation of its build is scheduled after the shorter of the
+index's absolute lifetime and 30 minutes, measured from disconnection. The lease still
+cannot outlive the absolute build deadline. Filesystem cancellation is cooperative: it
+cannot interrupt a blocked system call. Size Redis with headroom for locks, coordination
+keys, server overhead, and other namespaces.
 
 Use an authoritative standalone Redis 6.2+ primary with `maxmemory-policy noeviction`. Its Lamina
 user must be allowed to query `INFO` for topology and eviction-policy checks,
@@ -476,7 +492,8 @@ expired Redis lock is not sufficient. In particular, automatic restart of memory
 with active writers on a shared volume is not supported.
 
 Monitor `lamina_listing_index_fallbacks_total` (notably `redis_unavailable` and
-`redis_mutation_in_progress`) and
+`redis_mutation_in_progress`), `lamina_listing_index_shared_waiters`,
+`lamina_listing_index_shared_wait_rejected_total`, and
 `lamina_listing_index_redis_mutation_unconfirmed_total` (by `phase`).
 
 #### Docker Compose Examples
