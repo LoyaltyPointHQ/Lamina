@@ -50,8 +50,10 @@ public class MultipartUploadCleanupServiceTests
         var root = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"lamina-cleanup-gate-{Guid.NewGuid():N}");
         try
         {
-            var coordinator = new Lamina.Storage.Filesystem.FilesystemScanCoordinator(Microsoft.Extensions.Options.Options.Create(
+            var scanBudget = new Lamina.Storage.Filesystem.FilesystemScanCoordinator(Microsoft.Extensions.Options.Options.Create(
                 new Lamina.Storage.Filesystem.Configuration.FilesystemScanSettings { MaxConcurrency = 1 }));
+            var coordinator = new Lamina.Storage.Filesystem.Coordination.StorageCoordinator(
+                () => new Lamina.Storage.Filesystem.Coordination.InMemoryStorageCoordinationDriver(), scans: scanBudget);
             var options = Microsoft.Extensions.Options.Options.Create(new Lamina.Storage.Filesystem.Configuration.FilesystemStorageSettings
             {
                 DataDirectory = root,
@@ -60,16 +62,15 @@ public class MultipartUploadCleanupServiceTests
             var storage = new Lamina.Storage.Filesystem.FilesystemMultipartUploadMetadataStorage(options,
                 Microsoft.Extensions.Options.Options.Create(new Lamina.Storage.Core.Configuration.MetadataCacheSettings { Enabled = false }),
                 new Lamina.Storage.Filesystem.Helpers.NetworkFileSystemHelper(options, Microsoft.Extensions.Logging.Abstractions.NullLogger<Lamina.Storage.Filesystem.Helpers.NetworkFileSystemHelper>.Instance),
-                new Lamina.Storage.Filesystem.Locking.InMemoryLockManager(),
-                Microsoft.Extensions.Logging.Abstractions.NullLogger<Lamina.Storage.Filesystem.FilesystemMultipartUploadMetadataStorage>.Instance,
-                scanCoordinator: coordinator);
+                coordinator,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<Lamina.Storage.Filesystem.FilesystemMultipartUploadMetadataStorage>.Instance);
             await storage.InitiateUploadAsync("bucket", "key", new());
             _mockBucketService.Setup(x => x.ListBucketsAsync(It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new ListBucketsResponse { Buckets = new List<Bucket> { new() { Name = "bucket" } } });
             _mockMultipartUploadService.Setup(x => x.ListAllMultipartUploadsAsync(It.IsAny<CancellationToken>()))
                 .Returns((CancellationToken token) => storage.ListAllUploadsAsync(token));
             var services = new ServiceCollection();
-            services.AddSingleton(coordinator);
+            services.AddSingleton<Lamina.Storage.Core.Coordination.IStorageCoordinator>(coordinator);
             services.AddSingleton(_mockBucketService.Object);
             services.AddSingleton(_mockMultipartUploadService.Object);
             using var provider = services.BuildServiceProvider();
@@ -79,7 +80,7 @@ public class MultipartUploadCleanupServiceTests
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
             await (Task)method.Invoke(service, new object[] { cancellation.Token })!;
             _mockMultipartUploadService.Verify(x => x.ListAllMultipartUploadsAsync(It.IsAny<CancellationToken>()), Times.Once);
-            Assert.Equal(0, coordinator.ActiveScans);
+            Assert.Equal(0, scanBudget.ActiveScans);
         }
         finally { if (System.IO.Directory.Exists(root)) System.IO.Directory.Delete(root, true); }
     }

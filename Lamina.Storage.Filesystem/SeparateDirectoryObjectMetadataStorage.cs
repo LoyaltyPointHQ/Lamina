@@ -1,9 +1,9 @@
+using Lamina.Storage.Core.Coordination;
 using System.Runtime.CompilerServices;
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Configuration;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -25,12 +25,11 @@ public class SeparateDirectoryObjectMetadataStorage : FilesystemJsonObjectMetada
         IOptions<MetadataCacheSettings> cacheSettingsOptions,
         IBucketStorageFacade bucketStorage,
         IObjectDataStorage dataStorage,
-        IFileSystemLockManager lockManager,
+        IStorageCoordinator coordinator,
         NetworkFileSystemHelper networkHelper,
         ILogger<SeparateDirectoryObjectMetadataStorage> logger,
-        IMemoryCache? cache = null,
-        FilesystemListingReadLimiter? listingReads = null)
-        : base(bucketStorage, dataStorage, lockManager, networkHelper, cacheSettingsOptions.Value, logger, cache, listingReads)
+        IMemoryCache? cache = null)
+        : base(bucketStorage, dataStorage, coordinator, networkHelper, cacheSettingsOptions.Value, logger, cache)
     {
         var settings = settingsOptions.Value;
 

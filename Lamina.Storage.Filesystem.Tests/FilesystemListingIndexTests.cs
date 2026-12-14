@@ -1345,7 +1345,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
             new NetworkFileSystemHelper(settings, NullLogger<NetworkFileSystemHelper>.Instance),
             new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance),
             NullLogger<FilesystemObjectDataStorage>.Instance,
-            new FilesystemListingIndex(Options.Create(new FilesystemListingIndexSettings { Enabled = enabled, SizeLimit = sizeLimit })));
+            TestCoordination.Local(new FilesystemListingIndex(Options.Create(new FilesystemListingIndexSettings { Enabled = enabled, SizeLimit = sizeLimit }))));
     }
 
     public void Dispose() { if (Directory.Exists(_root)) Directory.Delete(_root, true); }

@@ -1,6 +1,7 @@
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
+using Lamina.Storage.Filesystem.Coordination;
+using Lamina.Storage.Core.Coordination;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -16,7 +17,7 @@ public class CancellationRegressionTests
     public async Task Mutation_CancelledWhileWaiting_DoesNotChangeFile(string operation)
     {
         var path = Path.GetTempFileName();
-        var manager = new InMemoryLockManager();
+        var manager = TestCoordination.Local();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await File.WriteAllTextAsync(path, "original");
@@ -29,7 +30,7 @@ public class CancellationRegressionTests
             {
                 "write" => manager.WriteFileAsync(path, "replacement", cancellation.Token),
                 "update" => manager.UpdateFileAsync(path, _ => Task.FromResult<string?>("replacement"), cancellation.Token),
-                _ => manager.DeleteFile(path, cancellation.Token)
+                _ => manager.DeleteFileAsync(path, cancellation.Token)
             };
             cancellation.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => deletion.WaitAsync(TimeSpan.FromSeconds(2)));

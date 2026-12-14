@@ -53,7 +53,7 @@ public class FilesystemObjectDataStorageFastPathTests : IDisposable
             settings,
             networkHelper,
             zeroCopy,
-            NullLogger<FilesystemObjectDataStorage>.Instance);
+            NullLogger<FilesystemObjectDataStorage>.Instance, TestCoordination.Local());
     }
 
     [Fact]

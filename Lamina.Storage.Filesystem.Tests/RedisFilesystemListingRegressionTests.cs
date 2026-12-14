@@ -165,7 +165,7 @@ public sealed class RedisFilesystemListingRegressionTests
             await DrainAsync(third is null ? [first, second] : [first, second, third]);
         }
 
-        static FilesystemListingScan BlockedBuild(TaskCompletionSource entered, TaskCompletionSource release) =>
+        static IndexedFilesystemScan BlockedBuild(TaskCompletionSource entered, TaskCompletionSource release) =>
             (observe, abandoned, token) =>
             {
                 entered.TrySetResult();
@@ -478,7 +478,7 @@ public sealed class RedisFilesystemListingRegressionTests
             await DrainAsync(successor is null ? [oldOwner] : [oldOwner, successor]);
         }
 
-        static FilesystemListingScan BlockedBuild(string name, TaskCompletionSource entered, TaskCompletionSource release) =>
+        static IndexedFilesystemScan BlockedBuild(string name, TaskCompletionSource entered, TaskCompletionSource release) =>
             (observe, _, token) =>
             {
                 entered.TrySetResult();

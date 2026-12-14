@@ -30,7 +30,12 @@ RUN dotnet build "./Lamina.csproj" -c $BUILD_CONFIGURATION -o /app/build
 FROM build AS publish
 ARG BUILD_CONFIGURATION=Release
 ARG SOURCE_REVISION=unknown
-RUN dotnet publish "./Lamina.csproj" -c $BUILD_CONFIGURATION -o /app/publish /p:UseAppHost=false /p:SourceRevisionId="$SOURCE_REVISION"
+ARG APP_VERSION
+RUN if [ -n "$APP_VERSION" ]; then \
+      dotnet publish "./Lamina.csproj" -c "$BUILD_CONFIGURATION" -o /app/publish /p:UseAppHost=false /p:SourceRevisionId="$SOURCE_REVISION" "/p:Version=$APP_VERSION"; \
+    else \
+      dotnet publish "./Lamina.csproj" -c "$BUILD_CONFIGURATION" -o /app/publish /p:UseAppHost=false /p:SourceRevisionId="$SOURCE_REVISION"; \
+    fi
 
 FROM base AS final
 ARG SOURCE_REVISION=unknown

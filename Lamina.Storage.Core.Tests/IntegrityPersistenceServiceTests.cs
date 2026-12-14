@@ -1,3 +1,4 @@
+using Lamina.Storage.Core.Coordination;
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using StackExchange.Redis;
@@ -39,8 +40,8 @@ public class IntegrityPersistenceServiceTests
             "timeout" => new RedisTimeoutException("timeout", CommandStatus.Unknown),
             _ => new OperationCanceledException()
         };
-        var locks = new Mock<IObjectPublicationLock>();
-        locks.SetupSequence(x => x.AcquireAsync("b", "k", It.IsAny<CancellationToken>()))
+        var locks = new Mock<IStorageCoordinator>();
+        locks.SetupSequence(x => x.AcquireObjectPublicationAsync("b", "k", It.IsAny<CancellationToken>()))
             .ThrowsAsync(error).ReturnsAsync(Mock.Of<IAsyncDisposable>());
         await using var services = new ServiceCollection()
             .AddScoped(_ => data.Object).AddScoped(_ => metadata.Object).BuildServiceProvider();
@@ -50,7 +51,7 @@ public class IntegrityPersistenceServiceTests
         await service.StartAsync(default);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         await service.StopAsync(deadline.Token);
-        locks.Verify(x => x.AcquireAsync("b", "k", It.IsAny<CancellationToken>()), Times.Exactly(retry ? 2 : 1));
+        locks.Verify(x => x.AcquireObjectPublicationAsync("b", "k", It.IsAny<CancellationToken>()), Times.Exactly(retry ? 2 : 1));
         conditional.Verify(x => x.TryWriteIntegrityAsync(It.IsAny<ObjectIntegrityWrite>(), It.IsAny<CancellationToken>()), retry ? Times.Once() : Times.Never());
     }
 
@@ -74,7 +75,7 @@ public class IntegrityPersistenceServiceTests
             .AddScoped(_ => { Interlocked.Increment(ref scopesCreated); return data.Object; })
             .AddScoped(_ => metadata.Object).BuildServiceProvider();
         using var service = new IntegrityPersistenceService(queue, settings, services.GetRequiredService<IServiceScopeFactory>(),
-            new InMemoryObjectPublicationLock(), NullLogger<IntegrityPersistenceService>.Instance);
+            TestStorageCoordinator.Create(), NullLogger<IntegrityPersistenceService>.Instance);
         await queue.EnqueueAsync(new("b", "k", 3, DateTime.UnixEpoch, null, "etag", new Dictionary<string, string>(), "text/plain"), default);
         await service.StartAsync(default);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -100,7 +101,7 @@ public class IntegrityPersistenceServiceTests
         await using var services = new ServiceCollection()
             .AddScoped(_ => data.Object).AddScoped(_ => metadata.Object).BuildServiceProvider();
         using var service = new IntegrityPersistenceService(queue, settings, services.GetRequiredService<IServiceScopeFactory>(),
-            new InMemoryObjectPublicationLock(), NullLogger<IntegrityPersistenceService>.Instance);
+            TestStorageCoordinator.Create(), NullLogger<IntegrityPersistenceService>.Instance);
         for (var i = 0; i < 5; i++)
             await queue.EnqueueAsync(new("b", $"k{i}", 3, DateTime.UnixEpoch, null, "etag", new Dictionary<string, string>(), "text/plain"), default);
         await service.StartAsync(default);

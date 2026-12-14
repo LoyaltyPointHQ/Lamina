@@ -1,0 +1,125 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using Lamina.Storage.Core;
+using Lamina.Storage.Core.Configuration;
+using Lamina.Storage.Core.Coordination;
+using Lamina.Storage.Core.Diagnostics;
+using Lamina.Storage.Filesystem.Configuration;
+using Medallion.Threading.Redis;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using StackExchange.Redis;
+
+namespace Lamina.Storage.Filesystem.Coordination;
+
+public sealed class RedisStorageCoordinationDriver : IStorageCoordinationDriver
+{
+    private readonly IDatabase _database;
+    private readonly RedisSettings _settings;
+    private readonly string _keyRoot;
+    private readonly ILogger _logger;
+    private readonly ILogger _publicationLogger;
+    public IFilesystemListingStrategy? ListingStrategy { get; }
+
+    public RedisStorageCoordinationDriver(ConnectionMultiplexer redis, IOptions<RedisSettings> settings, ILoggerFactory loggerFactory)
+        : this(redis, settings, loggerFactory, null) { }
+
+    internal RedisStorageCoordinationDriver(ConnectionMultiplexer redis, IOptions<RedisSettings> settings,
+        ILoggerFactory loggerFactory, ISharedFilesystemListingIndex? index)
+    {
+        _settings = settings.Value;
+        _settings.Validate();
+        _database = redis.GetDatabase(_settings.Database);
+        _keyRoot = _settings.QualifyKey("lamina:lock");
+        _logger = loggerFactory.CreateLogger("Lamina.Storage.Filesystem.Locking.RedisLockManager");
+        _publicationLogger = loggerFactory.CreateLogger("Lamina.Storage.Filesystem.Locking.RedisObjectPublicationLock");
+        ListingStrategy = index == null ? null : new SharedListingStrategy(index);
+    }
+
+    public static RedisStorageCoordinationDriver CreateIndexed(ConnectionMultiplexer redis, IOptions<RedisSettings> settings,
+        ILoggerFactory loggerFactory, IOptions<FilesystemListingIndexSettings> listing, FilesystemScanCoordinator scans) =>
+        new(redis, settings, loggerFactory,
+            new RedisFilesystemListingIndex(redis, settings, listing, scans, loggerFactory.CreateLogger<RedisFilesystemListingIndex>()));
+
+    public ValueTask<IAsyncDisposable> AcquireFileAsync(string filePath, FileLockOperation operation, CancellationToken cancellationToken)
+    {
+        var read = operation == FileLockOperation.Read;
+        return AcquireAsync(_keyRoot + ":" + StorageCoordinator.NormalizePath(filePath), read,
+            operation.ToString().ToLowerInvariant(), filePath, cancellationToken);
+    }
+
+    public ValueTask<IAsyncDisposable> AcquireObjectPublicationAsync(string bucketName, string key, CancellationToken cancellationToken)
+    {
+        return AcquireAsync(GetObjectPublicationLockName(_keyRoot, bucketName, key), false, "object publication", null, cancellationToken);
+    }
+
+    internal static string GetObjectPublicationLockName(string prefix, string bucketName, string key)
+    {
+        var identity = bucketName.Length.ToString(CultureInfo.InvariantCulture) + ":" + bucketName + key;
+        return prefix + ":object-publication:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
+    }
+
+    private async ValueTask<IAsyncDisposable> AcquireAsync(string name, bool read, string operation, string? path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var distributed = new RedisDistributedReaderWriterLock(name, _database, options =>
+        {
+            options.Expiry(TimeSpan.FromSeconds(_settings.LockExpirySeconds));
+            if (_settings.MinBusyWaitSleepTimeMs.HasValue || _settings.MaxBusyWaitSleepTimeMs.HasValue)
+                options.BusyWaitSleepTime(TimeSpan.FromMilliseconds(_settings.MinBusyWaitSleepTimeMs ?? 10),
+                    TimeSpan.FromMilliseconds(_settings.MaxBusyWaitSleepTimeMs ?? 800));
+        });
+        var metric = path == null ? "publication" : read ? "metadata_read" : "metadata_write";
+        var started = Stopwatch.GetTimestamp();
+        RedisDistributedReaderWriterLockHandle? handle;
+        try
+        {
+            handle = await StorageMetrics.ObserveLockAsync(metric, async () => read
+                ? await distributed.TryAcquireReadLockAsync(_settings.GetAcquisitionTimeout(), ct)
+                : await distributed.TryAcquireWriteLockAsync(_settings.GetAcquisitionTimeout(), ct),
+                error => error is RedisTimeoutException);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception exception) when (path != null)
+        {
+            _logger.LogError(exception, "Metadata lock acquisition failed: {Operation}, {FilePath}, {LockKey}, wait {WaitMilliseconds} ms",
+                operation, path, name, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            throw;
+        }
+        var wait = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        if (handle == null)
+        {
+            (path == null ? _publicationLogger : _logger).LogWarning(
+                "Storage lock unavailable: {Operation}, {FilePath}, {LockKey}, wait {WaitMilliseconds} ms, configured timeout {TimeoutMilliseconds} ms",
+                operation, path, name, wait, _settings.GetAcquisitionTimeout().TotalMilliseconds);
+            throw new LockAcquisitionException(operation);
+        }
+
+        if (ct.IsCancellationRequested)
+        {
+            await handle.DisposeAsync();
+            ct.ThrowIfCancellationRequested();
+        }
+
+        return path == null ? handle : new LoggedLease(handle, _logger, operation, path, name, wait);
+    }
+
+    private sealed class LoggedLease(IAsyncDisposable handle, ILogger logger, string operation, string path, string name, double wait)
+        : IAsyncDisposable
+    {
+        private readonly long _acquired = Stopwatch.GetTimestamp();
+        private IAsyncDisposable? _handle = handle;
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _handle, null) is not { } held) return;
+            try { await held.DisposeAsync(); }
+            finally
+            {
+                logger.LogDebug("Metadata lock scope finished: {Operation}, {FilePath}, {LockKey}, wait {WaitMilliseconds} ms, hold/release {HoldMilliseconds} ms",
+                    operation, path, name, wait, Stopwatch.GetElapsedTime(_acquired).TotalMilliseconds);
+            }
+        }
+    }
+}

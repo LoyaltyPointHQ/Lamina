@@ -37,7 +37,7 @@ public class FilesystemObjectDataStorageTests : IDisposable
 
         var networkHelper = new NetworkFileSystemHelper(settings, NullLogger<NetworkFileSystemHelper>.Instance);
         var mockChunkedDataParser = new Mock<IChunkedDataParser>();
-        _storage = new FilesystemObjectDataStorage(settings, networkHelper, new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance);
+        _storage = new FilesystemObjectDataStorage(settings, networkHelper, new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance, TestCoordination.Local());
     }
 
     [Fact]
@@ -214,7 +214,7 @@ public class FilesystemObjectDataStorageTests : IDisposable
 
         var networkHelper = new NetworkFileSystemHelper(settings, NullLogger<NetworkFileSystemHelper>.Instance);
         var mockChunkedDataParser = new Mock<IChunkedDataParser>();
-        var inlineStorage = new FilesystemObjectDataStorage(settings, networkHelper, new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance);
+        var inlineStorage = new FilesystemObjectDataStorage(settings, networkHelper, new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance, TestCoordination.Local());
 
         const string bucketName = "test-bucket";
         const string key = "test-object.txt";
@@ -439,7 +439,7 @@ public class FilesystemObjectDataStorageTests : IDisposable
 
         var networkHelper = new NetworkFileSystemHelper(settings, NullLogger<NetworkFileSystemHelper>.Instance);
         var mockChunkedDataParser = new Mock<IChunkedDataParser>();
-        var customStorage = new FilesystemObjectDataStorage(settings, networkHelper, new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance);
+        var customStorage = new FilesystemObjectDataStorage(settings, networkHelper, new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance, TestCoordination.Local());
 
         const string bucketName = "test-bucket";
         const string normalKey = "normal-object.txt";
@@ -489,7 +489,7 @@ public class FilesystemObjectDataStorageTests : IDisposable
 
         var networkHelper = new NetworkFileSystemHelper(settings, NullLogger<NetworkFileSystemHelper>.Instance);
         var mockChunkedDataParser = new Mock<IChunkedDataParser>();
-        var customStorage = new FilesystemObjectDataStorage(settings, networkHelper, new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance);
+        var customStorage = new FilesystemObjectDataStorage(settings, networkHelper, new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance, TestCoordination.Local());
 
         const string bucketName = "test-bucket";
         const string key = ".lamina-tmp-legitimate-file.txt"; // This should be allowed with custom prefix

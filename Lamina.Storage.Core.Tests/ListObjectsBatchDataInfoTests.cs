@@ -26,7 +26,7 @@ public class ListObjectsBatchDataInfoTests
         metadata.Setup(x => x.GetMetadataAsync("b", "a", default)).ReturnsAsync(new ObjectMetadataSnapshot(
             new() { Key = "a", ETag = "etag", Size = 3 }, DateTime.UnixEpoch));
         var facade = new ObjectStorageFacade(data.Object, metadata.Object, Mock.Of<IBucketStorageFacade>(),
-            Mock.Of<IMultipartUploadStorageFacade>(), NullLogger<ObjectStorageFacade>.Instance, new FileExtensionContentTypeDetector());
+            Mock.Of<IMultipartUploadStorageFacade>(), NullLogger<ObjectStorageFacade>.Instance, new FileExtensionContentTypeDetector(), TestStorageCoordinator.Create());
         var result = await facade.ListObjectsAsync("b", new ListObjectsRequest { MaxKeys = 1 });
         Assert.True(result.IsSuccess);
         Assert.Equal("a", Assert.Single(result.Value!.Contents).Key);

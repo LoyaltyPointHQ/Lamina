@@ -48,7 +48,7 @@ public class FilesystemObjectDataStorageCopyTests : IDisposable
             settings,
             networkHelper,
             zeroCopy,
-            NullLogger<FilesystemObjectDataStorage>.Instance);
+            NullLogger<FilesystemObjectDataStorage>.Instance, TestCoordination.Local());
     }
 
     private async Task<string> CreateObjectAsync(string bucketName, string key, byte[] content)

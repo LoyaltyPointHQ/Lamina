@@ -24,7 +24,7 @@ public class ListingIntegrityRetryTests
             .ReturnsAsync((ObjectMetadataSnapshot?)null)
             .ReturnsAsync(new ObjectMetadataSnapshot(new S3ObjectInfo { Key = "a", Size = 2, ETag = "new-version" }, time.AddSeconds(1)));
         var facade = new ObjectStorageFacade(data.Object, metadata.Object, Mock.Of<IBucketStorageFacade>(),
-            Mock.Of<IMultipartUploadStorageFacade>(), NullLogger<ObjectStorageFacade>.Instance, Mock.Of<IContentTypeDetector>());
+            Mock.Of<IMultipartUploadStorageFacade>(), NullLogger<ObjectStorageFacade>.Instance, Mock.Of<IContentTypeDetector>(), TestStorageCoordinator.Create());
 
         var result = await facade.ListObjectsAsync("b", new ListObjectsRequest { MaxKeys = 1 });
 
@@ -48,7 +48,7 @@ public class ListingIntegrityRetryTests
             ? new Integrity.ObjectDataVersionChangedException("changed") : new IOException("storage unavailable");
         data.Setup(x => x.OpenReadAsync("b", "a", default)).ThrowsAsync(error);
         var facade = new ObjectStorageFacade(data.Object, metadata.Object, Mock.Of<IBucketStorageFacade>(),
-            Mock.Of<IMultipartUploadStorageFacade>(), NullLogger<ObjectStorageFacade>.Instance, Mock.Of<IContentTypeDetector>());
+            Mock.Of<IMultipartUploadStorageFacade>(), NullLogger<ObjectStorageFacade>.Instance, Mock.Of<IContentTypeDetector>(), TestStorageCoordinator.Create());
 
         Assert.Same(error, await Assert.ThrowsAnyAsync<IOException>(() => facade.ListObjectsAsync("b")));
         data.Verify(x => x.OpenReadAsync("b", "a", default), Times.Exactly(versionConflict ? 3 : 1));
@@ -68,7 +68,7 @@ public class ListingIntegrityRetryTests
         }
         metadata.Setup(x => x.GetMetadataAsync("b", "a", default)).Returns(FailRead);
         var facade = new ObjectStorageFacade(data.Object, metadata.Object, Mock.Of<IBucketStorageFacade>(),
-            Mock.Of<IMultipartUploadStorageFacade>(), logger, Mock.Of<IContentTypeDetector>());
+            Mock.Of<IMultipartUploadStorageFacade>(), logger, Mock.Of<IContentTypeDetector>(), TestStorageCoordinator.Create());
         await Assert.ThrowsAsync<IOException>(() => facade.ListObjectsAsync("b"));
         Assert.Equal("error", logger.Fields["Outcome"]);
         Assert.True((double)logger.Fields["MetadataMs"]! > 0);

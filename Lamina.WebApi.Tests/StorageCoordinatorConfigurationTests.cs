@@ -1,14 +1,17 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using Lamina.Core.Models;
 using Lamina.Storage.Core.Abstract;
-using Lamina.Storage.Core.Integrity;
+using Lamina.Storage.Core.Coordination;
 using Lamina.Storage.Core.Listing;
 using Lamina.Storage.Filesystem;
-using Lamina.Storage.Filesystem.Locking;
+using Lamina.Storage.Filesystem.Coordination;
 using Lamina.WebApi.Services;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using StackExchange.Redis;
 
 namespace Lamina.WebApi.Tests;
@@ -22,19 +25,124 @@ public class StorageCoordinatorConfigurationTests
     public void LegacyLockManagerFailsEvenIfStorageCoordinatorIsSet(string? coordinator, string? legacyValue)
     {
         var settings = new Dictionary<string, string?> { ["LockManager"] = legacyValue };
-        if (coordinator != null) settings["StorageCoordinator"] = coordinator;
+        if (coordinator != null) settings["StorageCoordinator:Driver"] = coordinator;
         var error = Assert.Throws<InvalidOperationException>(() => Validate(settings));
-        Assert.Contains("LockManager has been replaced by StorageCoordinator", error.Message);
+        Assert.Contains("LockManager has been replaced by StorageCoordinator:Driver", error.Message);
     }
 
     [Fact]
     public void UnknownCoordinatorDoesNotSilentlySelectLocalLocks()
     {
-        var error = Assert.Throws<InvalidOperationException>(() => Validate(new()
+        var services = new ServiceCollection();
+        services.AddStorageCoordinatorDriver<StubDriver>("InMemory", _ => new StubDriver());
+        var error = Assert.Throws<InvalidOperationException>(() => services.ResolveStorageCoordinatorDriver("Rdeis"));
+        Assert.Contains("not registered", error.Message);
+    }
+
+    [Fact]
+    public void DriverRegistryAcceptsExternalDriverAndRejectsDuplicateNamesIgnoringCase()
+    {
+        var services = new ServiceCollection();
+        services.AddStorageCoordinatorDriver<StubDriver>("Custom", _ => new StubDriver());
+        Assert.Equal("CUSTOM", services.ResolveStorageCoordinatorDriver("custom").Key);
+        Assert.Throws<InvalidOperationException>(() => services.AddStorageCoordinatorDriver<StubDriver>("CUSTOM", _ => new StubDriver()));
+    }
+
+    [Fact]
+    public async Task ExternalDriverIsResolvedLazilyByHostAndUsedForPublication()
+    {
+        var creations = 0;
+        var settings = new Dictionary<string, string?>
         {
-            ["StorageCoordinator"] = "Rdeis"
-        }));
-        Assert.Contains("StorageCoordinator must be", error.Message);
+            ["StorageCoordinator:Driver"] = "Custom",
+            ["StorageType"] = "InMemory",
+            ["AutoBucketCreation:Enabled"] = "false",
+            ["MultipartUploadCleanup:Enabled"] = "false",
+            ["MetadataCleanup:Enabled"] = "false",
+            ["LifecycleExpiration:Enabled"] = "false"
+        };
+        await using var factory = new ConfiguredLaminaFactory(settings);
+        await using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+            services.AddStorageCoordinatorDriver<StubDriver>("Custom", _ => { creations++; return new StubDriver(); })));
+        using var client = host.CreateClient();
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+        Assert.Equal(0, creations);
+        var coordinator = host.Services.GetRequiredService<IStorageCoordinator>();
+        await using (await coordinator.AcquireObjectPublicationAsync("bucket", "key")) { }
+        Assert.Equal(1, creations);
+    }
+
+    [Theory]
+    [InlineData("localhost:6379,ssl=not-a-boolean")]
+    [InlineData("ssl=true")]
+    public async Task InvalidRedisConnectionStringFailsAtStartupWithoutEchoingItsValue(string invalid)
+    {
+        var settings = SharedSettings();
+        settings["StorageCoordinator:Drivers:Redis:ConnectionString"] = invalid;
+        await using var factory = new ConfiguredLaminaFactory(settings);
+        var error = Assert.Throws<OptionsValidationException>(() => factory.CreateClient());
+        Assert.Contains("ConnectionString is invalid", error.Message);
+        Assert.DoesNotContain(invalid, error.Message);
+    }
+
+    [Theory]
+    [InlineData("InMemory", "InMemory", true)]
+    [InlineData("Filesystem", "InMemory", true)]
+    [InlineData("Filesystem", "Redis", false)]
+    public async Task InactiveRedisBudgetDoesNotPreventStartup(string storageType, string driver, bool indexEnabled)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "lamina-unused-redis-options-" + Guid.NewGuid().ToString("N"));
+        var settings = new Dictionary<string, string?>
+        {
+            ["StorageCoordinator:Driver"] = driver,
+            ["StorageCoordinator:ListingIndex:Enabled"] = indexEnabled.ToString(),
+            ["StorageCoordinator:Drivers:Redis:ListingIndexSizeLimit"] = "not-a-number",
+            ["StorageType"] = storageType,
+            ["FilesystemStorage:DataDirectory"] = Path.Combine(root, "data"),
+            ["FilesystemStorage:MetadataDirectory"] = Path.Combine(root, "metadata"),
+            ["AutoBucketCreation:Enabled"] = "false",
+            ["MultipartUploadCleanup:Enabled"] = "false",
+            ["MetadataCleanup:Enabled"] = "false",
+            ["TempFileCleanup:Enabled"] = "false",
+            ["LifecycleExpiration:Enabled"] = "false"
+        };
+        try
+        {
+            await using var factory = new ConfiguredLaminaFactory(settings);
+            using var client = factory.CreateClient();
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData("StorageCoordinator", "Redis")]
+    [InlineData("Redis:KeyPrefix", "old")]
+    [InlineData("ListingIndex:Enabled", "true")]
+    [InlineData("FilesystemScans:MaxConcurrency", "2")]
+    [InlineData("FilesystemListingReads:MaxConcurrency", "8")]
+    public void LegacySectionsAreRejectedRatherThanIgnored(string key, string value)
+    {
+        var settings = new Dictionary<string, string?> { ["StorageCoordinator:Driver"] = "InMemory", [key] = value };
+        Assert.Throws<InvalidOperationException>(() => Validate(settings));
+    }
+
+    [Theory]
+    [InlineData("{\"StorageCoordinator\":{}}")]
+    [InlineData("{\"StorageCoordinator\":{\"Driver\":\"InMemory\"}}")]
+    public void JsonCoordinatorObjectIsNotMistakenForLegacyScalar(string json)
+    {
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(json));
+        var config = new ConfigurationBuilder().AddJsonStream(stream).Build();
+        ConfigurationValidator.ValidateConfiguration(config);
+    }
+
+    [Fact]
+    public void EmptyCommandLineObjectParentWithChildrenIsNotLegacyScalar()
+    {
+        var config = new ConfigurationBuilder().AddCommandLine(
+            ["--StorageCoordinator=", "--StorageCoordinator:Driver=InMemory"]).Build();
+        ConfigurationValidator.ValidateConfiguration(config);
     }
 
     [Theory]
@@ -44,7 +152,7 @@ public class StorageCoordinatorConfigurationTests
     public void SharedFilesystemIndexDoesNotRequireAPrefix(string? prefix)
     {
         var settings = SharedSettings();
-        if (prefix != null) settings["Redis:KeyPrefix"] = prefix;
+        if (prefix != null) settings["StorageCoordinator:Drivers:Redis:KeyPrefix"] = prefix;
         Validate(settings);
     }
 
@@ -55,8 +163,8 @@ public class StorageCoordinatorConfigurationTests
     {
         var settings = SharedSettings();
         settings[key] = "old";
-        settings["Redis:KeyPrefix"] = "new";
-        Assert.Contains("optional Redis:KeyPrefix", Assert.Throws<InvalidOperationException>(() => Validate(settings)).Message);
+        settings["StorageCoordinator:Drivers:Redis:KeyPrefix"] = "new";
+        Assert.Contains("Redis has moved under StorageCoordinator", Assert.Throws<InvalidOperationException>(() => Validate(settings)).Message);
     }
 
     [Theory]
@@ -126,11 +234,11 @@ public class StorageCoordinatorConfigurationTests
         try
         {
             var settings = SharedSettings();
-            settings["ListingIndex:Enabled"] = indexEnabled.ToString();
-            if (database.HasValue) settings["Redis:Database"] = database.Value.ToString();
+            settings["StorageCoordinator:ListingIndex:Enabled"] = indexEnabled.ToString();
+            if (database.HasValue) settings["StorageCoordinator:Drivers:Redis:Database"] = database.Value.ToString();
             var redis = new ConfigurationOptions { AbortOnConnectFail = false, ConnectRetry = 0, ConnectTimeout = 100, DefaultDatabase = 5 };
             redis.EndPoints.Add((IPEndPoint)listener.LocalEndpoint);
-            settings["Redis:ConnectionString"] = redis.ToString();
+            settings["StorageCoordinator:Drivers:Redis:ConnectionString"] = redis.ToString();
             settings["FilesystemStorage:DataDirectory"] = Path.Combine(root, "data");
             settings["FilesystemStorage:MetadataDirectory"] = Path.Combine(root, "meta");
             settings["MultipartUploadCleanup:Enabled"] = "false";
@@ -139,16 +247,11 @@ public class StorageCoordinatorConfigurationTests
             settings["LifecycleExpiration:Enabled"] = "false";
             await using var factory = new ConfiguredLaminaFactory(settings);
             var coordinator = factory.Services.GetRequiredService<IStorageCoordinator>();
+            Assert.IsType<StorageCoordinator>(coordinator);
+            Assert.Same(coordinator, factory.Services.GetRequiredService<IStorageCoordinator>());
             Assert.Equal(database ?? 0, factory.Services.GetRequiredService<ConnectionMultiplexer>().GetDatabase().Database);
-            Assert.IsType<RedisLockManager>(coordinator.FileLocks);
-            Assert.IsType<RedisObjectPublicationLock>(coordinator.PublicationLocks);
-            Assert.Same(coordinator.FileLocks, factory.Services.GetRequiredService<IFileSystemLockManager>());
-            Assert.Same(coordinator.PublicationLocks, factory.Services.GetRequiredService<IObjectPublicationLock>());
-            Assert.Null(factory.Services.GetService<FilesystemListingIndex>());
-            Assert.Null(coordinator.LocalListingIndex);
-            var shared = factory.Services.GetService<ISharedFilesystemListingIndex>();
-            Assert.Same(coordinator.SharedListingIndex, shared);
-            Assert.Equal(indexEnabled, shared != null);
+            var driver = factory.Services.GetRequiredKeyedService<IStorageCoordinationDriver>("REDIS");
+            Assert.Equal(indexEnabled, driver.ListingStrategy?.RequiresMutationFence == true);
 
             var bucket = Path.Combine(root, "data", "reports");
             Directory.CreateDirectory(bucket);
@@ -162,12 +265,27 @@ public class StorageCoordinatorConfigurationTests
 
     private static Dictionary<string, string?> SharedSettings() => new()
     {
-        ["StorageCoordinator"] = "Redis",
+        ["StorageCoordinator:Driver"] = "Redis",
         ["StorageType"] = "Filesystem",
         ["FilesystemStorage:DataDirectory"] = "data",
         ["FilesystemStorage:MetadataDirectory"] = "metadata"
     };
 
     private static void Validate(Dictionary<string, string?> settings) =>
-        ConfigurationValidator.ValidateConfiguration(new ConfigurationBuilder().AddInMemoryCollection(settings).Build());
+        ConfigurationValidator.ValidateConfiguration(new ConfigurationBuilder().AddInMemoryCollection(settings).Build(),
+            settings.GetValueOrDefault("StorageCoordinator:Driver")?.Equals("Redis", StringComparison.OrdinalIgnoreCase) == true);
+
+    private sealed class StubDriver : IStorageCoordinationDriver
+    {
+        public ValueTask<IAsyncDisposable> AcquireFileAsync(string path, FileLockOperation operation, CancellationToken cancellationToken) =>
+            ValueTask.FromResult<IAsyncDisposable>(NoopLease.Instance);
+        public ValueTask<IAsyncDisposable> AcquireObjectPublicationAsync(string bucket, string key, CancellationToken cancellationToken) =>
+            ValueTask.FromResult<IAsyncDisposable>(NoopLease.Instance);
+    }
+
+    private sealed class NoopLease : IAsyncDisposable
+    {
+        internal static readonly NoopLease Instance = new();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
 }

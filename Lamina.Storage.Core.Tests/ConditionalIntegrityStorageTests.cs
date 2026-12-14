@@ -5,7 +5,7 @@ using Lamina.Storage.Core.Integrity;
 using Lamina.Storage.Filesystem;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
+using Lamina.Storage.Filesystem.Coordination;
 using Lamina.Storage.InMemory;
 using Lamina.Storage.Sql;
 using Lamina.Storage.Sql.Context;
@@ -97,12 +97,13 @@ public class ConditionalIntegrityStorageTests : IDisposable
         var data = new Mock<IObjectDataStorage>();
         data.Setup(x => x.DataExistsAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         data.Setup(x => x.GetDataInfoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((4L, DateTime.UtcNow));
-        if (backend == "xattr") return new XattrObjectMetadataStorage(options, buckets.Object, data.Object, NullLogger<XattrObjectMetadataStorage>.Instance, NullLoggerFactory.Instance);
+        var coordinator = new StorageCoordinator(() => new InMemoryStorageCoordinationDriver());
+        if (backend == "xattr") return new XattrObjectMetadataStorage(options, buckets.Object, data.Object, NullLogger<XattrObjectMetadataStorage>.Instance, NullLoggerFactory.Instance, coordinator);
         var cache = Options.Create(new MetadataCacheSettings { Enabled = false });
         var network = new NetworkFileSystemHelper(options, NullLogger<NetworkFileSystemHelper>.Instance);
         return backend == "inline"
-            ? new InlineObjectMetadataStorage(options, cache, buckets.Object, data.Object, new InMemoryLockManager(), network, NullLogger<InlineObjectMetadataStorage>.Instance)
-            : new SeparateDirectoryObjectMetadataStorage(options, cache, buckets.Object, data.Object, new InMemoryLockManager(), network, NullLogger<SeparateDirectoryObjectMetadataStorage>.Instance);
+            ? new InlineObjectMetadataStorage(options, cache, buckets.Object, data.Object, coordinator, network, NullLogger<InlineObjectMetadataStorage>.Instance)
+            : new SeparateDirectoryObjectMetadataStorage(options, cache, buckets.Object, data.Object, coordinator, network, NullLogger<SeparateDirectoryObjectMetadataStorage>.Instance);
     }
 
     public void Dispose()

@@ -41,7 +41,7 @@ public class ByteRangeReadingTests
                 CreationDate = DateTime.UtcNow
             });
 
-        _facade = new ObjectStorageFacade(_inMemoryStorage, _metadataStorageMock.Object, _bucketStorageMock.Object, _multipartUploadStorageMock.Object, _loggerMock.Object, _contentTypeDetector);
+        _facade = new ObjectStorageFacade(_inMemoryStorage, _metadataStorageMock.Object, _bucketStorageMock.Object, _multipartUploadStorageMock.Object, _loggerMock.Object, _contentTypeDetector, TestStorageCoordinator.Create());
     }
 
     private async Task<string> CreateTestObjectAsync(string bucketName, string key, string content)

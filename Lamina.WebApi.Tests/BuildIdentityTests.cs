@@ -11,6 +11,7 @@ public class BuildIdentityTests
         var revision = Assert.Single(assembly.GetCustomAttributes<AssemblyMetadataAttribute>(), a => a.Key == "GitCommit").Value;
         Assert.False(string.IsNullOrWhiteSpace(revision));
         var version = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
+        Assert.StartsWith(assembly.GetName().Version!.ToString(3), version);
         if (revision != "unknown") Assert.Contains(revision!, version);
     }
 }

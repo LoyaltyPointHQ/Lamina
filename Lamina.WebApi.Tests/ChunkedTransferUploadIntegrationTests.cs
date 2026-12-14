@@ -36,7 +36,7 @@ public sealed class ChunkedTransferUploadIntegrationTests : IDisposable
         {
             ["StorageType"] = "InMemory",
             ["MetadataStorageType"] = "InMemory",
-            ["StorageCoordinator"] = "InMemory",
+            ["StorageCoordinator:Driver"] = "InMemory",
             ["Metrics:Enabled"] = metricsEnabled ? "true" : "false",
             ["AutoBucketCreation:Enabled"] = "false",
             ["MultipartUploadCleanup:Enabled"] = "false",

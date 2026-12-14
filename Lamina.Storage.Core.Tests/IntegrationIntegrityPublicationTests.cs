@@ -5,6 +5,7 @@ using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Helpers;
 using Lamina.Storage.Filesystem;
 using Lamina.Storage.Filesystem.Configuration;
+using Lamina.Storage.Filesystem.Coordination;
 using Lamina.Storage.Filesystem.Helpers;
 using Lamina.Storage.InMemory;
 using Lamina.WebApi.Services;
@@ -35,13 +36,14 @@ public class IntegrationIntegrityPublicationTests : IDisposable
             MetadataDirectory = Path.Combine(_root, "meta"),
             MetadataMode = MetadataStorageMode.Inline
         });
+        var coordinator = new StorageCoordinator(() => new InMemoryStorageCoordinationDriver());
         IObjectDataStorage objects;
         IMultipartUploadDataStorage parts;
         if (filesystem)
         {
             var network = new NetworkFileSystemHelper(settings, NullLogger<NetworkFileSystemHelper>.Instance);
             objects = new FilesystemObjectDataStorage(settings, network,
-                new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance);
+                new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance, coordinator);
             parts = new FilesystemMultipartUploadDataStorage(settings, network, NullLogger<FilesystemMultipartUploadDataStorage>.Instance);
         }
         else
@@ -52,9 +54,9 @@ public class IntegrationIntegrityPublicationTests : IDisposable
         var metadata = new InMemoryObjectMetadataStorage();
         var uploadMetadata = new InMemoryMultipartUploadMetadataStorage();
         var uploads = new MultipartUploadStorageFacade(parts, uploadMetadata, objects, metadata,
-            NullLogger<MultipartUploadStorageFacade>.Instance, Mock.Of<IChunkedDataParser>());
+            NullLogger<MultipartUploadStorageFacade>.Instance, Mock.Of<IChunkedDataParser>(), coordinator);
         var facade = new ObjectStorageFacade(objects, metadata, Mock.Of<IBucketStorageFacade>(), uploads,
-            NullLogger<ObjectStorageFacade>.Instance, new FileExtensionContentTypeDetector());
+            NullLogger<ObjectStorageFacade>.Instance, new FileExtensionContentTypeDetector(), coordinator);
         var expectedError = invalidMd5 ? "BadDigest" : "InvalidChecksum";
         if (multipart)
         {

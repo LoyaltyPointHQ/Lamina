@@ -73,6 +73,9 @@ helm install lamina oci://ghcr.io/loyaltypointhq/lamina/lamina \
 - **Auto-Detection**: Automatically detects platform and configures appropriate resources (i.e. Route instead of Ingress)
 
 For detailed Helm chart configuration, see [`chart/README.md`](chart/README.md).
+Chart release versions match the Lamina application version; see the
+[versioning policy](chart/README.md#versioning). Updating version metadata does
+not itself publish the corresponding image or chart.
 
 ## 🏗️ Architecture
 
@@ -307,14 +310,14 @@ For filesystem listing acceleration (enabled by default), see
 [Listing Index and Background Integrity Persistence](CLAUDE.md#listing-index-and-background-integrity-persistence).
 Both local and shared name indexes default to a 30-minute absolute lifetime and a
 30-second idle timeout, with a bounded memory budget. Configure these defaults with
-`ListingIndex:AbsoluteExpirationSeconds` and `ListingIndex:SlidingExpirationSeconds`.
+`StorageCoordinator:ListingIndex:AbsoluteExpirationSeconds` and `StorageCoordinator:ListingIndex:SlidingExpirationSeconds`.
 Existing Redis entries retain the absolute deadline recorded when they were built.
 External changes can remain invisible until rebuild; with the local index this also
 applies to changes from other replicas. Use the
 [shared index](#shared-filesystem-list-index) for coordinated multi-replica writes.
 Generated ETags can also be persisted through an independently enabled background
-queue, which remains disabled by default. Set `ListingIndex:Enabled` to `false`
-(environment variable `ListingIndex__Enabled=false`) to opt out of the name index;
+queue, which remains disabled by default. Set `StorageCoordinator:ListingIndex:Enabled` to `false`
+(environment variable `StorageCoordinator__ListingIndex__Enabled=false`) to opt out of the name index;
 bounded filesystem page reads work without it. Multi-replica background persistence
 requires shared Redis publication locks.
 
@@ -357,8 +360,8 @@ page. Persistent conflicts and genuine I/O failures remain errors.
 performing filesystem scans or Redis probes; it is **not** proof of NAS availability
 or S3 latency. When deploying an image containing these changes, set
 `readinessProbe.httpGet.path=/health/ready`; keep liveness at `/health`.
-The chart's existing default image version predates this endpoint, so its default
-probe remains backward compatible until the image is explicitly updated.
+The chart keeps `/health` as its default readiness probe for compatibility;
+configure `/health/ready` explicitly when the selected image supports it.
 See the detailed settings and diagnostic meters in the linked section above.
 
 #### SQL Metadata Storage
@@ -403,40 +406,64 @@ For PostgreSQL metadata storage (recommended for multi-instance deployments):
 
 ### Storage Coordination
 
-`StorageCoordinator` selects `InMemory` (default, local locks and local filesystem LIST index) or
+The common storage coordinator owns file and publication locks, LIST coordination, and
+filesystem scan and listing-read admission. `StorageCoordinator:Driver` selects `InMemory` (default, local locks and local filesystem LIST index) or
 `Redis` (distributed locks and a shared filesystem LIST index). Replicas writing to the same
 filesystem must use the same Redis endpoint, database, key prefix, and listing-index
 configuration. If the replicas share filesystem metadata, keep its mount paths identical because
-the existing file locks use absolute paths. Use `ListingIndex:Enabled=false` on all replicas for
+the existing file locks use absolute paths. Use `StorageCoordinator:ListingIndex:Enabled=false` on all replicas for
 Redis locking without indexing.
 
-**Breaking change:** rename `LockManager` to `StorageCoordinator` in JSON, environment variables,
-and Helm values (`config.StorageCoordinator`). Lamina rejects the old setting even when the new
-one is present. Replace any `Redis:LockKeyPrefix` or `Redis:StorageNamespace` with the single
-optional `Redis:KeyPrefix`. An empty prefix preserves the standard `lamina:lock:...` keys.
-Changing the prefix or database also changes the lock namespace; quiesce all writers
-before switching. The index initializes on demand in a fresh namespace.
+**Breaking configuration change:** replace the old scalar `StorageCoordinator` with
+`StorageCoordinator:Driver`, and migrate the old sections as follows:
+
+| Old section or key | New path |
+|---|---|
+| `Redis:*` | `StorageCoordinator:Drivers:Redis:*` |
+| `ListingIndex:*` | `StorageCoordinator:ListingIndex:*` |
+| `ListingIndex:RedisSizeLimit` | `StorageCoordinator:Drivers:Redis:ListingIndexSizeLimit` |
+| `FilesystemScans:*` | `StorageCoordinator:Scans:*` |
+| `FilesystemListingReads:*` | `StorageCoordinator:ListingReads:*` |
+
+In environment variables replace each colon with a double underscore. Remove old
+keys, including the former `LockManager` setting. Existing Redis key names are
+unchanged when the database and prefix stay the same. During a rolling upgrade,
+ensure each pod uses the schema its image understands and the same Redis endpoint,
+database, prefix and LIST index mode. Changing the database or prefix changes
+the lock namespace; quiesce all writers first.
 
 ```json
 {
-  "StorageCoordinator": "Redis",
-  "Redis": {
-    "ConnectionString": "redis:6379",
-    "Database": 0,
-    "KeyPrefix": "",
-    "LockExpirySeconds": 30,
-    "RetryCount": 3,
-    "RetryDelayMs": 100
+  "StorageCoordinator": {
+    "Driver": "Redis",
+    "Drivers": {
+      "Redis": {
+        "ConnectionString": "redis:6379",
+        "Database": 0,
+        "KeyPrefix": "",
+        "LockExpirySeconds": 30
+      }
+    }
   }
 }
 ```
+
+Hosts can register another driver with
+`services.AddStorageCoordinatorDriver<MyDriver>("MyDriver")` from
+`Lamina.Storage.Filesystem.Coordination` and select it through
+`StorageCoordinator:Driver`. The driver implements
+`Lamina.Storage.Core.Coordination.IStorageCoordinationDriver`: file read/write
+leases and logical object-publication leases are required. Its optional
+`ListingStrategy` enables coordinated indexing; without one, LIST uses the
+bounded filesystem scanner. Register the driver during host composition;
+assemblies are not dynamically loaded from configuration.
 
 #### Shared filesystem LIST index
 
 The index shares names and common prefixes, not object metadata or file contents. A replica
 reads at most one page of candidates from Redis and still stats files and reads metadata as
-before. `Redis:Database` selects the logical database for both locks and LIST (default `0`).
-`Redis:KeyPrefix` optionally prepends the same prefix to both sets of keys (default `""`).
+before. `StorageCoordinator:Drivers:Redis:Database` selects the logical database for both locks and LIST (default `0`).
+`StorageCoordinator:Drivers:Redis:KeyPrefix` optionally prepends the same prefix to both sets of keys (default `""`).
 For example, `media` yields `media:lamina:lock:...` and `media:lamina:list:v1:...`.
 Deployments with different filesystems sharing a Redis server must use different databases
 or prefixes. A prefix must not contain a per-pod name or mount path.
@@ -447,12 +474,12 @@ Keep the configured temporary-file prefix (without glob wildcards) and inline me
 directory as single path components. The internal metadata tree must not alias visible
 data through symlinks or bind mounts. All replicas must observe the same filesystem
 namespace; invalidating an index cannot override filesystem client caching.
-`ListingIndex:RedisSizeLimit` sets the estimated aggregate byte budget per storage namespace,
+`StorageCoordinator:Drivers:Redis:ListingIndexSizeLimit` sets the estimated aggregate byte budget per storage namespace,
 including builds (default 128 MiB). Concurrent LIST requests for the same index scope wait
 for one build across replicas, then read their own page from Redis. The configured
-`ListingIndex:MaxConcurrentBuilds` limits builds across different scopes. Waiters do not
+`StorageCoordinator:ListingIndex:MaxConcurrentBuilds` limits builds across different scopes. Waiters do not
 hold filesystem scan slots; their queue is bounded per replica by
-`FilesystemScans:QueueCapacity` and exceeding it returns `503 SlowDown`.
+`StorageCoordinator:Scans:QueueCapacity` and exceeding it returns `503 SlowDown`.
 
 A builder first obtains filesystem scan admission and then acquires its Redis lease.
 The two-minute lease is renewed during scanning and publication, but never beyond the
@@ -512,11 +539,11 @@ services:
   lamina-1:
     image: ghcr.io/loyaltypointhq/lamina:latest
     environment:
-      - StorageCoordinator=Redis
-      - ListingIndex__Enabled=false
-      - Redis__ConnectionString=redis:6379
-      - Redis__Database=0
-      - Redis__KeyPrefix=lamina-prod
+      - StorageCoordinator__Driver=Redis
+      - StorageCoordinator__ListingIndex__Enabled=false
+      - StorageCoordinator__Drivers__Redis__ConnectionString=redis:6379
+      - StorageCoordinator__Drivers__Redis__Database=0
+      - StorageCoordinator__Drivers__Redis__KeyPrefix=lamina-prod
       - StorageType=Filesystem
       - FilesystemStorage__DataDirectory=/app/data
       - FilesystemStorage__MetadataMode=Inline
@@ -530,11 +557,11 @@ services:
   lamina-2:
     image: ghcr.io/loyaltypointhq/lamina:latest
     environment:
-      - StorageCoordinator=Redis
-      - ListingIndex__Enabled=false
-      - Redis__ConnectionString=redis:6379
-      - Redis__Database=0
-      - Redis__KeyPrefix=lamina-prod
+      - StorageCoordinator__Driver=Redis
+      - StorageCoordinator__ListingIndex__Enabled=false
+      - StorageCoordinator__Drivers__Redis__ConnectionString=redis:6379
+      - StorageCoordinator__Drivers__Redis__Database=0
+      - StorageCoordinator__Drivers__Redis__KeyPrefix=lamina-prod
       - StorageType=Filesystem
       - FilesystemStorage__DataDirectory=/app/data
       - FilesystemStorage__MetadataMode=Inline

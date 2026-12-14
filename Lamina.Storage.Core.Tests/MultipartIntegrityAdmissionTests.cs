@@ -26,7 +26,7 @@ public class MultipartIntegrityAdmissionTests
             .ReturnsAsync([new UploadPart { PartNumber = 1, Size = 1 }]);
         var facade = new MultipartUploadStorageFacade(data.Object, Mock.Of<IMultipartUploadMetadataStorage>(),
             Mock.Of<IObjectDataStorage>(), Mock.Of<IObjectMetadataStorage>(), NullLogger<MultipartUploadStorageFacade>.Instance,
-            Mock.Of<IChunkedDataParser>(), hashCoordinator: coordinator);
+            Mock.Of<IChunkedDataParser>(), TestStorageCoordinator.Create(), hashCoordinator: coordinator);
         try
         {
             await Assert.ThrowsAsync<StorageOverloadedException>(() => facade.ListPartsAsync("b", "k", "upload"));

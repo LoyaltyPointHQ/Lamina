@@ -1,10 +1,10 @@
+using Lamina.Storage.Core.Coordination;
 using System.Text.Json;
 using Lamina.Core.Models;
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Configuration;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -18,7 +18,7 @@ public class FilesystemBucketMetadataStorage : IBucketMetadataStorage
     private readonly MetadataStorageMode _metadataMode;
     private readonly string _inlineMetadataDirectoryName;
     private readonly NetworkFileSystemHelper _networkHelper;
-    private readonly IFileSystemLockManager _lockManager;
+    private readonly IStorageCoordinator _coordinator;
     private readonly IBucketDataStorage _dataStorage;
     private readonly IMemoryCache? _cache;
     private readonly MetadataCacheSettings _cacheSettings;
@@ -28,7 +28,7 @@ public class FilesystemBucketMetadataStorage : IBucketMetadataStorage
         IOptions<FilesystemStorageSettings> settingsOptions,
         IOptions<MetadataCacheSettings> cacheSettingsOptions,
         NetworkFileSystemHelper networkHelper,
-        IFileSystemLockManager lockManager,
+        IStorageCoordinator coordinator,
         IBucketDataStorage dataStorage,
         ILogger<FilesystemBucketMetadataStorage> logger,
         IMemoryCache? cache = null
@@ -40,7 +40,7 @@ public class FilesystemBucketMetadataStorage : IBucketMetadataStorage
         _metadataDirectory = settings.MetadataDirectory;
         _inlineMetadataDirectoryName = settings.InlineMetadataDirectoryName;
         _networkHelper = networkHelper;
-        _lockManager = lockManager;
+        _coordinator = coordinator;
         _dataStorage = dataStorage;
         _cacheSettings = cacheSettingsOptions.Value;
         _cache = _cacheSettings.Enabled ? cache : null;
@@ -190,7 +190,7 @@ public class FilesystemBucketMetadataStorage : IBucketMetadataStorage
         var metadataFile = GetBucketMetadataPath(bucketName);
         if (File.Exists(metadataFile))
         {
-            var metadata = await _lockManager.ReadFileAsync(metadataFile, content => Task.FromResult(JsonSerializer.Deserialize<BucketMetadata>(content)), cancellationToken);
+            var metadata = await _coordinator.ReadFileAsync(metadataFile, content => Task.FromResult(JsonSerializer.Deserialize<BucketMetadata>(content)), cancellationToken);
 
             if (metadata != null)
             {
@@ -236,7 +236,7 @@ public class FilesystemBucketMetadataStorage : IBucketMetadataStorage
             var metadataFile = GetBucketMetadataPath(bucketName);
             if (File.Exists(metadataFile))
             {
-                return _lockManager.DeleteFile(metadataFile, cancellationToken);
+                return _coordinator.DeleteFileAsync(metadataFile, cancellationToken);
             }
 
             return Task.FromResult(true);
@@ -284,7 +284,7 @@ public class FilesystemBucketMetadataStorage : IBucketMetadataStorage
             };
 
             var json = JsonSerializer.Serialize(metadata, new JsonSerializerOptions { WriteIndented = true });
-            await _lockManager.WriteFileAsync(metadataFile, json, cancellationToken);
+            await _coordinator.WriteFileAsync(metadataFile, json, cancellationToken);
         }
         catch (Exception ex)
         {

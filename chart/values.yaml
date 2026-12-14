@@ -168,13 +168,14 @@ config: {}
 #           secretKey: AWS_SECRET_ACCESS_KEY
 #         BucketPermissions: [...]
 secrets:
-  # Create a new secret for inline credentials and Redis password.
+  # Create a Secret for inline credentials and the Redis connection string.
   # Can stay true even when some users reference external secrets — the generated
   # secret will only contain entries for users with inline string credentials.
   create: true
 
   # Default secret used as fallback when a user's AccessKeyId/SecretAccessKey
-  # object omits `secretName`. If empty, the chart-generated secret is used.
+  # object omits `secretName`. Also supplies the redis-connection key for the
+  # Redis driver when set. If empty, the chart-generated Secret is used.
   existingSecret: ""
 
 

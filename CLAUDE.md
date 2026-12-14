@@ -286,31 +286,39 @@ Note: Authentication now uses the standard ASP.NET Core authentication framework
 
 ### Storage Coordination
 
+The singleton `StorageCoordinator` implements `IStorageCoordinator` and is
+shared by filesystem storage, object publication and maintenance. It owns common
+file I/O, LIST routing and per-process admission. A driver provides file and
+object publication leases; its optional listing strategy implements index-specific
+coordination. A registered driver without an index uses bounded filesystem scans.
+Integrity hashing admission remains separate.
+
 ```json
 {
-  "StorageCoordinator": "Redis",
-  // "InMemory" (default) or "Redis"
-  "Redis": {
-    "ConnectionString": "localhost:6379",
-    "Database": 0,
-    "KeyPrefix": "",
-    "LockExpirySeconds": 30
+  "StorageCoordinator": {
+    "Driver": "Redis",
+    "Drivers": {
+      "Redis": {
+        "ConnectionString": "localhost:6379",
+        "Database": 0,
+        "KeyPrefix": "",
+        "LockExpirySeconds": 30
+      }
+    }
   }
 }
 ```
 
-`StorageCoordinator` selects `InMemory` (default) or `Redis`; the former
-`LockManager` setting is rejected at startup. Both providers expose the existing
-file and object publication locks. Redis also provides a shared filesystem LIST
-index when enabled. Both use the same `Redis:Database` (default `0`) and optional
-`Redis:KeyPrefix` (default empty). See the [deployment and recovery guidance](README.md#shared-filesystem-list-index).
+`StorageCoordinator:Driver` defaults to `InMemory`. Redis locks and LIST share
+the database (default `0`) and optional key prefix (default empty) under
+`StorageCoordinator:Drivers:Redis`. See the [migration and deployment guidance](README.md#storage-coordination).
 
 Redis lock acquisition failures are infrastructure errors, not evidence of a missing
 bucket/upload. Multipart requests return safe `InternalError` XML (HTTP 500), not
 `NoSuchUpload`; completion retains S3's HTTP 200 + Error XML behavior only after a
 heartbeat has started the response. Genuine missing-upload results remain 404.
 
-Additional `Redis` options:
+Additional `StorageCoordinator:Drivers:Redis` options:
 - `AcquisitionTimeoutMs` (nullable): explicit acquisition wait parameter. If omitted,
   the legacy `RetryCount * RetryDelayMs` applies (defaults: 3 * 100 = 300 ms).
   These legacy settings do not specify the number or cadence of actual attempts.
@@ -323,8 +331,7 @@ Additional `Redis` options:
 
 Request logging scopes include S3 request ID, operation, upload ID and part number.
 Redis acquisition failures log the lock key, wait duration and configured timeout;
-Debug logs for `Lamina.Storage.Filesystem.Locking.RedisLockManager` additionally
-report hold/release duration. Tune timeouts using observed storage/Redis latency,
+Debug logs additionally report hold/release duration. Tune timeouts using observed storage/Redis latency,
 not by assuming every unsuccessful acquisition represents contention.
 
 Generic filesystem read callbacks remain under their read lock: metadata caching
@@ -503,23 +510,25 @@ is independently opt-in. Example settings with both enabled:
 
 ```json
 {
-  "ListingIndex": {
-    "Enabled": true,
-    "AbsoluteExpirationSeconds": 1800,
-    "SlidingExpirationSeconds": 30,
-    "SizeLimit": 134217728,
-    "MaxConcurrentBuilds": 2
+  "StorageCoordinator": {
+    "ListingIndex": {
+      "Enabled": true,
+      "AbsoluteExpirationSeconds": 1800,
+      "SlidingExpirationSeconds": 30,
+      "SizeLimit": 134217728,
+      "MaxConcurrentBuilds": 2
+    },
+    "ListingReads": { "MaxConcurrency": 8 },
+    "Scans": { "MaxConcurrency": 2, "QueueCapacity": 64, "MaxBackgroundConcurrency": 1 }
   },
-  "FilesystemListingReads": { "MaxConcurrency": 8 },
-  "FilesystemScans": { "MaxConcurrency": 2, "QueueCapacity": 64, "MaxBackgroundConcurrency": 1 },
   "IntegrityHashing": { "MaxConcurrency": 4, "QueueCapacity": 64 },
   "IntegrityPersistence": { "Enabled": true, "Capacity": 4096, "Workers": 2 }
 }
 ```
 
-- `ListingIndex.Enabled` defaults to `true`; `IntegrityPersistence.Enabled` defaults to `false`.
-  To disable the index, set `ListingIndex:Enabled` to `false` or the environment
-  variable `ListingIndex__Enabled=false`, then restart Lamina.
+- `StorageCoordinator:ListingIndex:Enabled` defaults to `true`;
+  `IntegrityPersistence.Enabled` defaults to `false`. To disable the index,
+  set `StorageCoordinator__ListingIndex__Enabled=false` and restart Lamina.
   Other values shown are defaults; numeric limits must be positive and are validated at startup.
 - In memory mode the filesystem name index is keyed by storage root/bucket, canonical directory
   prefix, delimiter and order, not token/page size. Partial prefixes within one
@@ -600,9 +609,9 @@ is independently opt-in. Example settings with both enabled:
   Disabling background persistence restores legacy synchronous refresh behavior.
 - Custom providers may opt into `IBatchObjectDataInfoStorage` and
   `IConditionalObjectIntegrityStorage`; providers without these capabilities retain
-  fallback behavior. Custom `IFileSystemLockManager` implementations must now accept
-  and propagate the optional `CancellationToken` on `DeleteFile`. No database
-  migration or new dependency is needed.
+  fallback behavior. Custom coordination drivers implement `IStorageCoordinationDriver` and receive
+  cancellation for file and publication leases. No database migration or new
+  dependency is needed.
 - Metrics use meters `Lamina.Storage.Listing`, `Lamina.Storage.Cleanup`, `Lamina.Integrity`,
   `Lamina.Integrity.Hashing` and `Lamina.Integrity.Persistence`: index hits/builds/fallbacks/estimated bytes,
   scan count/duration, hash bytes/duration, queue wait/pending count and persistence
@@ -623,9 +632,9 @@ is independently opt-in. Example settings with both enabled:
   returns 503 for degradation, without generating extra filesystem or Redis I/O.
   It does not certify dependency availability or storage latency. With an updated
   image, set Helm `readinessProbe.httpGet.path=/health/ready`; leave liveness at
-  `/health` to avoid storage-induced restart loops. The chart still defaults to
-  appVersion 1.3.3, so its probe remains `/health` for backward compatibility;
-  publishing a new image/chart version is a separate release operation.
+  `/health` to avoid storage-induced restart loops. The chart keeps `/health` as
+  its default readiness probe for compatibility; publishing an image and chart
+  remains a separate release operation.
 
 Validation includes 100,000 synthetic names traversed in 100 pages with one scan
 for both bucket orders, provided no expiry/eviction occurs. This validates scan
@@ -814,10 +823,11 @@ custom multipart facades must implement `ListAllMultipartUploadsAsync`.
 
 When user says "release vX.X.X", perform these steps:
 
-1. Check commits since last release with `git log --oneline $(git describe --tags --abbrev=0)..HEAD` to identify [Feature], [Enhancement], [Fix], [Refactor], and [Breaking] commits for release notes
-2. Create annotated git tag: `git tag -a vX.X.X -m "Release vX.X.X\n\n[organize commits by type with Features/Enhancements/Bug Fixes/Refactorings/Breaking Changes sections]"`
-3. Push tag: `git push origin vX.X.X`
-4. Create GitHub release:
+1. Set `Lamina/Lamina.csproj` `Version` and both `version` and `appVersion` in `chart/Chart.yaml` to `X.X.X`. These values must match the release tag without `v`; run `bash tests/chart/check-version.sh vX.X.X` and ensure the version changes are committed before tagging. CI rejects mismatches before pushing; non-tag builds use `X.X.X-dev.sha<full-commit-sha>` consistently for the application, image tag and chart.
+2. Check commits since last release with `git log --oneline $(git describe --tags --abbrev=0)..HEAD` to identify [Feature], [Enhancement], [Fix], [Refactor], and [Breaking] commits for release notes.
+3. Create annotated git tag: `git tag -a vX.X.X -m "Release vX.X.X\n\n[organize commits by type with Features/Enhancements/Bug Fixes/Refactorings/Breaking Changes sections]"`.
+4. Push tag: `git push origin vX.X.X`.
+5. Create GitHub release:
    `gh release create vX.X.X --title "Release vX.X.X" --notes "[organize by sections: ## Features, ## Enhancements, ## Bug Fixes, ## Refactorings, ## Breaking Changes as applicable]"`
 
 ### Release Notes Convention

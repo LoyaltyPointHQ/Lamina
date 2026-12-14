@@ -132,7 +132,10 @@ public class NetworkFileSystemHelper
     /// <param name="directoryPath">The path to the directory to create.</param>
     /// <param name="operationName">Optional operation name for logging (defaults to "EnsureDirectory").</param>
     /// <exception cref="InvalidOperationException">Thrown when a file exists at the directory path.</exception>
-    public async Task EnsureDirectoryExistsAsync(string directoryPath, string operationName = "EnsureDirectory", CancellationToken cancellationToken = default)
+    public Task EnsureDirectoryExistsAsync(string directoryPath, string operationName = "EnsureDirectory", CancellationToken cancellationToken = default) =>
+        EnsureDirectoryExistsAsync(directoryPath, operationName, cancellationToken, null);
+
+    internal async Task EnsureDirectoryExistsAsync(string directoryPath, string operationName, CancellationToken cancellationToken, Action? onCreated)
     {
         await ExecuteWithRetryAsync(() =>
         {
@@ -154,6 +157,7 @@ public class NetworkFileSystemHelper
             // Create the directory
             // This is safe even if the directory was created by another process between our checks
             Directory.CreateDirectory(directoryPath);
+            onCreated?.Invoke();
 
             return Task.CompletedTask;
         }, operationName, cancellationToken);
@@ -235,7 +239,10 @@ public class NetworkFileSystemHelper
         }
     }
 
-    public async Task<bool> DeleteDirectoryIfEmptyAsync(string directoryPath, string? stopAtDirectory = null, CancellationToken cancellationToken = default)
+    public Task<bool> DeleteDirectoryIfEmptyAsync(string directoryPath, string? stopAtDirectory = null, CancellationToken cancellationToken = default) =>
+        DeleteDirectoryIfEmptyAsync(directoryPath, stopAtDirectory, cancellationToken, null);
+
+    internal async Task<bool> DeleteDirectoryIfEmptyAsync(string directoryPath, string? stopAtDirectory, CancellationToken cancellationToken, Action? onDeleted)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!Directory.Exists(directoryPath))
@@ -256,6 +263,7 @@ public class NetworkFileSystemHelper
                     if (!TryDeleteEmptyDirectory(directory))
                         break;
 
+                    onDeleted?.Invoke();
                     directory = Path.GetDirectoryName(directory);
                 }
                 catch (DirectoryNotFoundException)

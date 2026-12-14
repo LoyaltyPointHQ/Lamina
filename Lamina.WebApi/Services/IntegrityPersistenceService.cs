@@ -1,3 +1,4 @@
+using Lamina.Storage.Core.Coordination;
 using Microsoft.EntityFrameworkCore;
 using StackExchange.Redis;
 using Lamina.Storage.Core;
@@ -13,7 +14,7 @@ public sealed class IntegrityPersistenceService(
     IntegrityPersistenceQueue queue,
     IntegrityPersistenceSettings settings,
     IServiceScopeFactory scopes,
-    IObjectPublicationLock locks,
+    IStorageCoordinator coordinator,
     ILogger<IntegrityPersistenceService> logger) : BackgroundService
 {
     private static readonly Meter Meter = new("Lamina.Integrity.Persistence");
@@ -50,7 +51,7 @@ public sealed class IntegrityPersistenceService(
                     var data = scope.ServiceProvider.GetRequiredService<IObjectDataStorage>();
                     var metadata = scope.ServiceProvider.GetRequiredService<IObjectMetadataStorage>();
                     if (metadata is not IConditionalObjectIntegrityStorage conditional) break;
-                    await using var publication = await locks.AcquireAsync(write.BucketName, write.Key, cancellationToken);
+                    await using var publication = await coordinator.AcquireObjectPublicationAsync(write.BucketName, write.Key, cancellationToken);
                     var current = await data.GetDataInfoAsync(write.BucketName, write.Key, cancellationToken);
                     var result = current == null || current.Value.size != write.Size || current.Value.lastModified != write.DataLastModified
                         ? IntegrityWriteResult.Conflict

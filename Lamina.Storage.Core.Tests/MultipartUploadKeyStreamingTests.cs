@@ -16,7 +16,7 @@ public class MultipartUploadKeyStreamingTests
         metadata.Setup(x => x.EnumerateUploadKeysAsync("bucket", cancellation.Token)).Returns(stream);
         var facade = new MultipartUploadStorageFacade(
             Mock.Of<IMultipartUploadDataStorage>(), metadata.Object, Mock.Of<IObjectDataStorage>(),
-            Mock.Of<IObjectMetadataStorage>(), NullLogger<MultipartUploadStorageFacade>.Instance, Mock.Of<IChunkedDataParser>());
+            Mock.Of<IObjectMetadataStorage>(), NullLogger<MultipartUploadStorageFacade>.Instance, Mock.Of<IChunkedDataParser>(), TestStorageCoordinator.Create());
         Assert.Same(stream, facade.EnumerateUploadKeysAsync("bucket", cancellation.Token));
         metadata.Verify(x => x.EnumerateUploadKeysAsync("bucket", cancellation.Token), Times.Once);
         metadata.VerifyNoOtherCalls();

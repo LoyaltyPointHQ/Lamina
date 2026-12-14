@@ -28,6 +28,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Determine artifact version
+        id: artifact
+        shell: bash
+        run: |
+          version=$(bash tests/chart/artifact-version.sh "$GITHUB_REF" "$GITHUB_SHA")
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
       - name: Log in to the Container registry
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
@@ -47,6 +54,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
+            type=raw,value=${{ steps.artifact.outputs.version }},priority=700
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Set up Docker Buildx
@@ -62,6 +70,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             SOURCE_REVISION=${{ github.sha }}
+            APP_VERSION=${{ steps.artifact.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           platforms: linux/amd64,linux/arm64
@@ -74,23 +83,14 @@ jobs:
 
       - name: Package Helm chart
         if: github.event_name != 'pull_request'
+        env:
+          ARTIFACT_VERSION: ${{ steps.artifact.outputs.version }}
         run: |
-          # Update Chart.yaml with the correct app version
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            VERSION=${GITHUB_REF#refs/tags/}
-            VERSION=${VERSION#v}  # Remove 'v' prefix if present
-            sed -i "s/^appVersion:.*/appVersion: \"$VERSION\"/" chart/Chart.yaml
-            sed -i "s/^version:.*/version: $VERSION/" chart/Chart.yaml
-          else
-            # For branches, use the commit SHA
-            sed -i "s/^appVersion:.*/appVersion: \"${{ github.sha }}\"/" chart/Chart.yaml
-          fi
-
           # Download chart dependencies
           helm dependency update chart/
 
-          # Package the chart
-          helm package chart/
+          # Keep the chart, appVersion and image tag identical for this build.
+          helm package chart/ --version "$ARTIFACT_VERSION" --app-version "$ARTIFACT_VERSION"
 
       - name: Push Helm chart to GHCR
         if: github.event_name != 'pull_request'

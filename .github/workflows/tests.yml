@@ -37,6 +37,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Check release version parity
+        run: bash tests/chart/check-version-tests.sh
+
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:

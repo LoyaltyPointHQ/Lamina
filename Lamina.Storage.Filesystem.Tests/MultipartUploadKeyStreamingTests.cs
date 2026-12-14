@@ -3,7 +3,8 @@ using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Configuration;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
+using Lamina.Storage.Filesystem.Coordination;
+using Lamina.Storage.Core.Coordination;
 using Lamina.Storage.InMemory;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -23,9 +24,10 @@ public sealed class MultipartUploadKeyStreamingTests : IDisposable
             MetadataDirectory = Path.Combine(_root, "metadata"),
             MetadataMode = mode
         });
+        _locks.ScanCoordinator = coordinator;
         return new(options, Options.Create(new MetadataCacheSettings { Enabled = false }),
             new NetworkFileSystemHelper(options, NullLogger<NetworkFileSystemHelper>.Instance),
-            _locks, NullLogger<FilesystemMultipartUploadMetadataStorage>.Instance, scanCoordinator: coordinator);
+            _locks, NullLogger<FilesystemMultipartUploadMetadataStorage>.Instance);
     }
 
     [Theory]
@@ -233,20 +235,23 @@ public sealed class MultipartUploadKeyStreamingTests : IDisposable
 
     public void Dispose() { if (Directory.Exists(_root)) Directory.Delete(_root, true); }
 
-    private sealed class TestLockManager : IFileSystemLockManager
+    private sealed class TestLockManager : TestCoordinator
     {
+        internal FilesystemScanCoordinator? ScanCoordinator { get; set; }
+        public override ValueTask<IDisposable> AcquireScanAsync(CancellationToken ct = default, bool background = false) =>
+            ScanCoordinator?.AcquireAsync(ct, background) ?? base.AcquireScanAsync(ct, background);
         public Action? BeforeRead { get; set; }
         public int ReadCount { get; private set; }
         public Exception? ReadException { get; set; }
-        public async Task<T?> ReadFileAsync<T>(string path, Func<string, Task<T>> operation, CancellationToken cancellationToken = default)
+        public override async Task<T?> ReadFileAsync<T>(string path, Func<string, Task<T>> operation, CancellationToken cancellationToken = default) where T : default
         {
             BeforeRead?.Invoke();
             ReadCount++;
             if (ReadException is not null) throw ReadException;
             return await operation(await File.ReadAllTextAsync(path, cancellationToken));
         }
-        public Task WriteFileAsync(string path, string content, CancellationToken cancellationToken = default) => File.WriteAllTextAsync(path, content, cancellationToken);
-        public Task<bool> DeleteFile(string path, CancellationToken cancellationToken = default) { File.Delete(path); return Task.FromResult(true); }
-        public Task<bool> UpdateFileAsync(string path, Func<string?, Task<string?>> transform, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public override Task WriteFileAsync(string path, string content, CancellationToken cancellationToken = default, bool createDirectory = true) => File.WriteAllTextAsync(path, content, cancellationToken);
+        public override Task<bool> DeleteFileAsync(string path, CancellationToken cancellationToken = default) { File.Delete(path); return Task.FromResult(true); }
+        public override Task<bool> UpdateFileAsync(string path, Func<string?, Task<string?>> transform, CancellationToken cancellationToken = default, bool createDirectory = true) => throw new NotSupportedException();
     }
 }

@@ -4,7 +4,6 @@ using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Filesystem;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
 using Lamina.Storage.Core.Configuration;
 using Lamina.Storage.InMemory;
 using Lamina.Core.Streaming;
@@ -75,7 +74,6 @@ public class CrossStorageCombinationTests : IClassFixture<WebApplicationFactory<
                     opts.MetadataMode = MetadataStorageMode.SeparateDirectory;
                 });
                 services.AddSingleton<NetworkFileSystemHelper>();
-                services.AddSingleton<IFileSystemLockManager, InMemoryLockManager>();
                 services.AddMemoryCache();
 
                 services.AddScoped<IObjectMetadataStorage, SeparateDirectoryObjectMetadataStorage>();

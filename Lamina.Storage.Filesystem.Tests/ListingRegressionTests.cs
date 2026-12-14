@@ -33,7 +33,7 @@ public sealed class ListingRegressionTests : IDisposable
         return new FilesystemObjectDataStorage(settings,
             new NetworkFileSystemHelper(settings, NullLogger<NetworkFileSystemHelper>.Instance),
             new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance),
-            NullLogger<FilesystemObjectDataStorage>.Instance);
+            NullLogger<FilesystemObjectDataStorage>.Instance, TestCoordination.Local());
     }
 
     private IObjectDataStorage Storage(bool memory) => memory

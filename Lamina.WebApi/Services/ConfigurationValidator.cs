@@ -4,22 +4,24 @@ namespace Lamina.WebApi.Services;
 
 public static class ConfigurationValidator
 {
-    public static void ValidateConfiguration(IConfiguration configuration)
+    public static void ValidateConfiguration(IConfiguration configuration, bool requiresSharedListingValidation = false)
     {
         var storageType = configuration["StorageType"] ?? "InMemory";
-        var storageCoordinator = configuration["StorageCoordinator"] ?? "InMemory";
+        var storageCoordinator = configuration["StorageCoordinator:Driver"] ?? "InMemory";
         if (ContainsSetting(configuration, "LockManager"))
-            throw new InvalidOperationException("Configuration error: LockManager has been replaced by StorageCoordinator. Rename the setting and remove LockManager.");
-        if (ContainsSetting(configuration, "Redis:LockKeyPrefix") || ContainsSetting(configuration, "Redis:StorageNamespace"))
-            throw new InvalidOperationException("Configuration error: Redis:LockKeyPrefix and Redis:StorageNamespace have been replaced by the optional Redis:KeyPrefix. Remove the old settings.");
-        if (!storageCoordinator.Equals("InMemory", StringComparison.OrdinalIgnoreCase)
-            && !storageCoordinator.Equals("Redis", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Configuration error: StorageCoordinator must be 'InMemory' or 'Redis'.");
+            throw new InvalidOperationException("Configuration error: LockManager has been replaced by StorageCoordinator:Driver. Remove the old setting.");
+        if (ContainsScalar(configuration, "StorageCoordinator"))
+            throw new InvalidOperationException("Configuration error: StorageCoordinator must be an object; move its old scalar value to StorageCoordinator:Driver.");
+        foreach (var legacy in new[] { "Redis", "ListingIndex", "FilesystemScans", "FilesystemListingReads" })
+            if (ContainsSetting(configuration, legacy))
+                throw new InvalidOperationException($"Configuration error: {legacy} has moved under StorageCoordinator. Remove the old section.");
+        if (string.IsNullOrWhiteSpace(storageCoordinator) || storageCoordinator != storageCoordinator.Trim())
+            throw new InvalidOperationException("Configuration error: StorageCoordinator:Driver must be a nonempty driver name without surrounding whitespace.");
 
         if (storageType.Equals("Filesystem", StringComparison.OrdinalIgnoreCase))
         {
-            var sharedListing = storageCoordinator.Equals("Redis", StringComparison.OrdinalIgnoreCase)
-                && configuration.GetValue("ListingIndex:Enabled", true);
+            var sharedListing = requiresSharedListingValidation
+                && configuration.GetValue("StorageCoordinator:ListingIndex:Enabled", true);
             if (sharedListing)
             {
                 var filesystem = configuration.GetSection("FilesystemStorage").Get<FilesystemStorageSettings>()
@@ -173,6 +175,17 @@ public static class ConfigurationValidator
     private static bool ContainsSetting(IConfiguration configuration, string key) =>
         configuration.GetSection(key).Exists()
         || configuration is IConfigurationRoot root && root.Providers.Any(provider => provider.TryGet(key, out _));
+
+    private static bool ContainsScalar(IConfiguration configuration, string key)
+    {
+        // Host configuration can serialize an object parent as an empty command-line
+        // value alongside its children. A real, nonempty old scalar must still fail,
+        // even if another provider also supplied the new child keys.
+        if (!string.IsNullOrEmpty(configuration[key])) return true;
+        if (configuration is IConfigurationRoot root && root.Providers.Any(provider =>
+                provider.TryGet(key, out var value) && !string.IsNullOrEmpty(value))) return true;
+        return configuration[key] == string.Empty && !configuration.GetSection(key).GetChildren().Any();
+    }
 
     private static bool ContainsPath(string directory, string path)
     {

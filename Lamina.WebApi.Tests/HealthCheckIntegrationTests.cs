@@ -43,7 +43,9 @@ public class HealthCheckIntegrationTests : IntegrationTestBase
                 // Override authentication to be enabled
                 config.AddInMemoryCollection(new[]
                 {
-                    new KeyValuePair<string, string?>("Authentication:Enabled", "true")
+                    new KeyValuePair<string, string?>("Authentication:Enabled", "true"),
+                    new KeyValuePair<string, string?>("Authentication:Users:0:AccessKeyId", Guid.NewGuid().ToString("N")),
+                    new KeyValuePair<string, string?>("Authentication:Users:0:SecretAccessKey", Guid.NewGuid().ToString("N"))
                 });
             });
         }).CreateClient();

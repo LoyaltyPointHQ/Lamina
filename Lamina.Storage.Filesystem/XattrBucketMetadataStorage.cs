@@ -1,3 +1,4 @@
+using Lamina.Storage.Core.Coordination;
 using Lamina.Core.Models;
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Filesystem.Configuration;
@@ -14,7 +15,7 @@ public class XattrBucketMetadataStorage : IBucketMetadataStorage
     private readonly IBucketDataStorage _dataStorage;
     private readonly XattrHelper _xattrHelper;
     private readonly ILogger<XattrBucketMetadataStorage> _logger;
-    private readonly ISharedFilesystemListingIndex? _sharedListingIndex;
+    private readonly IStorageCoordinator _coordinator;
 
     private const string TypeAttributeName = "type";
     private const string StorageClassAttributeName = "storage-class";
@@ -28,14 +29,14 @@ public class XattrBucketMetadataStorage : IBucketMetadataStorage
         IBucketDataStorage dataStorage,
         ILogger<XattrBucketMetadataStorage> logger,
         ILoggerFactory loggerFactory,
-        ISharedFilesystemListingIndex? sharedListingIndex = null)
+        IStorageCoordinator coordinator)
     {
         var settings = settingsOptions.Value;
         _dataDirectory = settings.DataDirectory;
         _networkHelper = networkHelper;
         _dataStorage = dataStorage;
         _logger = logger;
-        _sharedListingIndex = sharedListingIndex;
+        _coordinator = coordinator;
 
         _xattrHelper = new XattrHelper(settings.XattrPrefix, loggerFactory.CreateLogger<XattrHelper>());
 
@@ -332,26 +333,28 @@ public class XattrBucketMetadataStorage : IBucketMetadataStorage
         // Unlike the xattrs themselves, this existing sidecar is visible to the
         // scanner. Its creation and removal change the shared name index.
         var directory = Path.GetDirectoryName(path)!;
-        var ensureDirectory = _sharedListingIndex == null || (lifecycle != null && !Directory.Exists(directory));
-        await using var mutation = _sharedListingIndex == null ? null :
-            await _sharedListingIndex.BeginMutationAsync(bucketName, ensureDirectory
-                || FilesystemStorageHelper.HasDirectoryAlias(directory)
-                || (lifecycle != null && new FileInfo(path).LinkTarget != null), cancellationToken);
-        if (_sharedListingIndex != null) cancellationToken.ThrowIfCancellationRequested();
+        var intent = lifecycle == null ? FilesystemMutationIntent.Ordinary : FilesystemMutationIntent.WriteMayCreateParent;
+        await using var mutation = await _coordinator.BeginMutationAsync(new(bucketName, directory,
+            Kind: FilesystemMutationKind.Other, Path: path, FollowsFileLink: lifecycle != null), cancellationToken, intent);
+        if (!mutation.ShouldRun) return false;
+        cancellationToken.ThrowIfCancellationRequested();
         if (lifecycle == null)
         {
             if (File.Exists(path))
             {
                 File.Delete(path);
+                mutation.MarkChanged();
             }
             return true;
         }
 
-        if (ensureDirectory) _networkHelper.EnsureDirectoryExists(directory);
+        if (mutation.CanCreateParent)
+            await _networkHelper.EnsureDirectoryExistsAsync(directory, $"StoreLifecycle-{bucketName}", cancellationToken, mutation.MarkChanged);
         var json = System.Text.Json.JsonSerializer.Serialize(
             new BucketSupplement { Lifecycle = lifecycle },
             new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
         await File.WriteAllTextAsync(path, json, cancellationToken);
+        mutation.MarkChanged();
         return true;
     }
 

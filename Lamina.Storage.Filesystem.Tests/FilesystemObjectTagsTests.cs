@@ -4,7 +4,8 @@ using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Configuration;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
+using Lamina.Storage.Filesystem.Coordination;
+using Lamina.Storage.Core.Coordination;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -44,14 +45,14 @@ public class FilesystemObjectTagsTests : IDisposable
         bucketStorageMock.Setup(x => x.BucketExistsAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
 
-        var lockManager = new InMemoryLockManager();
+        var lockManager = TestCoordination.Local();
         var networkHelper = new NetworkFileSystemHelper(Options.Create(settings), NullLogger<NetworkFileSystemHelper>.Instance);
 
         var dataStorage = new FilesystemObjectDataStorage(
             Options.Create(settings),
             networkHelper,
             new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance),
-            NullLogger<FilesystemObjectDataStorage>.Instance);
+            NullLogger<FilesystemObjectDataStorage>.Instance, TestCoordination.Local());
 
         return new SeparateDirectoryObjectMetadataStorage(
             Options.Create(settings),

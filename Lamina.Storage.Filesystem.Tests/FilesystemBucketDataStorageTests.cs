@@ -29,7 +29,7 @@ public sealed class FilesystemBucketDataStorageTests : IDisposable
             NetworkMode = NetworkFileSystemMode.None
         });
         var helper = new NetworkFileSystemHelper(settings, NullLogger<NetworkFileSystemHelper>.Instance);
-        return new FilesystemBucketDataStorage(settings, helper, NullLogger<FilesystemBucketDataStorage>.Instance);
+        return new FilesystemBucketDataStorage(settings, helper, NullLogger<FilesystemBucketDataStorage>.Instance, TestCoordination.Local());
     }
 
     [Theory]

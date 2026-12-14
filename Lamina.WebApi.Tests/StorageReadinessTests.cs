@@ -1,6 +1,7 @@
 using System.Net;
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Integrity;
+using Lamina.Storage.Filesystem.Coordination;
 using Lamina.Storage.InMemory;
 using Lamina.Storage.Filesystem;
 using Lamina.Storage.Filesystem.Configuration;
@@ -21,7 +22,7 @@ public class StorageReadinessTests
     public async Task FullHashQueue_DegradesReadiness_AndRecoversAfterDrain()
     {
         var hashes = new IntegrityHashCoordinator(new() { MaxConcurrency = 1, QueueCapacity = 1 });
-        var health = new StorageReadinessHealthCheck(hashes);
+        var health = new StorageReadinessHealthCheck(hashes, new StorageCoordinator(() => new InMemoryStorageCoordinationDriver()));
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var storage = new object();
         Task<(string ETag, Dictionary<string, string> Checksums)?> Read(string key) => hashes.RunAsync(
@@ -45,9 +46,9 @@ public class StorageReadinessTests
     }
 
     [Theory]
-    [InlineData("FilesystemScans:MaxConcurrency", "0")]
-    [InlineData("FilesystemScans:QueueCapacity", "0")]
-    [InlineData("FilesystemScans:MaxBackgroundConcurrency", "3")]
+    [InlineData("StorageCoordinator:Scans:MaxConcurrency", "0")]
+    [InlineData("StorageCoordinator:Scans:QueueCapacity", "0")]
+    [InlineData("StorageCoordinator:Scans:MaxBackgroundConcurrency", "3")]
     [InlineData("IntegrityHashing:MaxConcurrency", "0")]
     [InlineData("IntegrityHashing:QueueCapacity", "0")]
     public void InvalidAdmissionSettings_FailStartup(string setting, string value)
@@ -120,6 +121,20 @@ public class StorageReadinessTests
         Assert.Equal("Healthy", await ready.Content.ReadAsStringAsync());
     }
 
+    [Fact]
+    public async Task Readiness_DoesNotResolveDriverOrConnectRedis()
+    {
+        var resolved = 0;
+        var coordinator = new StorageCoordinator(() =>
+        {
+            resolved++;
+            throw new InvalidOperationException("The driver must remain lazy for readiness.");
+        }, listingEnabled: true);
+        var health = new StorageReadinessHealthCheck(new IntegrityHashCoordinator(new()), coordinator);
+        Assert.Equal(HealthStatus.Healthy, (await health.CheckHealthAsync(new())).Status);
+        Assert.Equal(0, resolved);
+    }
+
     private static WebApplicationFactory<global::Program> CreateFactory() =>
         new WebApplicationFactory<global::Program>().WithWebHostBuilder(builder =>
         {
@@ -132,7 +147,7 @@ public class StorageReadinessTests
                     ["StorageType"] = "InMemory",
                     ["MetadataStorageType"] = "InMemory",
                     ["Authentication:Enabled"] = "false",
-                    ["StorageCoordinator"] = "InMemory",
+                    ["StorageCoordinator:Driver"] = "InMemory",
                     ["AutoBucketCreation:Enabled"] = "false",
                     ["MultipartUploadCleanup:Enabled"] = "false",
                     ["MetadataCleanup:Enabled"] = "false",

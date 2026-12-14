@@ -6,6 +6,9 @@ metadata:
     {{- include "lamina.labels" . | nindent 4 }}
 data:
   appsettings.Production.json: |
+    {{- if not (kindIs "map" .Values.config) }}
+    {{- fail "config must be a YAML object" }}
+    {{- end }}
     {{- $config := deepCopy .Values.config }}
     {{- /* Remove sensitive data from config */ -}}
     {{- if $config.Authentication }}
@@ -16,22 +19,8 @@ data:
     {{- end }}
     {{- end }}
     {{- end }}
-    {{- /* Handle Redis connection string */ -}}
-    {{- $redisConnectionString := include "lamina.redisConnectionString" . }}
-    {{- if $redisConnectionString }}
-    {{- if not $config.Redis }}
-    {{- $_ := set $config "Redis" dict }}
-    {{- end }}
-    {{- if contains "password=" $redisConnectionString }}
-    {{- /* Connection string with password will be handled by environment variable */ -}}
-    {{- $_ := unset $config.Redis "ConnectionString" }}
-    {{- else }}
-    {{- /* Connection string without password can go in configmap */ -}}
-    {{- $_ := set $config.Redis "ConnectionString" $redisConnectionString }}
-    {{- end }}
-    {{- end }}
-    {{- if kindIs "string" $config }}
-    {{- $config | nindent 4 }}
-    {{- else }}
+    {{- /* Validate config aliases before rendering; remove the canonical connection string. */ -}}
+    {{- include "lamina.validateRedisConfigPaths" (dict "node" $config "path" "") }}
+    {{- $redis := dig "StorageCoordinator" "Drivers" "Redis" (dict) $config }}
+    {{- $_ := unset $redis "ConnectionString" }}
     {{- $config | toPrettyJson | nindent 4 }}
-    {{- end }}

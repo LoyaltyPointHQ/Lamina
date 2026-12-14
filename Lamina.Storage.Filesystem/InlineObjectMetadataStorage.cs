@@ -1,9 +1,9 @@
+using Lamina.Storage.Core.Coordination;
 using System.Runtime.CompilerServices;
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Configuration;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -26,13 +26,11 @@ public class InlineObjectMetadataStorage : FilesystemJsonObjectMetadataStorageBa
         IOptions<MetadataCacheSettings> cacheSettingsOptions,
         IBucketStorageFacade bucketStorage,
         IObjectDataStorage dataStorage,
-        IFileSystemLockManager lockManager,
+        IStorageCoordinator coordinator,
         NetworkFileSystemHelper networkHelper,
         ILogger<InlineObjectMetadataStorage> logger,
-        IMemoryCache? cache = null,
-        FilesystemListingReadLimiter? listingReads = null,
-        ISharedFilesystemListingIndex? sharedListingIndex = null)
-        : base(bucketStorage, dataStorage, lockManager, networkHelper, cacheSettingsOptions.Value, logger, cache, listingReads, sharedListingIndex)
+        IMemoryCache? cache = null)
+        : base(bucketStorage, dataStorage, coordinator, networkHelper, cacheSettingsOptions.Value, logger, cache)
     {
         var settings = settingsOptions.Value;
 
@@ -49,6 +47,8 @@ public class InlineObjectMetadataStorage : FilesystemJsonObjectMetadataStorageBa
         var fileName = Path.GetFileName(dataPath);
         return Path.Combine(directory, _inlineMetadataDirectoryName, $"{fileName}.json");
     }
+
+    protected override bool NamesCanAffectDataListing => true;
 
     protected override string GetStorageRootDirectory() => _dataDirectory;
 

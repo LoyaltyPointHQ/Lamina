@@ -118,7 +118,7 @@ public class ListingPageMetricsTests
     private static ObjectStorageFacade CreateFacade(IObjectDataStorage data, IBucketStorageFacade? bucket = null,
         IObjectMetadataStorage? metadata = null) =>
         new(data, metadata ?? Mock.Of<IObjectMetadataStorage>(), bucket ?? Mock.Of<IBucketStorageFacade>(),
-            Mock.Of<IMultipartUploadStorageFacade>(), NullLogger<ObjectStorageFacade>.Instance, Mock.Of<IContentTypeDetector>());
+            Mock.Of<IMultipartUploadStorageFacade>(), NullLogger<ObjectStorageFacade>.Instance, Mock.Of<IContentTypeDetector>(), TestStorageCoordinator.Create());
 
     private static void AssertDuration(PageMetrics metrics, string path, string outcome, string operation)
     {

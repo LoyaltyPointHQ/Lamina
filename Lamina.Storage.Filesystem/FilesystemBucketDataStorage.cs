@@ -1,3 +1,4 @@
+using Lamina.Storage.Core.Coordination;
 using Lamina.Storage.Core;
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Listing;
@@ -11,8 +12,7 @@ namespace Lamina.Storage.Filesystem;
 public class FilesystemBucketDataStorage : IBucketDataStorage
 {
     private readonly string _dataDirectory;
-    private readonly FilesystemListingIndex? _listingIndex;
-    private readonly ISharedFilesystemListingIndex? _sharedListingIndex;
+    private readonly IStorageCoordinator _coordinator;
     private readonly string _inlineMetadataDirectoryName;
     private readonly MetadataStorageMode _metadataMode;
     private readonly NetworkFileSystemHelper _networkHelper;
@@ -21,12 +21,10 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
     public FilesystemBucketDataStorage(
         IOptions<FilesystemStorageSettings> settingsOptions,
         NetworkFileSystemHelper networkHelper,
-        ILogger<FilesystemBucketDataStorage> logger, FilesystemListingIndex? listingIndex = null,
-        ISharedFilesystemListingIndex? sharedListingIndex = null)
+        ILogger<FilesystemBucketDataStorage> logger, IStorageCoordinator coordinator)
     {
         var settings = settingsOptions.Value;
-        _listingIndex = listingIndex;
-        _sharedListingIndex = sharedListingIndex;
+        _coordinator = coordinator;
         _dataDirectory = settings.DataDirectory;
         _inlineMetadataDirectoryName = settings.InlineMetadataDirectoryName;
         _metadataMode = settings.MetadataMode;
@@ -53,14 +51,15 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
                 return false;
             }
 
-            await using var mutation = await BeginListingMutationAsync(bucketName, bucketPath, cancellationToken, volumeWide: true);
+            await using var mutation = await _coordinator.BeginMutationAsync(new(bucketName, bucketPath, Kind: FilesystemMutationKind.BucketCreated,
+                VolumeWide: true, Path: bucketPath), cancellationToken);
+            if (!mutation.ShouldRun) return false;
             await _networkHelper.EnsureDirectoryExistsAsync(bucketPath, $"CreateBucket-{bucketName}", cancellationToken);
-            if (_sharedListingIndex == null)
-                _listingIndex?.InvalidateBucket(bucketPath, ListingIndexRemovalReason.BucketCreated);
+            mutation.MarkChanged();
             return true;
         }
         catch (StorageOverloadedException) { throw; }
-        catch (OperationCanceledException) when (_sharedListingIndex != null && cancellationToken.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to create bucket directory: {BucketName}", bucketName);
@@ -79,7 +78,9 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
                 return DeleteBucketResult.NotFound;
             }
 
-            await using var mutation = await BeginListingMutationAsync(bucketName, bucketPath, cancellationToken);
+            await using var mutation = await _coordinator.BeginMutationAsync(new(bucketName, bucketPath, Kind: FilesystemMutationKind.BucketDeleted,
+                Path: bucketPath), cancellationToken);
+            if (!mutation.ShouldRun) throw new StorageOverloadedException("Bucket deletion was not admitted.");
             cancellationToken.ThrowIfCancellationRequested();
             if (force)
             {
@@ -90,8 +91,7 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
                 return DeleteBucketResult.NotEmpty;
             }
 
-            if (_sharedListingIndex == null)
-                _listingIndex?.InvalidateBucket(bucketPath, ListingIndexRemovalReason.BucketDeleted);
+            mutation.MarkChanged();
             return DeleteBucketResult.Success;
         }
         catch (OperationCanceledException)
@@ -105,11 +105,6 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
             return DeleteBucketResult.NotFound;
         }
     }
-
-    private async ValueTask<IAsyncDisposable?> BeginListingMutationAsync(string bucket, string path, CancellationToken token, bool volumeWide = false) =>
-        _sharedListingIndex == null
-            ? null
-            : await _sharedListingIndex.BeginMutationAsync(bucket, volumeWide || FilesystemStorageHelper.HasDirectoryAlias(path), token);
 
     public Task<bool> BucketExistsAsync(string bucketName, CancellationToken cancellationToken = default)
     {

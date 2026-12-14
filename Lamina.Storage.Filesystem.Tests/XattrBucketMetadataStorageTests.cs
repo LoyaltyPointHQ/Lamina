@@ -36,14 +36,14 @@ public class XattrBucketMetadataStorageTests : IDisposable
         _bucketDataStorage = new FilesystemBucketDataStorage(
             Options.Create(settings),
             networkHelper,
-            loggerFactory.CreateLogger<FilesystemBucketDataStorage>());
+            loggerFactory.CreateLogger<FilesystemBucketDataStorage>(), TestCoordination.Local());
 
         _storage = new XattrBucketMetadataStorage(
             Options.Create(settings),
             networkHelper,
             _bucketDataStorage,
             logger,
-            loggerFactory);
+            loggerFactory, TestCoordination.Local());
     }
 
     [Fact]
@@ -65,14 +65,14 @@ public class XattrBucketMetadataStorageTests : IDisposable
             var bucketDataStorage = new FilesystemBucketDataStorage(
                 Options.Create(settings),
                 networkHelper,
-                loggerFactory.CreateLogger<FilesystemBucketDataStorage>());
+                loggerFactory.CreateLogger<FilesystemBucketDataStorage>(), TestCoordination.Local());
 
             Assert.Throws<NotSupportedException>(() => new XattrBucketMetadataStorage(
                 Options.Create(settings),
                 networkHelper,
                 bucketDataStorage,
                 logger,
-                loggerFactory));
+                loggerFactory, TestCoordination.Local()));
         }
         else
         {

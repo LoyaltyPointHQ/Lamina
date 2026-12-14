@@ -1,7 +1,10 @@
+using Lamina.Core.Models;
 using Lamina.Storage.Core.Abstract;
+using Lamina.Storage.Core.Coordination;
 using Lamina.Storage.Core.Integrity;
+using Lamina.Storage.Core.Listing;
 using Lamina.Storage.Filesystem;
-using Lamina.Storage.Filesystem.Locking;
+using Lamina.Storage.Filesystem.Coordination;
 using Lamina.WebApi.Services;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -44,22 +47,22 @@ public class ListingOptimizationRegistrationTests
                         ["LifecycleExpiration:Enabled"] = "false"
                     };
                     if (indexEnabled != null)
-                        settings["ListingIndex:Enabled"] = indexEnabled;
+                        settings["StorageCoordinator:ListingIndex:Enabled"] = indexEnabled;
                     config.AddInMemoryCollection(settings);
                 });
             });
             using var client = factory.CreateClient();
-            var index = factory.Services.GetRequiredService<FilesystemListingIndex>();
-            Assert.Equal(expectedIndexEnabled, index.Enabled);
             var coordinator = factory.Services.GetRequiredService<IStorageCoordinator>();
-            Assert.Same(index, coordinator.LocalListingIndex);
-            Assert.IsType<InMemoryLockManager>(coordinator.FileLocks);
-            Assert.Same(coordinator.FileLocks, factory.Services.GetRequiredService<IFileSystemLockManager>());
-            Assert.Same(coordinator.PublicationLocks, factory.Services.GetRequiredService<IObjectPublicationLock>());
-            Assert.Null(coordinator.SharedListingIndex);
+            Assert.IsType<StorageCoordinator>(coordinator);
+            Assert.Same(coordinator, factory.Services.GetRequiredService<IStorageCoordinator>());
             Assert.True(factory.Services.GetRequiredService<IntegrityPersistenceQueue>().Enabled);
             (await client.PutAsync("/test-bucket", null)).EnsureSuccessStatusCode();
             await File.WriteAllTextAsync(Path.Combine(root, "data", "test-bucket", "external.txt"), "payload");
+            var data = factory.Services.GetRequiredService<IObjectDataStorage>();
+            var query = new ListingQuery(BucketType.GeneralPurpose);
+            _ = await data.ListDataCandidatesAsync("test-bucket", query);
+            var listing = await data.ListDataCandidatesAsync("test-bucket", query);
+            Assert.Equal(expectedIndexEnabled ? "hit" : "fallback_disabled", listing.Statistics.IndexOutcome);
             using var scope = factory.Services.CreateScope();
             var objects = scope.ServiceProvider.GetRequiredService<IObjectStorageFacade>();
             var info = await objects.GetObjectInfoAsync("test-bucket", "external.txt");

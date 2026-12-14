@@ -18,7 +18,7 @@ public class DefaultOverwriteMetadataTests
         metadata.Setup(x => x.DeleteMetadataAsync("b", "target", default)).ReturnsAsync(false);
         metadata.Setup(x => x.MetadataExistsAsync("b", "target", default)).ReturnsAsync(true);
         var facade = new ObjectStorageFacade(data, metadata.Object, Mock.Of<IBucketStorageFacade>(), Mock.Of<IMultipartUploadStorageFacade>(),
-            NullLogger<ObjectStorageFacade>.Instance, new FileExtensionContentTypeDetector());
+            NullLogger<ObjectStorageFacade>.Instance, new FileExtensionContentTypeDetector(), TestStorageCoordinator.Create());
         await Assert.ThrowsAsync<IOException>(() => facade.PutObjectAsync("b", "target", PipeReader.Create(new MemoryStream([1, 2, 3]))));
     }
 
@@ -30,7 +30,7 @@ public class DefaultOverwriteMetadataTests
         var data = new InMemoryObjectDataStorage(NullLogger<InMemoryObjectDataStorage>.Instance);
         var metadata = new InMemoryObjectMetadataStorage();
         var facade = new ObjectStorageFacade(data, metadata, Mock.Of<IBucketStorageFacade>(), Mock.Of<IMultipartUploadStorageFacade>(),
-            NullLogger<ObjectStorageFacade>.Instance, new FileExtensionContentTypeDetector());
+            NullLogger<ObjectStorageFacade>.Instance, new FileExtensionContentTypeDetector(), TestStorageCoordinator.Create());
         await metadata.StoreMetadataAsync("b", "target", "old", 3, new PutObjectRequest { Tags = new() { ["old"] = "tag" } }, lastModified: DateTime.UtcNow.AddDays(1));
         if (copy)
         {

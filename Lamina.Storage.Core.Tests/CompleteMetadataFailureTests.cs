@@ -37,7 +37,7 @@ public class CompleteMetadataFailureTests
                 It.IsAny<PutObjectRequest>(), It.IsAny<Dictionary<string, string>?>(), It.IsAny<DateTime?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((S3Object?)null);
         var facade = new MultipartUploadStorageFacade(data.Object, metadata.Object, objectData.Object, objectMetadata.Object,
-            NullLogger<MultipartUploadStorageFacade>.Instance, Mock.Of<IChunkedDataParser>());
+            NullLogger<MultipartUploadStorageFacade>.Instance, Mock.Of<IChunkedDataParser>(), TestStorageCoordinator.Create());
         try
         {
             var result = await facade.CompleteMultipartUploadAsync(bucket, key,

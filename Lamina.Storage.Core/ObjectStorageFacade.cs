@@ -1,3 +1,4 @@
+using Lamina.Storage.Core.Coordination;
 using Lamina.Storage.Core.Integrity;
 using System.IO.Pipelines;
 using System.Diagnostics;
@@ -27,7 +28,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
     private readonly ILogger<ObjectStorageFacade> _logger;
     private readonly IContentTypeDetector _contentTypeDetector;
     private readonly UploadContentProcessor _processor;
-    private readonly IObjectPublicationLock _publicationLock;
+    private readonly IStorageCoordinator _coordinator;
     private readonly IntegrityPersistenceQueue? _integrityQueue;
     private readonly IntegrityHashCoordinator _hashCoordinator;
 
@@ -38,8 +39,8 @@ public class ObjectStorageFacade : IObjectStorageFacade
         IMultipartUploadStorageFacade multipartUploadStorage,
         ILogger<ObjectStorageFacade> logger,
         IContentTypeDetector contentTypeDetector,
+        IStorageCoordinator coordinator,
         IChunkedDataParser? chunkedDataParser = null,
-        IObjectPublicationLock? publicationLock = null,
         IntegrityPersistenceQueue? integrityQueue = null,
         IntegrityHashCoordinator? hashCoordinator = null)
     {
@@ -50,7 +51,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
         _logger = logger;
         _contentTypeDetector = contentTypeDetector;
         _processor = new UploadContentProcessor(chunkedDataParser);
-        _publicationLock = publicationLock ?? InMemoryObjectPublicationLock.Shared;
+        _coordinator = coordinator;
         _integrityQueue = integrityQueue;
         _hashCoordinator = hashCoordinator ?? IntegrityHashCoordinator.Default;
     }
@@ -106,7 +107,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
             if (size != processed.Value.Size)
                 throw new IOException("Prepared data size does not match the validated payload.");
 
-            await using var publication = await _publicationLock.AcquireAsync(bucketName, key, cancellationToken);
+            await using var publication = await _coordinator.AcquireObjectPublicationAsync(bucketName, key, cancellationToken);
             if (ShouldStoreMetadata(key, request))
             {
                 // Xattr backends bind metadata to the data file, so commit must happen first.
@@ -207,7 +208,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
 
     public async Task<bool> DeleteObjectAsync(string bucketName, string key, CancellationToken cancellationToken = default)
     {
-        await using var publication = await _publicationLock.AcquireAsync(bucketName, key, cancellationToken);
+        await using var publication = await _coordinator.AcquireObjectPublicationAsync(bucketName, key, cancellationToken);
         var dataDeleted = await _dataStorage.DeleteDataAsync(bucketName, key, cancellationToken);
         var metadataDeleted = await _metadataStorage.DeleteMetadataAsync(bucketName, key, cancellationToken);
 
@@ -540,7 +541,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
     {
         if (!CanQueueIntegrity)
             return await _dataStorage.OpenReadAsync(bucketName, key, cancellationToken);
-        await using var publication = await _publicationLock.AcquireAsync(bucketName, key, cancellationToken);
+        await using var publication = await _coordinator.AcquireObjectPublicationAsync(bucketName, key, cancellationToken);
         var current = await _dataStorage.GetDataInfoAsync(bucketName, key, cancellationToken);
         if (current == null) return null;
         if (current.Value != observed)
@@ -793,7 +794,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
                 effectiveRequest.Tags = new Dictionary<string, string>(sourceInfo.Tags);
             }
 
-            await using var publication = await _publicationLock.AcquireAsync(destBucketName, destKey, cancellationToken);
+            await using var publication = await _coordinator.AcquireObjectPublicationAsync(destBucketName, destKey, cancellationToken);
             if (ShouldStoreMetadata(destKey, effectiveRequest))
             {
                 if (_metadataStorage is IRequiresDataFileForMetadata)
@@ -978,13 +979,13 @@ public class ObjectStorageFacade : IObjectStorageFacade
 
     public async Task<bool> SetObjectTagsAsync(string bucketName, string key, Dictionary<string, string> tags, CancellationToken cancellationToken = default)
     {
-        await using var publication = await _publicationLock.AcquireAsync(bucketName, key, cancellationToken);
+        await using var publication = await _coordinator.AcquireObjectPublicationAsync(bucketName, key, cancellationToken);
         return await _metadataStorage.SetObjectTagsAsync(bucketName, key, tags, cancellationToken);
     }
 
     public async Task<bool> DeleteObjectTagsAsync(string bucketName, string key, CancellationToken cancellationToken = default)
     {
-        await using var publication = await _publicationLock.AcquireAsync(bucketName, key, cancellationToken);
+        await using var publication = await _coordinator.AcquireObjectPublicationAsync(bucketName, key, cancellationToken);
         return await _metadataStorage.DeleteObjectTagsAsync(bucketName, key, cancellationToken);
     }
 }

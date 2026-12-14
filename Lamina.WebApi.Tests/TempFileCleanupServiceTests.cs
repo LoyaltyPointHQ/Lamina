@@ -4,6 +4,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using Lamina.Storage.Core.Coordination;
+using Lamina.Storage.Filesystem;
+using Lamina.Storage.Filesystem.Coordination;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.WebApi.Services;
 using Microsoft.Extensions.Configuration;
@@ -21,6 +24,9 @@ public class TempFileCleanupServiceTests : IDisposable
     private readonly string _testDataDirectory;
     private readonly string _tempFilePrefix = ".lamina-tmp-";
     private readonly FilesystemStorageSettings _filesystemSettings;
+
+    private static IStorageCoordinator CreateCoordinator(FilesystemScanCoordinator? scans = null) =>
+        new StorageCoordinator(() => new InMemoryStorageCoordinationDriver(), scans);
 
     public TempFileCleanupServiceTests()
     {
@@ -66,7 +72,7 @@ public class TempFileCleanupServiceTests : IDisposable
             await File.WriteAllTextAsync(Path.Combine(child.FullName, ".lamina-tmp-old"), "old");
         }
         var coordinator = new Lamina.Storage.Filesystem.FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings()));
-        using var service = new TempFileCleanupService(_mockLogger.Object, _configuration, Options.Create(_filesystemSettings), coordinator);
+        using var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(coordinator), Options.Create(_filesystemSettings));
         // Count admission only in this test's execution context, not concurrent test classes.
         var measuring = new AsyncLocal<bool> { Value = true };
         var admissions = 0;
@@ -96,7 +102,7 @@ public class TempFileCleanupServiceTests : IDisposable
     [Fact]
     public async Task Cleanup_PreCancelled_DoesNotStartStorageWork()
     {
-        using var service = new TempFileCleanupService(_mockLogger.Object, _configuration, Options.Create(_filesystemSettings));
+        using var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(), Options.Create(_filesystemSettings));
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => (Task)method.Invoke(service,
@@ -112,7 +118,7 @@ public class TempFileCleanupServiceTests : IDisposable
         var coordinator = new Lamina.Storage.Filesystem.FilesystemScanCoordinator(Options.Create(
             new FilesystemScanSettings { MaxConcurrency = 1, MaxBackgroundConcurrency = 1 }));
         using var occupied = await coordinator.AcquireAsync();
-        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, Options.Create(_filesystemSettings), coordinator);
+        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(coordinator), Options.Create(_filesystemSettings));
         using var cancellation = new CancellationTokenSource();
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
@@ -135,7 +141,7 @@ public class TempFileCleanupServiceTests : IDisposable
             await File.WriteAllTextAsync(path, "preserve");
             File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-2));
             Directory.CreateSymbolicLink(Path.Combine(_testDataDirectory, "link"), outside);
-            var service = new TempFileCleanupService(_mockLogger.Object, _configuration, Options.Create(_filesystemSettings));
+            var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(), Options.Create(_filesystemSettings));
             var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
             await (Task)method.Invoke(service, new object[] { CancellationToken.None })!;
@@ -147,7 +153,7 @@ public class TempFileCleanupServiceTests : IDisposable
     [Fact]
     public async Task Enumeration_DirectoryDeletedBeforeMoveNext_IsSkipped()
     {
-        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, Options.Create(_filesystemSettings));
+        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(), Options.Create(_filesystemSettings));
         var method = typeof(TempFileCleanupService).GetMethod("EnumerateFilesRecursivelyAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         var files = (IAsyncEnumerable<string>)method.Invoke(service,
@@ -165,7 +171,7 @@ public class TempFileCleanupServiceTests : IDisposable
         Directory.CreateDirectory(second);
         File.WriteAllText(Path.Combine(first, ".lamina-tmp-one"), "");
         File.WriteAllText(Path.Combine(second, ".lamina-tmp-two"), "");
-        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, Options.Create(_filesystemSettings));
+        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(), Options.Create(_filesystemSettings));
         var method = typeof(TempFileCleanupService).GetMethod("EnumerateFilesRecursivelyAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         var files = (IAsyncEnumerable<string>)method.Invoke(service,
@@ -196,7 +202,7 @@ public class TempFileCleanupServiceTests : IDisposable
         File.SetLastWriteTimeUtc(oldTempFile, DateTime.UtcNow.AddMinutes(-5));
 
         var options = Options.Create(_filesystemSettings);
-        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, options);
+        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(), options);
 
         // Act - Use reflection to call the private method
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
@@ -225,7 +231,7 @@ public class TempFileCleanupServiceTests : IDisposable
         File.SetLastWriteTimeUtc(oldTempFile, DateTime.UtcNow.AddMinutes(-5));
 
         var options = Options.Create(_filesystemSettings);
-        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, options);
+        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(), options);
 
         // Act
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
@@ -249,7 +255,7 @@ public class TempFileCleanupServiceTests : IDisposable
         };
 
         var options = Options.Create(badSettings);
-        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, options);
+        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(), options);
 
         // Act - Should not throw
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
@@ -281,7 +287,7 @@ public class TempFileCleanupServiceTests : IDisposable
         }
 
         var options = Options.Create(_filesystemSettings);
-        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, options);
+        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(), options);
 
         // Act
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
@@ -335,7 +341,7 @@ public class TempFileCleanupServiceTests : IDisposable
             }
 
             var options = Options.Create(_filesystemSettings);
-            var service = new TempFileCleanupService(_mockLogger.Object, _configuration, options);
+            var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(), options);
 
             // Act
             var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
@@ -378,7 +384,7 @@ public class TempFileCleanupServiceTests : IDisposable
     public async Task ExecuteAsync_DisabledWhenNoFilesystemSettings()
     {
         // Arrange
-        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, null);
+        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(), null);
 
         // Act - start and wait for ExecuteAsync to actually complete before asserting
         await service.StartAsync(CancellationToken.None);
@@ -415,7 +421,7 @@ public class TempFileCleanupServiceTests : IDisposable
         File.SetLastWriteTimeUtc(validTempFile, DateTime.UtcNow.AddMinutes(-5));
 
         var options = Options.Create(_filesystemSettings);
-        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, options);
+        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(), options);
 
         // Act
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
@@ -457,7 +463,7 @@ public class TempFileCleanupServiceTests : IDisposable
             File.SetLastWriteTimeUtc(dataTempFile, DateTime.UtcNow.AddMinutes(-5));
 
             var options = Options.Create(settings);
-            var service = new TempFileCleanupService(_mockLogger.Object, _configuration, options);
+            var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(), options);
 
             // Act
             var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
@@ -495,7 +501,7 @@ public class TempFileCleanupServiceTests : IDisposable
         File.SetLastWriteTimeUtc(inlineMetaTempFile, DateTime.UtcNow.AddMinutes(-5));
 
         var options = Options.Create(settings);
-        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, options);
+        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(), options);
 
         // Act
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",
@@ -523,7 +529,7 @@ public class TempFileCleanupServiceTests : IDisposable
         File.SetLastWriteTimeUtc(tempFile, DateTime.UtcNow.AddMinutes(-5));
 
         var options = Options.Create(settings);
-        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, options);
+        var service = new TempFileCleanupService(_mockLogger.Object, _configuration, CreateCoordinator(), options);
 
         // Act
         var method = typeof(TempFileCleanupService).GetMethod("CleanupStaleTempFilesAsync",

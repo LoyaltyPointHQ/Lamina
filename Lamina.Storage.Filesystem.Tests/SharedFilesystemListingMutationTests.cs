@@ -5,7 +5,8 @@ using Lamina.Storage.Core.Configuration;
 using Lamina.Storage.Core.Listing;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
+using Lamina.Storage.Filesystem.Coordination;
+using Lamina.Storage.Core.Coordination;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
@@ -66,10 +67,50 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
 
         var settings = Settings();
         var buckets = new FilesystemBucketDataStorage(settings, Network(settings),
-            NullLogger<FilesystemBucketDataStorage>.Instance, sharedListingIndex: index);
+            NullLogger<FilesystemBucketDataStorage>.Instance, TestCoordination.Shared(index));
         await Assert.ThrowsAsync<StorageOverloadedException>(() => buckets.CreateBucketAsync("other"));
         await Assert.ThrowsAsync<StorageOverloadedException>(() => buckets.DeleteBucketAsync("bucket", force: true));
         Assert.True(Directory.Exists(Path.Combine(_root, "bucket")));
+    }
+
+    [Fact]
+    public async Task EnsureExistingOrPruneMissingDirectoryDoesNotNeedAFence()
+    {
+        var index = new TestSharedIndex { Reject = true };
+        var coordinator = TestCoordination.Shared(index);
+        var bucket = Path.Combine(_root, "bucket");
+        Directory.CreateDirectory(bucket);
+        await using var ensure = await coordinator.BeginMutationAsync(new("bucket", bucket, Path: bucket),
+            intent: FilesystemMutationIntent.EnsureDirectory);
+        await using var prune = await coordinator.BeginMutationAsync(new("bucket", bucket, Path: Path.Combine(bucket, "missing", "sidecar")),
+            intent: FilesystemMutationIntent.PruneExistingDirectory);
+        Assert.False(ensure.ShouldRun);
+        Assert.False(prune.ShouldRun);
+        Assert.Equal(0, index.Active);
+    }
+
+    [Fact]
+    public async Task SeparateMetadataWritesUpdatesAndDeletesDoNotFenceTheDataIndex()
+    {
+        var index = new TestSharedIndex { Reject = true };
+        var coordinator = TestCoordination.Shared(index);
+        var settings = Options.Create(new FilesystemStorageSettings
+        {
+            DataDirectory = Path.Combine(_root, "data"),
+            MetadataDirectory = Path.Combine(_root, "metadata"),
+            MetadataMode = MetadataStorageMode.SeparateDirectory
+        });
+        var bucketStorage = new Mock<IBucketStorageFacade>();
+        bucketStorage.Setup(x => x.BucketExistsAsync("bucket", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var data = new Mock<IObjectDataStorage>();
+        data.Setup(x => x.DataExistsAsync("bucket", "logs/object", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var metadata = new SeparateDirectoryObjectMetadataStorage(settings, Options.Create(new MetadataCacheSettings()),
+            bucketStorage.Object, data.Object, coordinator, Network(settings), NullLogger<SeparateDirectoryObjectMetadataStorage>.Instance);
+
+        Assert.NotNull(await metadata.StoreMetadataAsync("bucket", "logs/object", "etag", 1));
+        Assert.True(await metadata.SetObjectTagsAsync("bucket", "logs/object", new() { ["example"] = "value" }));
+        Assert.True(await metadata.DeleteMetadataAsync("bucket", "logs/object"));
+        Assert.Equal(0, index.Active);
     }
 
     [Fact]
@@ -88,8 +129,8 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
         bucketStorage.Setup(x => x.BucketExistsAsync("bucket", It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var settings = Settings();
         var metadata = new InlineObjectMetadataStorage(settings, Options.Create(new MetadataCacheSettings()),
-            bucketStorage.Object, data, new InMemoryLockManager(), Network(settings),
-            NullLogger<InlineObjectMetadataStorage>.Instance, sharedListingIndex: index);
+            bucketStorage.Object, data, TestCoordination.Shared(index), Network(settings),
+            NullLogger<InlineObjectMetadataStorage>.Instance);
 
         Assert.NotNull(await metadata.StoreMetadataAsync("bucket", "logs/object", "etag", 1));
         Assert.Equal([false, true], events);
@@ -104,10 +145,6 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
     {
         using var redis = await ConnectionMultiplexer.ConnectAsync(
             Environment.GetEnvironmentVariable("LAMINA_TEST_REDIS_CONNECTION_STRING")!);
-        var locks = new RedisLockManager(redis, Options.Create(new RedisSettings
-        {
-            KeyPrefix = $"lamina-test:{Guid.NewGuid():N}"
-        }), NullLogger<RedisLockManager>.Instance);
         var parent = Path.Combine(_root, "bucket", "logs", ".lamina-meta");
         var index = new TestSharedIndex
         {
@@ -117,6 +154,11 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
                 Directory.Delete(parent);
             }
         };
+        var driver = new RedisStorageCoordinationDriver(redis, Options.Create(new RedisSettings
+        {
+            KeyPrefix = $"lamina-test:{Guid.NewGuid():N}"
+        }), NullLoggerFactory.Instance, index);
+        var locks = new StorageCoordinator(() => driver, listingEnabled: true);
         var data = CreateObjectStorage(index);
         Directory.CreateDirectory(parent);
         await File.WriteAllTextAsync(Path.Combine(_root, "bucket", "logs", "object"), "");
@@ -125,7 +167,7 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
         var settings = Settings();
         var metadata = new InlineObjectMetadataStorage(settings, Options.Create(new MetadataCacheSettings()),
             bucketStorage.Object, data, locks, Network(settings),
-            NullLogger<InlineObjectMetadataStorage>.Instance, sharedListingIndex: index);
+            NullLogger<InlineObjectMetadataStorage>.Instance);
 
         await Assert.ThrowsAsync<DirectoryNotFoundException>(() => metadata.StoreMetadataAsync("bucket", "logs/object", "etag", 1));
         Assert.False(Directory.Exists(parent));
@@ -182,9 +224,9 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
         };
         var settings = Options.Create(new FilesystemStorageSettings { DataDirectory = _root, MetadataMode = MetadataStorageMode.Xattr });
         var buckets = new FilesystemBucketDataStorage(settings, Network(settings),
-            NullLogger<FilesystemBucketDataStorage>.Instance, sharedListingIndex: index);
+            NullLogger<FilesystemBucketDataStorage>.Instance, TestCoordination.Shared(index));
         var metadata = new XattrBucketMetadataStorage(settings, Network(settings), buckets,
-            NullLogger<XattrBucketMetadataStorage>.Instance, NullLoggerFactory.Instance, index);
+            NullLogger<XattrBucketMetadataStorage>.Instance, NullLoggerFactory.Instance, TestCoordination.Shared(index));
 
         Assert.True(await metadata.UpdateBucketLifecycleAsync("bucket", new LifecycleConfiguration()));
         Assert.Equal([false, true], events);
@@ -195,13 +237,86 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
     }
 
     [Fact]
+    public async Task InlineAliasedDeleteUsesOnlyOneVolumeFenceThroughCleanup()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        var target = Path.Combine(_root, "target");
+        var sidecarParent = Path.Combine(target, ".lamina-meta");
+        Directory.CreateDirectory(sidecarParent);
+        await File.WriteAllTextAsync(Path.Combine(sidecarParent, "object.json"), "{}");
+        var bucket = Path.Combine(_root, "bucket");
+        Directory.CreateDirectory(bucket);
+        Directory.CreateSymbolicLink(Path.Combine(bucket, "alias"), target);
+        var events = new List<(bool VolumeWide, bool ParentExists)>();
+        var index = new TestSharedIndex
+        {
+            OnBegin = (_, volume) => events.Add((volume, Directory.Exists(sidecarParent))),
+            OnEnd = (_, volume) => events.Add((volume, Directory.Exists(sidecarParent)))
+        };
+        var settings = Settings();
+        var metadata = new InlineObjectMetadataStorage(settings, Options.Create(new MetadataCacheSettings()),
+            Mock.Of<IBucketStorageFacade>(), Mock.Of<IObjectDataStorage>(), TestCoordination.Shared(index),
+            Network(settings), NullLogger<InlineObjectMetadataStorage>.Instance);
+
+        Assert.True(await metadata.DeleteMetadataAsync("bucket", "alias/object"));
+        Assert.Equal([(true, true), (true, false)], events);
+        Assert.Equal(0, index.Active);
+    }
+
+    [Fact]
+    public async Task XattrLifecycleWriteFollowsTheSidecarSymlinkInsideAVolumeFence()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS()) return;
+
+        var bucketPath = Path.Combine(_root, "bucket");
+        Directory.CreateDirectory(bucketPath);
+        var target = Path.Combine(_root, "other-file");
+        await File.WriteAllTextAsync(target, "before");
+        var sidecar = Path.Combine(bucketPath, ".lamina-bucket.json");
+        File.CreateSymbolicLink(sidecar, target);
+        var events = new List<(bool VolumeWide, bool TargetUnchanged)>();
+        var index = new TestSharedIndex
+        {
+            OnBegin = (_, volume) => events.Add((volume, File.ReadAllText(target) == "before")),
+            OnEnd = (_, volume) => events.Add((volume, File.ReadAllText(target) == "before"))
+        };
+        var settings = Options.Create(new FilesystemStorageSettings { DataDirectory = _root, MetadataMode = MetadataStorageMode.Xattr });
+        var buckets = new FilesystemBucketDataStorage(settings, Network(settings),
+            NullLogger<FilesystemBucketDataStorage>.Instance, TestCoordination.Shared(index));
+        var metadata = new XattrBucketMetadataStorage(settings, Network(settings), buckets,
+            NullLogger<XattrBucketMetadataStorage>.Instance, NullLoggerFactory.Instance, TestCoordination.Shared(index));
+
+        Assert.True(await metadata.UpdateBucketLifecycleAsync("bucket", new LifecycleConfiguration()));
+        Assert.Equal(target, new FileInfo(sidecar).LinkTarget);
+        Assert.Equal([(true, true), (true, false)], events);
+    }
+
+    [Fact]
+    public async Task DirectListingOfInternalDirectoryStillUsesTheLocalIndex()
+    {
+        await using var index = new FilesystemListingIndex(Options.Create(new FilesystemListingIndexSettings()));
+        var settings = Options.Create(new FilesystemStorageSettings { DataDirectory = _root, MetadataMode = MetadataStorageMode.Xattr });
+        var storage = new FilesystemObjectDataStorage(settings, Network(settings),
+            new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance,
+            TestCoordination.Local(index));
+        var hidden = Path.Combine(_root, ".lamina-meta", "_multipart_uploads");
+        Directory.CreateDirectory(hidden);
+        await File.WriteAllTextAsync(Path.Combine(hidden, "part"), "");
+
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        Assert.Equal("build", (await storage.ListDataCandidatesAsync(".lamina-meta", query)).Statistics.IndexOutcome);
+        Assert.Equal("hit", (await storage.ListDataCandidatesAsync(".lamina-meta", query)).Statistics.IndexOutcome);
+    }
+
+    [Fact]
     public async Task DirectListingOfInternalDirectoryDoesNotCacheMultipartNames()
     {
         var index = new TestSharedIndex();
         var settings = Options.Create(new FilesystemStorageSettings { DataDirectory = _root, MetadataMode = MetadataStorageMode.Xattr });
         var storage = new FilesystemObjectDataStorage(settings, Network(settings),
             new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance,
-            sharedListingIndex: index);
+            TestCoordination.Shared(index));
         var hidden = Path.Combine(_root, ".lamina-meta", "_multipart_uploads");
         Directory.CreateDirectory(hidden);
         await File.WriteAllTextAsync(Path.Combine(hidden, "part"), "");
@@ -234,7 +349,7 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
         var settings = Settings();
         return new FilesystemObjectDataStorage(settings, Network(settings),
             new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance,
-            sharedListingIndex: index);
+            TestCoordination.Shared(index));
     }
 
     private IOptions<FilesystemStorageSettings> Settings() =>
@@ -265,7 +380,7 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
         }
 
         public Task<ListingCandidates> GetAsync(string bucket, ListingQuery query, ListingQuery indexQuery,
-            FilesystemListingScan scan, FilesystemListingScan indexScan, CancellationToken cancellationToken)
+            IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, CancellationToken cancellationToken)
         {
             LastScope = (bucket, indexQuery.Prefix);
             return Task.FromResult(indexScan((_, _) => { }, null, cancellationToken).Page);

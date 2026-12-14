@@ -1,3 +1,4 @@
+using Lamina.Storage.Core.Coordination;
 using System.Text.Json;
 using Lamina.Core.Models;
 using Lamina.Storage.Core.Abstract;
@@ -5,7 +6,6 @@ using Lamina.Storage.Core.Configuration;
 using Lamina.Storage.Core.Diagnostics;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -15,12 +15,11 @@ namespace Lamina.Storage.Filesystem;
 public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadataStorage
 {
     private readonly string _dataDirectory;
-    private readonly FilesystemScanCoordinator _scanCoordinator;
     private readonly string? _metadataDirectory;
     private readonly MetadataStorageMode _metadataMode;
     private readonly string _inlineMetadataDirectoryName;
     private readonly NetworkFileSystemHelper _networkHelper;
-    private readonly IFileSystemLockManager _lockManager;
+    private readonly IStorageCoordinator _coordinator;
     private readonly IMemoryCache? _cache;
     private readonly MetadataCacheSettings _cacheSettings;
     private readonly ILogger<FilesystemMultipartUploadMetadataStorage> _logger;
@@ -29,10 +28,9 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
         IOptions<FilesystemStorageSettings> settingsOptions,
         IOptions<MetadataCacheSettings> cacheSettingsOptions,
         NetworkFileSystemHelper networkHelper,
-        IFileSystemLockManager lockManager,
+        IStorageCoordinator coordinator,
         ILogger<FilesystemMultipartUploadMetadataStorage> logger,
-        IMemoryCache? cache = null,
-        FilesystemScanCoordinator? scanCoordinator = null)
+        IMemoryCache? cache = null)
     {
         var settings = settingsOptions.Value;
         _dataDirectory = settings.DataDirectory;
@@ -40,11 +38,10 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
         _metadataDirectory = settings.MetadataDirectory;
         _inlineMetadataDirectoryName = settings.InlineMetadataDirectoryName;
         _networkHelper = networkHelper;
-        _lockManager = lockManager;
+        _coordinator = coordinator;
         _cacheSettings = cacheSettingsOptions.Value;
         _cache = _cacheSettings.Enabled ? cache : null;
         _logger = logger;
-        _scanCoordinator = scanCoordinator ?? FilesystemScanCoordinator.Shared;
 
         _networkHelper.EnsureDirectoryExists(_dataDirectory);
 
@@ -78,7 +75,7 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
 
         var json = JsonSerializer.Serialize(upload, new JsonSerializerOptions { WriteIndented = true });
 
-        await _lockManager.WriteFileAsync(uploadMetadataPath, json, cancellationToken);
+        await _coordinator.WriteFileAsync(uploadMetadataPath, json, cancellationToken);
 
         // Cache the result
         await CacheUploadAsync(upload, cancellationToken);
@@ -130,7 +127,7 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
             return null;
         }
 
-        var upload = await _lockManager.ReadFileAsync(uploadMetadataPath, async content =>
+        var upload = await _coordinator.ReadFileAsync(uploadMetadataPath, async content =>
         {
             return await Task.FromResult(JsonSerializer.Deserialize<MultipartUpload>(content));
         }, cancellationToken);
@@ -152,7 +149,7 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
         InvalidateCache(uploadId);
 
         var uploadMetadataPath = GetUploadMetadataPath(uploadId);
-        return _lockManager.DeleteFile(uploadMetadataPath, cancellationToken);
+        return _coordinator.DeleteFileAsync(uploadMetadataPath, cancellationToken);
     }
 
     public async IAsyncEnumerable<string> EnumerateUploadKeysAsync(string bucketName,
@@ -164,7 +161,7 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
             try
             {
                 var path = Path.Combine(directory, "upload.metadata.json");
-                upload = await _lockManager.ReadFileAsync(path,
+                upload = await _coordinator.ReadFileAsync(path,
                     content => Task.FromResult(JsonSerializer.Deserialize<UploadKeyMetadata>(content)), cancellationToken);
             }
             catch (FileNotFoundException)
@@ -210,7 +207,7 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
             {
                 // Listing only needs a detached payload, not a content+mtime snapshot for caching.
                 // Keep generic ReadFileAsync callbacks protected; cache callers rely on that contract.
-                var content = await _lockManager.ReadFileAsync(uploadMetadataPath, Task.FromResult, cancellationToken);
+                var content = await _coordinator.ReadFileAsync(uploadMetadataPath, Task.FromResult, cancellationToken);
                 var upload = content == null ? null : JsonSerializer.Deserialize<MultipartUpload>(content);
 
                 if (upload != null && (bucketName == null || upload.BucketName == bucketName))
@@ -233,7 +230,7 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
             ? Path.Combine(_metadataDirectory!, "_multipart_uploads")
             : Path.Combine(_dataDirectory, _inlineMetadataDirectoryName, "_multipart_uploads");
         IEnumerator<string> iterator;
-        using (var admission = await _scanCoordinator.AcquireAsync(cancellationToken, background))
+        using (var admission = await _coordinator.AcquireScanAsync(cancellationToken, background))
         {
             try { iterator = Directory.EnumerateDirectories(root).GetEnumerator(); }
             catch (DirectoryNotFoundException) { yield break; }
@@ -243,7 +240,7 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
             while (true)
             {
                 string directory;
-                using (var admission = await _scanCoordinator.AcquireAsync(cancellationToken, background))
+                using (var admission = await _coordinator.AcquireScanAsync(cancellationToken, background))
                 {
                     try
                     {
@@ -265,7 +262,7 @@ public class FilesystemMultipartUploadMetadataStorage : IMultipartUploadMetadata
 
         var uploadMetadataPath = GetUploadMetadataPath(uploadId);
         var json = JsonSerializer.Serialize(upload, new JsonSerializerOptions { WriteIndented = true });
-        await _lockManager.WriteFileAsync(uploadMetadataPath, json, cancellationToken);
+        await _coordinator.WriteFileAsync(uploadMetadataPath, json, cancellationToken);
 
         // Cache the updated result
         await CacheUploadAsync(upload, cancellationToken);

@@ -42,7 +42,7 @@ public class ObjectStorageFacadeBatchMetadataTests
         _mockBucketStorage.Object,
         _mockMultipartStorage.Object,
         NullLogger<ObjectStorageFacade>.Instance,
-        _mockContentTypeDetector.Object);
+        _mockContentTypeDetector.Object, TestStorageCoordinator.Create());
 
     [Fact]
     public async Task ListObjects_WhenMetadataStorageImplementsBatch_UsesBatchPath()

@@ -1,3 +1,4 @@
+using Lamina.Storage.Filesystem.Coordination;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
@@ -12,7 +13,7 @@ using StackExchange.Redis;
 namespace Lamina.Storage.Filesystem;
 
 /// <summary>Disposable, versioned Redis pages. No remote index is copied into a replica's steady-state RAM.</summary>
-public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
+internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
 {
     private const int LeaseMilliseconds = 120_000;
     private const int UncacheableMilliseconds = 5_000;
@@ -102,14 +103,14 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
         catch (Exception ex) when (IsRedisFailure(ex))
         {
             _logger.LogWarning(ex, "Could not confirm the Redis LIST mutation marker {MutationId}", id);
-            FilesystemListingIndex.RecordUnconfirmedMutation("begin");
+            ListingMetrics.RecordUnconfirmedMutation("begin");
         }
         cancellationToken.ThrowIfCancellationRequested();
         throw new StorageOverloadedException("Shared LIST coordination is unavailable.");
     }
 
     public async Task<ListingCandidates> GetAsync(string bucket, ListingQuery query, ListingQuery indexQuery,
-        FilesystemListingScan scan, FilesystemListingScan indexScan, CancellationToken cancellationToken)
+        IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (query.CandidateLimit == 0) return WithOutcome(new ListingCandidates([], new()), "fallback_disabled");
@@ -154,7 +155,7 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
                         if (waiting)
                         {
                             _waitingBuilds.Release();
-                            FilesystemListingIndex.RecordSharedWaiter(-1);
+                            ListingMetrics.RecordSharedWaiter(-1);
                             waiting = false;
                         }
                         return await StartBuildAsync(scope, owner, id, buildDeadline, scan, indexScan, ownedAdmission, cancellationToken);
@@ -168,7 +169,7 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
                         {
                             for (var i = 0; i < entries.Length; i++)
                                 entries[i] = RedisListingEncoding.Decode(((byte[]?)rows[i])!, query.Order);
-                            FilesystemListingIndex.RecordIndexHit();
+                            ListingMetrics.RecordIndexHit();
                             return new ListingCandidates(entries, new ListingStatistics { IndexOutcome = "hit", PeakCandidates = entries.Length });
                         }
                         catch (Exception ex) when (ex is FormatException or DecoderFallbackException)
@@ -193,11 +194,11 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
                 {
                     if (!_waitingBuilds.Wait(0))
                     {
-                        FilesystemListingIndex.RecordSharedWaitRejected();
+                        ListingMetrics.RecordSharedWaitRejected();
                         throw new StorageOverloadedException("Shared LIST build wait queue is full.");
                     }
                     waiting = true;
-                    FilesystemListingIndex.RecordSharedWaiter(1);
+                    ListingMetrics.RecordSharedWaiter(1);
                 }
                 // Polling is deliberately bounded and cancellable. Redis Pub/Sub
                 // alone cannot be used for correctness because notifications can be lost.
@@ -212,7 +213,7 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
             if (waiting)
             {
                 _waitingBuilds.Release();
-                FilesystemListingIndex.RecordSharedWaiter(-1);
+                ListingMetrics.RecordSharedWaiter(-1);
             }
         }
     }
@@ -247,7 +248,7 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
     }
 
     private async Task<ListingCandidates> StartBuildAsync(IndexScope scope, RedisValue[] owner, string id, RedisValue buildDeadline,
-        FilesystemListingScan scan, FilesystemListingScan indexScan, IDisposable admission, CancellationToken requestToken)
+        IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, IDisposable admission, CancellationToken requestToken)
     {
         var workCancellation = new CancellationTokenSource();
         var registration = requestToken.Register(() =>
@@ -279,7 +280,7 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
     }
 
     private async Task<ListingCandidates> BuildAsync(IndexScope scope, RedisValue[] owner, string id, RedisValue buildDeadline,
-        FilesystemListingScan scan, FilesystemListingScan indexScan, IDisposable admission, CancellationToken cancellationToken)
+        IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, IDisposable admission, CancellationToken cancellationToken)
     {
         RedisKey[] keys = [.. scope.Keys, scope.PayloadPrefix + id, scope.UncacheableKey];
         var members = new List<RedisValue>();
@@ -326,7 +327,7 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
                 await MarkUncacheableAsync(keys, owner, "budget_exhausted");
                 return Fallback(fallback, "budget_exhausted");
             }
-            FilesystemListingIndex.RecordIndexBuild();
+            ListingMetrics.RecordIndexBuild();
             var started = Stopwatch.GetTimestamp();
             (ListingCandidates page, bool symlinks) result;
             try
@@ -461,7 +462,7 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
         }
     }
 
-    private async Task<ListingCandidates> ScanAsync(FilesystemListingScan scan, string reason, CancellationToken cancellationToken)
+    private async Task<ListingCandidates> ScanAsync(IndexedFilesystemScan scan, string reason, CancellationToken cancellationToken)
     {
         using var admission = await _scans.AcquireAsync(cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
@@ -524,7 +525,7 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
 
     private static ListingCandidates Fallback(ListingCandidates page, string reason)
     {
-        FilesystemListingIndex.RecordIndexFallback(reason);
+        ListingMetrics.RecordIndexFallback(reason);
         return WithOutcome(page, "fallback_" + reason);
     }
 
@@ -553,7 +554,7 @@ public sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
             catch (Exception ex) when (IsRedisFailure(ex))
             {
                 index._logger.LogWarning(ex, "Could not confirm the final Redis LIST invalidation for mutation {MutationId}; no filesystem rollback was attempted", id);
-                FilesystemListingIndex.RecordUnconfirmedMutation("end");
+                ListingMetrics.RecordUnconfirmedMutation("end");
             }
         }
     }

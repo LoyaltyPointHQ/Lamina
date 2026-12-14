@@ -41,7 +41,7 @@ public class XattrOrderingTests
             _bucketStorageMock.Object,
             _multipartStorageMock.Object,
             Mock.Of<ILogger<ObjectStorageFacade>>(),
-            new FileExtensionContentTypeDetector());
+            new FileExtensionContentTypeDetector(), TestStorageCoordinator.Create());
     }
 
     private PreparedData MakePreparedData(string bucket, string key) => new PreparedData

@@ -131,7 +131,7 @@ public class ObjectIntegrityRefreshTests
                 return StorageResult<UploadPart>.Error("NoSuchUpload", "Upload is gone");
             });
         var facade = new ObjectStorageFacade(data.Object, metadata.Object, Mock.Of<IBucketStorageFacade>(),
-            multipart.Object, NullLogger<ObjectStorageFacade>.Instance, Mock.Of<IContentTypeDetector>());
+            multipart.Object, NullLogger<ObjectStorageFacade>.Instance, Mock.Of<IContentTypeDetector>(), TestStorageCoordinator.Create());
         var copy = facade.CopyObjectPartAsync("b", "source", "b", "dest", "upload", 1, cancellationToken: cancellation.Token);
         try
         {
@@ -147,5 +147,5 @@ public class ObjectIntegrityRefreshTests
 
     private static ObjectStorageFacade CreateFacade(IObjectDataStorage data, IObjectMetadataStorage metadata) => new(
         data, metadata, Mock.Of<IBucketStorageFacade>(), Mock.Of<IMultipartUploadStorageFacade>(),
-        NullLogger<ObjectStorageFacade>.Instance, Mock.Of<IContentTypeDetector>());
+        NullLogger<ObjectStorageFacade>.Instance, Mock.Of<IContentTypeDetector>(), TestStorageCoordinator.Create());
 }

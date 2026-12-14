@@ -26,7 +26,7 @@ public sealed class StorageMetricsTests : IDisposable
         var network = new NetworkFileSystemHelper(settings, NullLogger<NetworkFileSystemHelper>.Instance);
         var parts = new FilesystemMultipartUploadDataStorage(settings, network, NullLogger<FilesystemMultipartUploadDataStorage>.Instance);
         var objects = new FilesystemObjectDataStorage(settings, network, new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance),
-            NullLogger<FilesystemObjectDataStorage>.Instance);
+            NullLogger<FilesystemObjectDataStorage>.Instance, TestCoordination.Local());
         const string upload = "upload-id";
         var sizes = new[] { 7777, 3009 };
         var completed = new List<Lamina.Core.Models.CompletedPart>();
@@ -74,7 +74,7 @@ public sealed class StorageMetricsTests : IDisposable
         var settings = Options.Create(new FilesystemStorageSettings { DataDirectory = _root });
         var objects = new FilesystemObjectDataStorage(settings,
             new NetworkFileSystemHelper(settings, NullLogger<NetworkFileSystemHelper>.Instance),
-            new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance);
+            new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance, TestCoordination.Local());
 
         await using (var staged = await objects.BeginWriteAsync("bucket", "object"))
         {
@@ -99,10 +99,10 @@ public sealed class StorageMetricsTests : IDisposable
     public async Task CancelledLockWaitReturnsGaugeToZero()
     {
         using var measurements = new MeasurementLog();
-        var locks = new InMemoryObjectPublicationLock();
-        await using var held = await locks.AcquireAsync("bucket", "private-key");
+        var locks = TestCoordination.Local();
+        await using var held = await locks.AcquireObjectPublicationAsync("bucket", "private-key");
         using var cancellation = new CancellationTokenSource();
-        var pending = locks.AcquireAsync("bucket", "private-key", cancellation.Token).AsTask();
+        var pending = locks.AcquireObjectPublicationAsync("bucket", "private-key", cancellation.Token).AsTask();
         Assert.Equal(1L, measurements.Sum("storage.lock.waiting", "kind", "publication"));
         await cancellation.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);

@@ -2,7 +2,8 @@ using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Configuration;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
+using Lamina.Storage.Filesystem.Coordination;
+using Lamina.Storage.Core.Coordination;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
@@ -17,7 +18,7 @@ public sealed class MetadataEnumerationTests : IDisposable
     {
         var options = Options.Create(new FilesystemStorageSettings { DataDirectory = _root, InlineMetadataDirectoryName = metadataName });
         return new(options, Options.Create(new MetadataCacheSettings { Enabled = false }),
-            Mock.Of<IBucketStorageFacade>(), Mock.Of<IObjectDataStorage>(), Mock.Of<IFileSystemLockManager>(),
+            Mock.Of<IBucketStorageFacade>(), Mock.Of<IObjectDataStorage>(), Mock.Of<IStorageCoordinator>(),
             new NetworkFileSystemHelper(options, NullLogger<NetworkFileSystemHelper>.Instance),
             NullLogger<InlineObjectMetadataStorage>.Instance);
     }
@@ -63,7 +64,7 @@ public sealed class MetadataEnumerationTests : IDisposable
         var options = Options.Create(new FilesystemStorageSettings { MetadataDirectory = _root });
         var storage = new SeparateDirectoryObjectMetadataStorage(options,
             Options.Create(new MetadataCacheSettings { Enabled = false }),
-            Mock.Of<IBucketStorageFacade>(), Mock.Of<IObjectDataStorage>(), Mock.Of<IFileSystemLockManager>(),
+            Mock.Of<IBucketStorageFacade>(), Mock.Of<IObjectDataStorage>(), Mock.Of<IStorageCoordinator>(),
             new NetworkFileSystemHelper(options, NullLogger<NetworkFileSystemHelper>.Instance),
             NullLogger<SeparateDirectoryObjectMetadataStorage>.Instance);
         Seed("bucket/one/object.json");

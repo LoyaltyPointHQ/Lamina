@@ -1,0 +1,94 @@
+using Lamina.Core.Models;
+using Lamina.Storage.Core.Coordination;
+using Lamina.Storage.Core.Listing;
+using Microsoft.Extensions.Logging;
+
+namespace Lamina.Storage.Filesystem.Coordination;
+
+internal sealed class LocalListingStrategy(FilesystemListingIndex index, ILogger? logger) : IFilesystemListingStrategy
+{
+    public bool RequiresMutationFence => false;
+
+    public Task<ListingCandidates> ListAsync(string bucket, string bucketPath, ListingQuery query,
+        FilesystemListingScan scan, Func<ListingEntry, bool> exists, CancellationToken cancellationToken)
+    {
+        var scope = ListingScope.Create(query, exactDirectoryPrefix: false);
+        return index.GetAsync(bucketPath, query, (observer, abandon, token) => scan(query, observer, abandon, token),
+            exists, cancellationToken, scope,
+            scope.Prefix == query.Prefix ? null : (observer, abandon, token) => scan(scope, observer, abandon, token));
+    }
+
+    public ValueTask<IFilesystemMutationScope> BeginMutationAsync(FilesystemMutation mutation, CancellationToken cancellationToken) =>
+        ValueTask.FromResult<IFilesystemMutationScope>(new LocalMutation(index, mutation, logger));
+
+    private sealed class LocalMutation(FilesystemListingIndex index, FilesystemMutation mutation, ILogger? logger) : IFilesystemMutationScope
+    {
+        private bool _changed;
+
+        public void MarkChanged() => _changed = true;
+
+        public ValueTask DisposeAsync()
+        {
+            if (!_changed) return ValueTask.CompletedTask;
+            _changed = false;
+            if (mutation.InvalidateAllLocal)
+                index.InvalidateAll(ListingIndexRemovalReason.DirectoryAlias);
+            else
+                switch (mutation.Kind)
+                {
+                    case FilesystemMutationKind.Object:
+                        try { index.Changed(mutation.BucketPath, mutation.Key!); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
+                        {
+                            // Publication already happened; Changed discards the failed cache scope.
+                            logger?.LogWarning(ex, "Listing index probe failed after changing {Bucket}/{Key}", mutation.Bucket, mutation.Key);
+                        }
+                        break;
+                    case FilesystemMutationKind.HiddenObject:
+                        index.InvalidateBucket(mutation.BucketPath, ListingIndexRemovalReason.HiddenKey);
+                        break;
+                    case FilesystemMutationKind.BucketCreated:
+                        index.InvalidateBucket(mutation.BucketPath, ListingIndexRemovalReason.BucketCreated);
+                        break;
+                    case FilesystemMutationKind.BucketDeleted:
+                        index.InvalidateBucket(mutation.BucketPath, ListingIndexRemovalReason.BucketDeleted);
+                        break;
+                }
+            return ValueTask.CompletedTask;
+        }
+    }
+}
+
+internal sealed class SharedListingStrategy(ISharedFilesystemListingIndex index) : IFilesystemListingStrategy
+{
+    public bool RequiresMutationFence => true;
+
+    public Task<ListingCandidates> ListAsync(string bucket, string bucketPath, ListingQuery query,
+        FilesystemListingScan scan, Func<ListingEntry, bool> exists, CancellationToken cancellationToken)
+    {
+        var scope = ListingScope.Create(query, exactDirectoryPrefix: true);
+        return index.GetAsync(bucket, query, scope, (observer, abandon, token) => scan(query, observer, abandon, token),
+            (observer, abandon, token) => scan(scope, observer, abandon, token), cancellationToken);
+    }
+
+    public async ValueTask<IFilesystemMutationScope> BeginMutationAsync(FilesystemMutation mutation, CancellationToken cancellationToken) =>
+        new SharedMutation(await index.BeginMutationAsync(mutation.Bucket, mutation.VolumeWide, cancellationToken));
+
+    private sealed class SharedMutation(IAsyncDisposable lease) : IFilesystemMutationScope
+    {
+        public void MarkChanged() { }
+        public ValueTask DisposeAsync() => lease.DisposeAsync();
+    }
+}
+
+internal static class ListingScope
+{
+    internal static ListingQuery Create(ListingQuery query, bool exactDirectoryPrefix)
+    {
+        var directory = query.Order == ListingOrder.DirectoryHashV1;
+        var prefix = query.Delimiter is null or "/" && !(directory && exactDirectoryPrefix)
+            ? query.Prefix[..(query.Prefix.LastIndexOf('/') + 1)]
+            : query.Prefix;
+        return new ListingQuery(directory ? BucketType.Directory : BucketType.GeneralPurpose, prefix, query.Delimiter);
+    }
+}

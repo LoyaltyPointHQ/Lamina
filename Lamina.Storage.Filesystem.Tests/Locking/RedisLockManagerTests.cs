@@ -1,6 +1,7 @@
 using Lamina.Storage.Core;
 using Lamina.Storage.Core.Configuration;
-using Lamina.Storage.Filesystem.Locking;
+using Lamina.Storage.Filesystem.Coordination;
+using Lamina.Storage.Core.Coordination;
 using Medallion.Threading.Redis;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -35,7 +36,7 @@ public sealed class RedisLockManagerTests : IDisposable
     private ConnectionMultiplexer Redis => _redis ??= ConnectionMultiplexer.Connect(
         Environment.GetEnvironmentVariable("LAMINA_TEST_REDIS_CONNECTION_STRING")
         ?? throw new InvalidOperationException("An isolated test Redis must be explicitly configured."));
-    private RedisLockManager Manager => new(Redis, Options.Create(_settings), NullLogger<RedisLockManager>.Instance);
+    private StorageCoordinator Manager => TestCoordination.Redis(Redis, Options.Create(_settings));
     private RedisDistributedReaderWriterLock RawLock => new(
         $"{_settings.KeyPrefix}:lamina:lock:{Path.GetFullPath(FilePath).ToLowerInvariant()}", Redis.GetDatabase(_settings.Database));
 
@@ -49,8 +50,8 @@ public sealed class RedisLockManagerTests : IDisposable
         Assert.False(await manager.UpdateFileAsync(FilePath, _ => Task.FromResult<string?>(null)));
         Assert.True(await manager.UpdateFileAsync(FilePath, c => Task.FromResult<string?>(c + " after")));
         Assert.Equal("before after", await manager.ReadFileAsync(FilePath, Task.FromResult));
-        Assert.True(await manager.DeleteFile(FilePath));
-        Assert.False(await manager.DeleteFile(FilePath));
+        Assert.True(await manager.DeleteFileAsync(FilePath));
+        Assert.False(await manager.DeleteFileAsync(FilePath));
     }
 
     [Fact]
@@ -71,7 +72,7 @@ public sealed class RedisLockManagerTests : IDisposable
         };
         options.EndPoints.Add((IPEndPoint)listener.LocalEndpoint);
         using var redis = await ConnectionMultiplexer.ConnectAsync(options);
-        var manager = new RedisLockManager(redis, Options.Create(_settings), NullLogger<RedisLockManager>.Instance);
+        var manager = TestCoordination.Redis(redis, Options.Create(_settings));
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3));
 
         var failure = await Record.ExceptionAsync(() =>
@@ -91,7 +92,7 @@ public sealed class RedisLockManagerTests : IDisposable
             () => manager.WriteFileAsync(FilePath, "competing"),
             () => manager.ReadFileAsync(FilePath, Task.FromResult),
             () => manager.UpdateFileAsync(FilePath, _ => Task.FromResult<string?>("competing")),
-            () => manager.DeleteFile(FilePath)
+            () => manager.DeleteFileAsync(FilePath)
         ];
         foreach (var operation in operations)
         {

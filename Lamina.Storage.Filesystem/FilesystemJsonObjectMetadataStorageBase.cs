@@ -1,3 +1,4 @@
+using Lamina.Storage.Core.Coordination;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Lamina.Core.Models;
@@ -6,7 +7,6 @@ using Lamina.Storage.Core.Configuration;
 using Lamina.Storage.Core.Diagnostics;
 using Lamina.Storage.Core.Integrity;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 
@@ -23,34 +23,28 @@ public abstract class FilesystemJsonObjectMetadataStorageBase : IObjectMetadataS
 {
     protected readonly IBucketStorageFacade _bucketStorage;
     protected readonly IObjectDataStorage _dataStorage;
-    protected readonly IFileSystemLockManager _lockManager;
+    protected readonly IStorageCoordinator _coordinator;
     protected readonly NetworkFileSystemHelper _networkHelper;
     protected readonly IMemoryCache? _cache;
     protected readonly MetadataCacheSettings _cacheSettings;
     protected readonly ILogger _logger;
-    private readonly FilesystemListingReadLimiter _listingReads;
-    private readonly ISharedFilesystemListingIndex? _sharedListingIndex;
 
     protected FilesystemJsonObjectMetadataStorageBase(
         IBucketStorageFacade bucketStorage,
         IObjectDataStorage dataStorage,
-        IFileSystemLockManager lockManager,
+        IStorageCoordinator coordinator,
         NetworkFileSystemHelper networkHelper,
         MetadataCacheSettings cacheSettings,
         ILogger logger,
-        IMemoryCache? cache,
-        FilesystemListingReadLimiter? listingReads = null,
-        ISharedFilesystemListingIndex? sharedListingIndex = null)
+        IMemoryCache? cache)
     {
         _bucketStorage = bucketStorage;
         _dataStorage = dataStorage;
-        _lockManager = lockManager;
+        _coordinator = coordinator;
         _networkHelper = networkHelper;
         _cacheSettings = cacheSettings;
         _cache = cacheSettings.Enabled ? cache : null;
         _logger = logger;
-        _listingReads = listingReads ?? FilesystemListingReadLimiter.Shared;
-        _sharedListingIndex = sharedListingIndex;
     }
 
     // ----- abstract members: each mode decides its own physical layout -----
@@ -100,9 +94,6 @@ public abstract class FilesystemJsonObjectMetadataStorageBase : IObjectMetadataS
 
         var metadataPath = GetMetadataPath(bucketName, key);
         var metadataDir = Path.GetDirectoryName(metadataPath)!;
-        if (_sharedListingIndex == null)
-            await _networkHelper.EnsureDirectoryExistsAsync(metadataDir, $"StoreMetadata-{bucketName}/{key}", cancellationToken);
-
         // Prefer an explicit LastModified (supplied by multipart Complete before the data is
         // committed) over a lookup on the data backend (which may not see the object yet).
         DateTime resolvedLastModified;
@@ -153,20 +144,14 @@ public abstract class FilesystemJsonObjectMetadataStorageBase : IObjectMetadataS
 
         var json = JsonSerializer.Serialize(metadata, new JsonSerializerOptions { WriteIndented = true });
 
-        var existingDirectoryLock = GetExistingDirectoryLock(metadataPath);
-        // Take a volume-wide fence if the lock manager could create a visible
-        // ancestor and change a dangling symlink's type in another bucket.
-        await using (await BeginListingMutationAsync(bucketName, metadataPath, cancellationToken,
-            volumeWide: existingDirectoryLock == null))
+        await using (var mutation = await BeginListingMutationAsync(bucketName, metadataPath, cancellationToken, FilesystemMutationIntent.WriteMayCreateParent))
         {
-            if (existingDirectoryLock != null)
-                await existingDirectoryLock.WriteFileInExistingDirectoryAsync(metadataPath, json, cancellationToken);
-            else
-            {
-                if (_sharedListingIndex != null)
-                    await _networkHelper.EnsureDirectoryExistsAsync(metadataDir, $"StoreMetadata-{bucketName}/{key}", cancellationToken);
-                await _lockManager.WriteFileAsync(metadataPath, json, cancellationToken);
-            }
+            if (mutation?.ShouldRun == false) return null;
+            var canCreateParent = mutation?.CanCreateParent != false;
+            if (canCreateParent)
+                await _networkHelper.EnsureDirectoryExistsAsync(metadataDir, $"StoreMetadata-{bucketName}/{key}", cancellationToken, mutation == null ? null : mutation.MarkChanged);
+            await _coordinator.WriteFileAsync(metadataPath, json, cancellationToken, createDirectory: canCreateParent);
+            mutation?.MarkChanged();
         }
 
         var s3Object = new S3Object
@@ -216,7 +201,7 @@ public abstract class FilesystemJsonObjectMetadataStorageBase : IObjectMetadataS
         }
         StorageMetrics.CountCache(_cache == null ? "disabled" : cached == null ? "miss" : "stale");
         DateTime metadataFileLastModified = default;
-        var metadata = await _lockManager.ReadFileAsync(path, content =>
+        var metadata = await _coordinator.ReadFileAsync(path, content =>
         {
             // The payload and its version must be observed under the same reader lock.
             metadataFileLastModified = File.GetLastWriteTimeUtc(path);
@@ -246,7 +231,7 @@ public abstract class FilesystemJsonObjectMetadataStorageBase : IObjectMetadataS
 
     public Task<Dictionary<string, ObjectMetadataSnapshot?>> GetMetadataBatchAsync(string bucketName,
         IEnumerable<string> keys, CancellationToken cancellationToken = default) =>
-        _listingReads.ReadBatchAsync(keys, (key, ct) => GetMetadataAsync(bucketName, key, ct), cancellationToken);
+        _coordinator.ReadBatchAsync(keys, (key, ct) => GetMetadataAsync(bucketName, key, ct), cancellationToken);
 
     public async Task<IntegrityWriteResult> TryWriteIntegrityAsync(ObjectIntegrityWrite write, CancellationToken cancellationToken = default)
     {
@@ -303,11 +288,10 @@ public abstract class FilesystemJsonObjectMetadataStorageBase : IObjectMetadataS
         var metadataPath = GetMetadataPath(bucketName, key);
         // A linked inline parent can expose even the sidecar itself in another
         // location. Protect the file deletion too in that case.
-        await using var aliasMutation = _sharedListingIndex != null
-            && FilesystemStorageHelper.HasDirectoryAlias(Path.GetDirectoryName(metadataPath)!)
-            ? await _sharedListingIndex.BeginMutationAsync(bucketName, volumeWide: true, cancellationToken)
-            : null;
-        var result = await _lockManager.DeleteFile(metadataPath, cancellationToken);
+        await using var aliasMutation = await BeginListingMutationAsync(bucketName, metadataPath, cancellationToken, FilesystemMutationIntent.DeleteAlias);
+        if (aliasMutation?.ShouldRun == false) return false;
+        var result = await _coordinator.DeleteFileAsync(metadataPath, cancellationToken);
+        if (result) aliasMutation?.MarkChanged();
 
         try
         {
@@ -318,14 +302,16 @@ public abstract class FilesystemJsonObjectMetadataStorageBase : IObjectMetadataS
             if (!string.IsNullOrEmpty(directory) &&
                 directory.StartsWith(rootDir) &&
                 directory != rootDir &&
-                directory != bucketDirectory &&
-                (_sharedListingIndex == null || Directory.Exists(directory)))
+                directory != bucketDirectory)
             {
                 // Removing empty inline sidecar directories can prune visible ancestors.
-                await using var mutation = aliasMutation == null
-                    ? await BeginListingMutationAsync(bucketName, metadataPath, cancellationToken)
+                await using var mutation = aliasMutation?.CoversCleanup != true
+                    ? await BeginListingMutationAsync(bucketName, metadataPath, cancellationToken, FilesystemMutationIntent.PruneExistingDirectory)
                     : null;
-                await _networkHelper.DeleteDirectoryIfEmptyAsync(directory, bucketDirectory, cancellationToken);
+                var activeMutation = mutation ?? aliasMutation;
+                if (activeMutation?.ShouldRun != false)
+                    await _networkHelper.DeleteDirectoryIfEmptyAsync(directory, bucketDirectory, cancellationToken,
+                        activeMutation is null ? null : activeMutation.MarkChanged);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
@@ -377,7 +363,7 @@ public abstract class FilesystemJsonObjectMetadataStorageBase : IObjectMetadataS
             return null;
         }
 
-        var metadata = await _lockManager.ReadFileAsync(metadataPath, content =>
+        var metadata = await _coordinator.ReadFileAsync(metadataPath, content =>
             Task.FromResult(JsonSerializer.Deserialize<S3ObjectMetadata>(content)), cancellationToken);
 
         if (metadata == null)
@@ -432,28 +418,24 @@ public abstract class FilesystemJsonObjectMetadataStorageBase : IObjectMetadataS
         return SetObjectTagsAsync(bucketName, key, new Dictionary<string, string>(), cancellationToken);
     }
 
-    // ----- helpers -----
+    protected virtual bool NamesCanAffectDataListing => false;
 
-    private RedisLockManager? GetExistingDirectoryLock(string path) =>
-        _sharedListingIndex != null && _lockManager is RedisLockManager redis && Directory.Exists(Path.GetDirectoryName(path))
-            ? redis : null;
+    // ----- helpers -----
 
     private async Task<bool> UpdateMetadataFileAsync(string bucket, string path, Func<string?, Task<string?>> transform, CancellationToken token)
     {
-        var existingDirectoryLock = GetExistingDirectoryLock(path);
-        await using var mutation = await BeginListingMutationAsync(bucket, path, token, volumeWide: existingDirectoryLock == null);
-        return existingDirectoryLock != null
-            ? await existingDirectoryLock.UpdateFileInExistingDirectoryAsync(path, transform, token)
-            : await _lockManager.UpdateFileAsync(path, transform, token);
+        await using var mutation = await BeginListingMutationAsync(bucket, path, token, FilesystemMutationIntent.WriteMayCreateParent);
+        if (mutation?.ShouldRun == false) return false;
+        var changed = await _coordinator.UpdateFileAsync(path, transform, token, createDirectory: mutation?.CanCreateParent != false);
+        if (changed) mutation?.MarkChanged();
+        return changed;
     }
 
-    private async ValueTask<IAsyncDisposable?> BeginListingMutationAsync(
-        string bucket, string path, CancellationToken token, bool volumeWide = false) =>
-        _sharedListingIndex == null
-            ? null
-            : await _sharedListingIndex.BeginMutationAsync(bucket,
-                volumeWide || FilesystemStorageHelper.HasDirectoryAlias(Path.GetDirectoryName(path)!)
-                || FilesystemStorageHelper.IsOutsideBucket(GetBucketDirectory(bucket), path), token);
+    private async ValueTask<IFilesystemMutationScope?> BeginListingMutationAsync(
+        string bucket, string path, CancellationToken token, FilesystemMutationIntent intent) =>
+        NamesCanAffectDataListing
+            ? await _coordinator.BeginMutationAsync(new(bucket, GetBucketDirectory(bucket), Kind: FilesystemMutationKind.Other, Path: path), token, intent)
+            : null;
 
     private void CacheObjectInfo(string bucketName, string key, S3ObjectInfo objectInfo, DateTime metadataFileLastModified)
     {

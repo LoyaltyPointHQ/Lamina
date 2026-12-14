@@ -24,11 +24,6 @@ public interface IConditionalObjectIntegrityStorage
     Task<IntegrityWriteResult> TryWriteIntegrityAsync(ObjectIntegrityWrite write, CancellationToken cancellationToken = default);
 }
 
-public interface IObjectPublicationLock
-{
-    ValueTask<IAsyncDisposable> AcquireAsync(string bucketName, string key, CancellationToken cancellationToken = default);
-}
-
 public sealed class IntegrityPersistenceSettings
 {
     public bool Enabled { get; set; }

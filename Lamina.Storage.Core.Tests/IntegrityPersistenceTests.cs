@@ -11,6 +11,33 @@ public class IntegrityPersistenceTests
     private static ObjectIntegrityWrite Job() => new("bucket", "key", 3, DateTime.UnixEpoch, null, "etag", new Dictionary<string, string>(), "text/plain");
 
     [Fact]
+    public async Task DeleteReleasesPublicationScopeWhenStorageThrows()
+    {
+        var locks = new TrackingLock();
+        using var cancellation = new CancellationTokenSource();
+        var data = new Mock<IObjectDataStorage>();
+        var metadata = new Mock<IObjectMetadataStorage>();
+        var error = new IOException("Unable to delete data.");
+        data.Setup(x => x.DeleteDataAsync("bucket", "key", cancellation.Token)).Returns(() =>
+        {
+            Assert.True(locks.Held);
+            return Task.FromException<bool>(error);
+        });
+        var coordinator = TestStorageCoordinator.Create((bucket, key, token) =>
+        {
+            Assert.Equal(("bucket", "key", cancellation.Token), (bucket, key, token));
+            return locks.AcquireAsync(bucket, key, token);
+        });
+        var facade = new ObjectStorageFacade(data.Object, metadata.Object, Mock.Of<IBucketStorageFacade>(),
+            Mock.Of<IMultipartUploadStorageFacade>(), NullLogger<ObjectStorageFacade>.Instance,
+            new FileExtensionContentTypeDetector(), coordinator);
+
+        Assert.Same(error, await Assert.ThrowsAsync<IOException>(() => facade.DeleteObjectAsync("bucket", "key", cancellation.Token)));
+        Assert.False(locks.Held);
+        metadata.Verify(x => x.DeleteMetadataAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
     public async Task SizeMismatchRefreshesEvenWhenModificationTimeIsUnchanged()
     {
         var data = new Mock<IObjectDataStorage>();
@@ -23,7 +50,7 @@ public class IntegrityPersistenceTests
         var queue = new IntegrityPersistenceQueue(new() { Enabled = true });
         var facade = new ObjectStorageFacade(data.Object, metadata.Object, Mock.Of<IBucketStorageFacade>(),
             Mock.Of<IMultipartUploadStorageFacade>(), NullLogger<ObjectStorageFacade>.Instance,
-            new FileExtensionContentTypeDetector(), integrityQueue: queue);
+            new FileExtensionContentTypeDetector(), TestStorageCoordinator.Create(), integrityQueue: queue);
         var result = await facade.GetObjectInfoAsync("bucket", "key");
         Assert.NotEqual("old", result!.ETag);
         data.Verify(x => x.OpenReadAsync("bucket", "key", default), Times.Once);
@@ -43,7 +70,7 @@ public class IntegrityPersistenceTests
         var queue = new IntegrityPersistenceQueue(new() { Enabled = true });
         var facade = new ObjectStorageFacade(data.Object, metadata.Object, Mock.Of<IBucketStorageFacade>(),
             Mock.Of<IMultipartUploadStorageFacade>(), NullLogger<ObjectStorageFacade>.Instance,
-            new FileExtensionContentTypeDetector(), integrityQueue: queue);
+            new FileExtensionContentTypeDetector(), TestStorageCoordinator.Create(), integrityQueue: queue);
         Assert.NotNull(await facade.GetObjectInfoAsync("bucket", "key"));
     }
 
@@ -60,7 +87,7 @@ public class IntegrityPersistenceTests
         var queue = new IntegrityPersistenceQueue(new() { Enabled = true });
         var facade = new ObjectStorageFacade(data.Object, metadata.Object, Mock.Of<IBucketStorageFacade>(),
             Mock.Of<IMultipartUploadStorageFacade>(), NullLogger<ObjectStorageFacade>.Instance,
-            new FileExtensionContentTypeDetector(), integrityQueue: queue);
+            new FileExtensionContentTypeDetector(), TestStorageCoordinator.Create(), integrityQueue: queue);
         var result = await facade.GetObjectInfoAsync("bucket", "key");
         Assert.NotNull(result);
         Assert.NotEqual("old", result.ETag);
@@ -92,7 +119,7 @@ public class IntegrityPersistenceTests
         await queue.EnqueueAsync(Job(), default);
         var facade = new ObjectStorageFacade(data.Object, metadata.Object, Mock.Of<IBucketStorageFacade>(),
             Mock.Of<IMultipartUploadStorageFacade>(), NullLogger<ObjectStorageFacade>.Instance,
-            new FileExtensionContentTypeDetector(), publicationLock: locks, integrityQueue: queue);
+            new FileExtensionContentTypeDetector(), TestStorageCoordinator.Create(locks.AcquireAsync), integrityQueue: queue);
         var reading = facade.GetObjectInfoAsync("bucket", "key");
         Assert.False(reading.IsCompleted);
         Assert.False(locks.Held);
@@ -101,7 +128,7 @@ public class IntegrityPersistenceTests
         Assert.NotNull(await reading.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
-    private sealed class TrackingLock : IObjectPublicationLock
+    private sealed class TrackingLock
     {
         public bool Held;
         public ValueTask<IAsyncDisposable> AcquireAsync(string bucketName, string key, CancellationToken cancellationToken = default)
@@ -127,7 +154,7 @@ public class IntegrityPersistenceTests
         var queue = new IntegrityPersistenceQueue(new() { Enabled = true });
         var facade = new ObjectStorageFacade(data.Object, metadata.Object, Mock.Of<IBucketStorageFacade>(),
             Mock.Of<IMultipartUploadStorageFacade>(), NullLogger<ObjectStorageFacade>.Instance,
-            new FileExtensionContentTypeDetector(), integrityQueue: queue);
+            new FileExtensionContentTypeDetector(), TestStorageCoordinator.Create(), integrityQueue: queue);
         var result = await facade.GetObjectInfoAsync("bucket", "key");
         Assert.NotNull(result);
         queue.Complete();
@@ -186,17 +213,5 @@ public class IntegrityPersistenceTests
         sums["SHA1"] = "new";
         queue.Complete();
         await foreach (var job in queue.ReadAllAsync(default)) Assert.Equal("old", job.Checksums["SHA1"]);
-    }
-
-    [Fact]
-    public async Task PublicationLockSerializesSameObjectButNotOtherObjects()
-    {
-        var locks = new InMemoryObjectPublicationLock();
-        var first = await locks.AcquireAsync("b", "k", default);
-        var waiting = locks.AcquireAsync("b", "k", default).AsTask();
-        Assert.False(waiting.IsCompleted);
-        await using var other = await locks.AcquireAsync("b", "other", default);
-        await first.DisposeAsync();
-        await using var second = await waiting.WaitAsync(TimeSpan.FromSeconds(5));
     }
 }

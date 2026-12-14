@@ -1,6 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.IO.Enumeration;
-using Lamina.Storage.Filesystem;
+using Lamina.Storage.Core.Coordination;
 using Lamina.Storage.Filesystem.Helpers;
 using Lamina.Storage.Filesystem.Configuration;
 using Microsoft.Extensions.Options;
@@ -15,16 +15,16 @@ public class TempFileCleanupService : BackgroundService
     private readonly int _batchSize;
     private readonly List<string> _directoriesToScan = new();
     private readonly string? _tempFilePrefix;
-    private readonly FilesystemScanCoordinator? _scanCoordinator;
+    private readonly IStorageCoordinator _coordinator;
 
     public TempFileCleanupService(
         ILogger<TempFileCleanupService> logger,
         IConfiguration configuration,
-        IOptions<FilesystemStorageSettings>? filesystemSettings = null,
-        FilesystemScanCoordinator? scanCoordinator = null)
+        IStorageCoordinator coordinator,
+        IOptions<FilesystemStorageSettings>? filesystemSettings = null)
     {
         _logger = logger;
-        _scanCoordinator = scanCoordinator;
+        _coordinator = coordinator;
 
         // Load configuration with defaults
         _cleanupInterval = TimeSpan.FromMinutes(configuration.GetValue("TempFileCleanup:CleanupIntervalMinutes", 60));
@@ -151,7 +151,7 @@ public class TempFileCleanupService : BackgroundService
         cancellationToken.ThrowIfCancellationRequested();
         // One shallow enumeration per directory. Never follow directory links outside the storage root.
         IEnumerator<FileSystemInfo> iterator;
-        using (var admission = _scanCoordinator == null ? null : await _scanCoordinator.AcquireBackgroundAsync(cancellationToken))
+        using (var admission = await _coordinator.AcquireScanAsync(cancellationToken, background: true))
         {
             try { iterator = new DirectoryInfo(directory).EnumerateFileSystemInfos().GetEnumerator(); }
             catch (DirectoryNotFoundException) { yield break; }
@@ -164,7 +164,7 @@ public class TempFileCleanupService : BackgroundService
                 cancellationToken.ThrowIfCancellationRequested();
                 FileSystemInfo entry;
                 bool isDirectory;
-                using (var admission = _scanCoordinator == null ? null : await _scanCoordinator.AcquireBackgroundAsync(cancellationToken))
+                using (var admission = await _coordinator.AcquireScanAsync(cancellationToken, background: true))
                 {
                     if (!counted) { CleanupMetrics.RecordScan("temp"); counted = true; }
                     try

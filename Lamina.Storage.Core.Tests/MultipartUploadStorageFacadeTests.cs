@@ -48,7 +48,7 @@ public class MultipartUploadStorageFacadeTests
             _mockObjectDataStorage.Object,
             _mockObjectMetadataStorage.Object,
             NullLogger<MultipartUploadStorageFacade>.Instance,
-            _mockChunkedDataParser.Object
+            _mockChunkedDataParser.Object, TestStorageCoordinator.Create()
         );
     }
 

@@ -96,25 +96,17 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
-            {{- /* Mount Redis connection string with password from generated/existing secret */ -}}
-            {{- if and .Values.secrets (or .Values.secrets.create .Values.secrets.existingSecret) }}
-            {{- if and .Values.config.Redis .Values.config.Redis.ConnectionString (contains "@" .Values.config.Redis.ConnectionString) }}
-            - name: Redis__ConnectionString
+            {{- with include "lamina.redisSecretName" . }}
+            - name: StorageCoordinator__Drivers__Redis__ConnectionString
               valueFrom:
                 secretKeyRef:
-                  name: {{ $defaultSecretName }}
+                  name: {{ . | quote }}
                   key: redis-connection
             {{- end }}
-            {{- end }}
-            {{- /* Mount Redis connection string as environment variable if it contains password */ -}}
-            {{- $redisConnectionString := include "lamina.redisConnectionString" . }}
-            {{- if and $redisConnectionString (contains "password=" $redisConnectionString) }}
-            {{- if not (and .Values.config.Redis .Values.config.Redis.ConnectionString (contains "@" .Values.config.Redis.ConnectionString)) }}
-            - name: Redis__ConnectionString
-              value: {{ $redisConnectionString | quote }}
-            {{- end }}
-            {{- end }}
             {{- range .Values.env }}
+            {{- if has (lower .name | trimPrefix "aspnetcore_" | trimPrefix "dotnet_" | replace "__" ":") (list "storagecoordinator:drivers:redis:connectionstring" "redis:connectionstring") }}
+            {{- fail "Configure the Redis connection string through config.StorageCoordinator.Drivers.Redis or secrets.existingSecret, not env" }}
+            {{- end }}
             - name: {{ .name }}
               value: {{ .value | quote }}
             {{- end }}

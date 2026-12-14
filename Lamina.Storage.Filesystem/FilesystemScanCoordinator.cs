@@ -9,7 +9,6 @@ namespace Lamina.Storage.Filesystem;
 /// <summary>Bounds actual directory scans, including uncached fallbacks and maintenance.</summary>
 public sealed class FilesystemScanCoordinator
 {
-    internal static FilesystemScanCoordinator Shared { get; } = new(Options.Create(new FilesystemScanSettings()));
     private static readonly Meter Meter = new("Lamina.Storage.Listing");
     private static readonly UpDownCounter<long> Active = Meter.CreateUpDownCounter<long>("listing.scan.active");
     private static readonly UpDownCounter<long> Waiting = Meter.CreateUpDownCounter<long>("listing.scan.waiting");

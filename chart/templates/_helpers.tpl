@@ -154,25 +154,66 @@ Get the image reference
 {{- end }}
 
 {{/*
-Get Redis connection string with precedence:
-1. User-provided config.Redis.ConnectionString (highest priority)
-2. Auto-generated from Redis subchart if redis.enabled=true
-3. No connection string (empty)
+Lamina's Redis connection string always comes from a Secret. Select one source:
+an existing Secret (for the Redis driver), explicit config, or the subchart.
 */}}
+{{- define "lamina.redisSecretName" -}}
+{{- $coordinator := .Values.config.StorageCoordinator | default dict -}}
+{{- $redis := dig "Drivers" "Redis" (dict) $coordinator -}}
+{{- $driver := $coordinator.Driver | default "InMemory" -}}
+{{- range .Values.env -}}
+{{- if eq (lower .name | replace "__" ":") "storagecoordinator:driver" -}}
+{{- $driver = toString .value -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.secrets.existingSecret (or (eq (lower $driver) "redis") $redis.ConnectionString .Values.redis.enabled) -}}
+{{- .Values.secrets.existingSecret -}}
+{{- else if or $redis.ConnectionString .Values.redis.enabled -}}
+{{- if not .Values.secrets.create -}}
+{{- fail "Redis connection strings require secrets.create=true or secrets.existingSecret" -}}
+{{- end -}}
+{{- printf "%s-secrets" (include "lamina.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "lamina.redisConnectionString" -}}
-{{- if and .Values.config.Redis .Values.config.Redis.ConnectionString }}
-{{- .Values.config.Redis.ConnectionString }}
-{{- else if .Values.redis.enabled }}
-{{- $serviceName := printf "%s-redis-master" .Release.Name }}
-{{- if .Values.redis.auth.enabled }}
-{{- if not .Values.redis.auth.password }}
-{{- fail "Redis authentication is enabled but no password provided. Please set redis.auth.password in values, provide Redis.ConnectionString manualy or disable authentication with redis.auth.enabled=false" }}
-{{- end }}
-{{- printf "%s:6379,password=%s" $serviceName .Values.redis.auth.password }}
-{{- else }}
-{{- printf "%s:6379" $serviceName }}
-{{- end }}
-{{- else }}
-{{- "" }}
-{{- end }}
-{{- end }}
+{{- $redis := dig "StorageCoordinator" "Drivers" "Redis" (dict) .Values.config -}}
+{{- if $redis.ConnectionString -}}
+{{- $redis.ConnectionString -}}
+{{- else if .Values.redis.enabled -}}
+{{- $serviceName := printf "%s-redis-master" .Release.Name -}}
+{{- if .Values.redis.auth.enabled -}}
+{{- if not .Values.redis.auth.password -}}
+{{- fail "Redis authentication requires explicit Redis connection configuration or secrets.existingSecret when the subchart password is not supplied" -}}
+{{- end -}}
+{{- printf "%s:6379,password=%s" $serviceName .Values.redis.auth.password -}}
+{{- else -}}
+{{- printf "%s:6379" $serviceName -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Avoid rendering aliases of the connection-string setting in a ConfigMap.
+.NET configuration is case-insensitive and JSON keys can contain colons.
+Require the chart's spelling of the driver key too, so selecting Redis cannot
+bypass the existing-Secret wiring.
+*/}}
+{{- define "lamina.validateRedisConfigPaths" -}}
+{{- range $key, $value := .node -}}
+{{- $path := printf "%s%s" $.path $key -}}
+{{- $normalized := lower $path -}}
+{{- if and (eq $normalized "storagecoordinator:driver") (or (ne $path "StorageCoordinator:Driver") $.flattened (contains ":" $key)) -}}
+{{- fail "Use the nested config.StorageCoordinator.Driver key to select a driver" -}}
+{{- end -}}
+{{- if or (eq $normalized "redis:connectionstring") (and (eq $normalized "storagecoordinator:drivers:redis:connectionstring") (ne $path "StorageCoordinator:Drivers:Redis:ConnectionString")) -}}
+{{- fail "Use config.StorageCoordinator.Drivers.Redis.ConnectionString or secrets.existingSecret for the Redis connection string" -}}
+{{- end -}}
+{{- if and (eq $normalized "storagecoordinator:drivers:redis:connectionstring") (or $.flattened (contains ":" $key)) -}}
+{{- fail "Use nested keys under config.StorageCoordinator.Drivers.Redis for the Redis connection string" -}}
+{{- end -}}
+{{- if kindIs "map" $value -}}
+{{- include "lamina.validateRedisConfigPaths" (dict "node" $value "path" (printf "%s:" $path) "flattened" (or $.flattened (contains ":" $key))) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

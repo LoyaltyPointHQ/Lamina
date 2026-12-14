@@ -1,4 +1,5 @@
-using Lamina.Storage.Filesystem.Locking;
+using Lamina.Storage.Filesystem.Coordination;
+using Lamina.Storage.Core.Coordination;
 
 namespace Lamina.Storage.Filesystem.Tests;
 
@@ -11,14 +12,14 @@ public sealed class ListingReadLockTests : IDisposable
     [Fact]
     public async Task ReadFileAsync_PropagatesAccessErrorInsteadOfTreatingItAsMissing()
     {
-        var locks = new InMemoryLockManager();
+        var locks = TestCoordination.Local();
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => locks.ReadFileAsync(_root, Task.FromResult));
     }
 
     [Fact]
     public async Task ReadFileAsync_CanCancelWhileWaitingForWriter()
     {
-        var locks = new InMemoryLockManager();
+        var locks = TestCoordination.Local();
         var path = Path.Combine(_root, "metadata.json");
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -47,7 +48,7 @@ public sealed class ListingReadLockTests : IDisposable
     [Fact]
     public async Task ReadFileAsync_MissingFileRemainsNull()
     {
-        var locks = new InMemoryLockManager();
+        var locks = TestCoordination.Local();
         Assert.Null(await locks.ReadFileAsync(Path.Combine(_root, "missing"), Task.FromResult));
     }
 

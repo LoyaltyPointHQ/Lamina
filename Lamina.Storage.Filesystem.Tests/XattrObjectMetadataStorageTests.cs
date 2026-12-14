@@ -46,14 +46,14 @@ public class XattrObjectMetadataStorageTests : IDisposable
             Options.Create(settings),
             networkHelper,
             new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance),
-            NullLogger<FilesystemObjectDataStorage>.Instance);
+            NullLogger<FilesystemObjectDataStorage>.Instance, TestCoordination.Local());
 
         _storage = new XattrObjectMetadataStorage(
             Options.Create(settings),
             _bucketStorage,
             dataStorage,
             logger,
-            loggerFactory);
+            loggerFactory, TestCoordination.Local());
     }
 
     [Fact]
@@ -80,14 +80,14 @@ public class XattrObjectMetadataStorageTests : IDisposable
                 Options.Create(settings),
                 networkHelper,
                 new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance),
-                NullLogger<FilesystemObjectDataStorage>.Instance);
+                NullLogger<FilesystemObjectDataStorage>.Instance, TestCoordination.Local());
 
             Assert.Throws<NotSupportedException>(() => new XattrObjectMetadataStorage(
                 Options.Create(settings),
                 bucketStorage,
                 dataStorage,
                 logger,
-                loggerFactory));
+                loggerFactory, TestCoordination.Local()));
         }
         else
         {
@@ -408,7 +408,7 @@ public class XattrObjectMetadataStorageTests : IDisposable
         var reopened = new XattrObjectMetadataStorage(
             Options.Create(new FilesystemStorageSettings { DataDirectory = _testDirectory, XattrPrefix = "user.lamina-test" }),
             _bucketStorage, Mock.Of<IObjectDataStorage>(), NullLogger<XattrObjectMetadataStorage>.Instance,
-            NullLoggerFactory.Instance);
+            NullLoggerFactory.Instance, TestCoordination.Local());
         var result = (await reopened.GetMetadataAsync("checksums", "object"))?.Metadata;
         Assert.NotNull(result);
         Assert.Equal("crc32", result.ChecksumCRC32);

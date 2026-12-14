@@ -2,6 +2,18 @@
 
 This Helm chart deploys the Lamina application on Kubernetes or OpenShift clusters with automatic platform detection.
 
+## Versioning
+
+For every Lamina release, keep the application `Version` in `Lamina/Lamina.csproj`
+and both `version` and `appVersion` in `Chart.yaml` equal to the release tag
+without its leading `v`. For example, release `v1.12.2` uses `1.12.2` in all
+three fields. Verify this before tagging with
+`bash tests/chart/check-version.sh v1.12.2`. CI rejects mismatched release tags
+before publishing. Non-tag builds use a matching SemVer prerelease such as
+`1.12.2-dev.sha<full-commit-sha>` for the application, image tag, chart version
+and `appVersion`; they do not overwrite the release chart version. Publishing
+the matching image and chart remains a separate release operation.
+
 ## Features
 
 - **Automatic Platform Detection**: Automatically detects whether it's being deployed to Kubernetes or OpenShift
@@ -207,52 +219,55 @@ config:
 
 ### Storage Coordination via Redis
 
-For Lamina images that support `StorageCoordinator`, migrate `config.LockManager` to
-`config.StorageCoordinator` and remove the old value. This is a breaking application
-configuration change; remove any old `LockManager` environment variable too.
-Set `config.ListingIndex.Enabled=false` on all writers if only Redis locks are needed.
+Use an image that supports the new coordinator schema. A matching image is
+available only after it has been built and published; before then set `image.tag`
+to a compatible build. Migrate
+the old scalar and sections as described in the [application configuration
+guide](../README.md#storage-coordination). Redis-only locking uses
+`config.StorageCoordinator.ListingIndex.Enabled=false` on all writers.
 
-When using Redis with authentication, connection strings with passwords are automatically moved to secrets:
+For a pre-provisioned connection string, put the `redis-connection` key in an
+existing Kubernetes Secret in the release namespace and configure its name:
 
 ```yaml
 config:
-  StorageCoordinator: Redis
-  ListingIndex:
-    Enabled: false
-  Redis:
-    ConnectionString: "redis://:password@redis-host:6379/0"  # Will be moved to secret automatically
-    LockExpirySeconds: 30
-    RetryCount: 3
-    Database: 0
-    KeyPrefix: ""
+  StorageCoordinator:
+    Driver: Redis
+    ListingIndex:
+      Enabled: false
+    Drivers:
+      Redis:
+        LockExpirySeconds: 30
+        Database: 0
 
 secrets:
-  create: true  # Automatically moves Redis password to secret
+  existingSecret: lamina-runtime
 ```
 
-Install with Redis secrets:
-```bash
-helm install lamina ./chart \
-  --set config.StorageCoordinator=Redis \
-  --set config.ListingIndex.Enabled=false \
-  --set secrets.create=true \
-  --set-string config.Redis.ConnectionString="redis://:mypassword@redis:6379/0"
-```
+With no `existingSecret`, the chart generates a Secret from
+`config.StorageCoordinator.Drivers.Redis.ConnectionString`, or from the Redis
+subchart settings if `redis.enabled=true`. These sources require
+`secrets.create=true`. An existing Secret takes precedence over both sources.
+The Deployment reads the connection string as
+`StorageCoordinator__Drivers__Redis__ConnectionString` through a `secretKeyRef`;
+it is not rendered into the ConfigMap or as an inline environment value.
+Prefer an existing Secret in production, as inline chart values can also be
+retained in Helm release metadata. Restart the pods after updating a connection
+string supplied through a Secret.
 
-For the shared filesystem LIST index, enable `config.ListingIndex.Enabled`.
-`config.Redis.Database` (default `0`) and `config.Redis.KeyPrefix` (default empty)
-apply to both locks and the index. Use the same values on all writers. Remove the
-old `config.Redis.LockKeyPrefix` and `config.Redis.StorageNamespace` settings.
-Lamina versions with automatic LIST epoch creation need no manual activation. The absolute
-index lifetime defaults to 30 minutes (`config.ListingIndex.AbsoluteExpirationSeconds`);
-the 30-second idle timeout is unchanged. Size Redis for the shared index and keep
-`maxmemory-policy noeviction`.
+For the shared filesystem LIST index, enable
+`config.StorageCoordinator.ListingIndex.Enabled`. The Redis driver settings
+`Database` (default `0`) and `KeyPrefix` (default empty) apply to both locks and
+the index. Keep them, the endpoint and LIST index mode identical on all writers.
+Lamina creates the LIST epoch automatically. The absolute index lifetime defaults
+to 30 minutes and the idle timeout defaults to 30 seconds; configure them under
+`config.StorageCoordinator.ListingIndex`. Size Redis for the shared index and
+keep `maxmemory-policy noeviction`.
 
-The Redis subchart defaults to memory-only standalone mode. A Redis pod restart in this mode
-loses publication locks as well as the cache. Automatic index recovery does not make that
-restart safe with active writers on a shared volume. If lock state is lost, prevent writers
-from reaching Redis again until all previously admitted filesystem operations have finished.
-See [shared index deployment and recovery](../README.md#shared-filesystem-list-index).
+The Redis subchart defaults to memory-only standalone mode. If it loses lock
+state, prevent writers from reaching Redis again until all previously admitted
+filesystem operations have finished. Automatic index recovery does not recover
+publication locks. See [shared index deployment and recovery](../README.md#shared-filesystem-list-index).
 
 ### Platform-Specific Configuration
 
@@ -422,12 +437,12 @@ kubectl delete namespace lamina
 
 If the integrated registry cannot serve the version used by the Deployment,
 check or retry the import of that tag. For a release named `lamina` in the
-`lamina` namespace using version `1.3.3` and the default ImageStream name:
+`lamina` namespace using version `1.12.2` and the default ImageStream name:
 
 ```bash
 oc get imagestream lamina-lamina-chart -n lamina
-oc get istag lamina-lamina-chart:1.3.3 -n lamina
-oc import-image lamina-lamina-chart:1.3.3 -n lamina
+oc get istag lamina-lamina-chart:1.12.2 -n lamina
+oc import-image lamina-lamina-chart:1.12.2 -n lamina
 ```
 
 ### Permission Denied on OpenShift
@@ -467,20 +482,10 @@ If authentication or Redis secrets aren't being applied:
    kubectl describe secret <release-name>-secrets
    ```
 
-2. Verify secret data is correctly encoded:
-   ```bash
-   kubectl get secret <release-name>-secrets -o yaml
-   echo "<base64-value>" | base64 -d
-   ```
-
-3. Check environment variables in the pod:
-   ```bash
-   kubectl exec <pod-name> -- env | grep -E "(Authentication|Redis)__"
-   ```
-
-4. Verify the secret keys match the expected format:
-   - Authentication: `authentication__users__0__accesskeyid` and `authentication__users__0__secretaccesskey`
-   - Redis: `redis__connectionstring`
+2. Check the Deployment's `valueFrom.secretKeyRef` names and keys without
+   printing Secret values or the container's environment. Redis should reference
+   `redis-connection` via `StorageCoordinator__Drivers__Redis__ConnectionString`.
+   Inspect the pod events for missing Secret or key errors.
 
 ## Development
 

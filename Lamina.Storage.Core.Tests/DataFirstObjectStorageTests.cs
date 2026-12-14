@@ -41,7 +41,7 @@ public class DataFirstObjectStorageTests
                 CreationDate = DateTime.UtcNow
             });
 
-        _facade = new ObjectStorageFacade(_dataStorageMock.Object, _metadataStorageMock.Object, _bucketStorageMock.Object, _multipartUploadStorageMock.Object, _loggerMock.Object, _contentTypeDetector);
+        _facade = new ObjectStorageFacade(_dataStorageMock.Object, _metadataStorageMock.Object, _bucketStorageMock.Object, _multipartUploadStorageMock.Object, _loggerMock.Object, _contentTypeDetector, TestStorageCoordinator.Create());
     }
 
     [Fact]

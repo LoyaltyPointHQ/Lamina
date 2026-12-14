@@ -1,3 +1,4 @@
+using Lamina.Storage.Core.Coordination;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Lamina.Core.Models;
@@ -18,7 +19,7 @@ public class XattrObjectMetadataStorage : IObjectMetadataStorage, IRequiresDataF
     private readonly IObjectDataStorage _dataStorage;
     private readonly XattrHelper _xattrHelper;
     private readonly ILogger<XattrObjectMetadataStorage> _logger;
-    private readonly FilesystemListingReadLimiter _listingReads;
+    private readonly IStorageCoordinator _coordinator;
 
     private const string ETagAttributeName = "etag";
     private const string ContentTypeAttributeName = "content-type";
@@ -36,14 +37,14 @@ public class XattrObjectMetadataStorage : IObjectMetadataStorage, IRequiresDataF
         IObjectDataStorage dataStorage,
         ILogger<XattrObjectMetadataStorage> logger,
         ILoggerFactory loggerFactory,
-        FilesystemListingReadLimiter? listingReads = null)
+        IStorageCoordinator coordinator)
     {
         var settings = settingsOptions.Value;
         _dataDirectory = settings.DataDirectory;
         _bucketStorage = bucketStorage;
         _dataStorage = dataStorage;
         _logger = logger;
-        _listingReads = listingReads ?? FilesystemListingReadLimiter.Shared;
+        _coordinator = coordinator;
 
         _xattrHelper = new XattrHelper(settings.XattrPrefix, loggerFactory.CreateLogger<XattrHelper>());
 
@@ -213,7 +214,7 @@ public class XattrObjectMetadataStorage : IObjectMetadataStorage, IRequiresDataF
 
     public Task<Dictionary<string, ObjectMetadataSnapshot?>> GetMetadataBatchAsync(string bucketName,
         IEnumerable<string> keys, CancellationToken cancellationToken = default) =>
-        _listingReads.ReadBatchAsync(keys, (key, ct) => GetMetadataAsync(bucketName, key, ct), cancellationToken);
+        _coordinator.ReadBatchAsync(keys, (key, ct) => GetMetadataAsync(bucketName, key, ct), cancellationToken);
 
     public Task<IntegrityWriteResult> TryWriteIntegrityAsync(ObjectIntegrityWrite write, CancellationToken cancellationToken = default)
     {

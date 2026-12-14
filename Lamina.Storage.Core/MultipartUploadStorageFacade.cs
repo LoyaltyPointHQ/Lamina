@@ -1,3 +1,4 @@
+using Lamina.Storage.Core.Coordination;
 using Lamina.Storage.Core.Integrity;
 using System.IO.Pipelines;
 using Lamina.Core.Models;
@@ -16,7 +17,7 @@ public class MultipartUploadStorageFacade : IMultipartUploadStorageFacade
     private readonly IObjectMetadataStorage _objectMetadataStorage;
     private readonly ILogger<MultipartUploadStorageFacade> _logger;
     private readonly UploadContentProcessor _processor;
-    private readonly IObjectPublicationLock _publicationLock;
+    private readonly IStorageCoordinator _coordinator;
     private readonly IntegrityHashCoordinator _hashCoordinator;
 
     private const long MinimumPartSizeBytes = 5 * 1024 * 1024; // 5 MiB per AWS S3 spec
@@ -45,7 +46,7 @@ public class MultipartUploadStorageFacade : IMultipartUploadStorageFacade
         IObjectMetadataStorage objectMetadataStorage,
         ILogger<MultipartUploadStorageFacade> logger,
         IChunkedDataParser chunkedDataParser,
-        IObjectPublicationLock? publicationLock = null,
+        IStorageCoordinator coordinator,
         IntegrityHashCoordinator? hashCoordinator = null)
     {
         _dataStorage = dataStorage;
@@ -54,7 +55,7 @@ public class MultipartUploadStorageFacade : IMultipartUploadStorageFacade
         _objectMetadataStorage = objectMetadataStorage;
         _logger = logger;
         _processor = new UploadContentProcessor(chunkedDataParser);
-        _publicationLock = publicationLock ?? InMemoryObjectPublicationLock.Shared;
+        _coordinator = coordinator;
         _hashCoordinator = hashCoordinator ?? IntegrityHashCoordinator.Default;
     }
 
@@ -319,7 +320,7 @@ public class MultipartUploadStorageFacade : IMultipartUploadStorageFacade
             var storeMetadataFirst = _objectMetadataStorage is not IRequiresDataFileForMetadata;
             var aggregatedChecksumsToStore = aggregatedChecksums.Count > 0 ? aggregatedChecksums : null;
 
-            await using var publication = await _publicationLock.AcquireAsync(bucketName, key, cancellationToken);
+            await using var publication = await _coordinator.AcquireObjectPublicationAsync(bucketName, key, cancellationToken);
             if (storeMetadataFirst)
             {
                 var storedMetadata = await _objectMetadataStorage.StoreMetadataAsync(bucketName, key, multipartETag, size, putRequest, aggregatedChecksumsToStore, DateTime.UtcNow, cancellationToken);

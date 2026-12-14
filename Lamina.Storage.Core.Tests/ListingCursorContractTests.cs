@@ -230,6 +230,6 @@ public class ListingCursorContractTests
         buckets.Setup(x => x.GetBucketAsync(BucketName, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new Bucket { Name = BucketName, Type = bucketType });
         return new ObjectStorageFacade(data, metadata, buckets.Object, uploads,
-            NullLogger<ObjectStorageFacade>.Instance, new FileExtensionContentTypeDetector());
+            NullLogger<ObjectStorageFacade>.Instance, new FileExtensionContentTypeDetector(), TestStorageCoordinator.Create());
     }
 }

@@ -3,7 +3,8 @@ using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Configuration;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
+using Lamina.Storage.Filesystem.Coordination;
+using Lamina.Storage.Core.Coordination;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Moq;
@@ -32,9 +33,9 @@ public class FilesystemLifecycleTests : IDisposable
         };
 
         var networkHelper = new NetworkFileSystemHelper(Options.Create(settings), Mock.Of<ILogger<NetworkFileSystemHelper>>());
-        var lockManager = new InMemoryLockManager();
+        var lockManager = TestCoordination.Local();
 
-        _dataStorage = new FilesystemBucketDataStorage(Options.Create(settings), networkHelper, Mock.Of<ILogger<FilesystemBucketDataStorage>>());
+        _dataStorage = new FilesystemBucketDataStorage(Options.Create(settings), networkHelper, Mock.Of<ILogger<FilesystemBucketDataStorage>>(), TestCoordination.Local());
         _storage = new FilesystemBucketMetadataStorage(
             Options.Create(settings),
             Options.Create(new MetadataCacheSettings { Enabled = false }),

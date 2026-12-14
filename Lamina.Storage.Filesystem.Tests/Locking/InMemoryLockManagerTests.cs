@@ -1,17 +1,18 @@
-using Lamina.Storage.Filesystem.Locking;
+using Lamina.Storage.Filesystem.Coordination;
+using Lamina.Storage.Core.Coordination;
 using Xunit;
 
 namespace Lamina.Storage.Filesystem.Tests.Locking;
 
 public class InMemoryLockManagerTests : IDisposable
 {
-    private readonly InMemoryLockManager _lockManager;
+    private readonly StorageCoordinator _lockManager;
     private readonly string _testDirectory;
     private readonly string _testFilePath;
 
     public InMemoryLockManagerTests()
     {
-        _lockManager = new InMemoryLockManager();
+        _lockManager = TestCoordination.Local();
         _testDirectory = Path.Combine(Path.GetTempPath(), $"inmemory-lock-test-{Guid.NewGuid()}");
         Directory.CreateDirectory(_testDirectory);
         _testFilePath = Path.Combine(_testDirectory, "test-file.txt");

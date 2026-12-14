@@ -9,11 +9,12 @@ using Lamina.Core.Streaming;
 using Lamina.Storage.Core;
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Configuration;
+using Lamina.Storage.Core.Coordination;
 using Lamina.Storage.Core.Integrity;
 using Lamina.Storage.Filesystem;
 using Lamina.Storage.Filesystem.Configuration;
+using Lamina.Storage.Filesystem.Coordination;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
 using Lamina.Storage.InMemory;
 using Lamina.Storage.Sql;
 using Lamina.Storage.Sql.Configuration;
@@ -33,17 +34,6 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 using StackExchange.Redis;
 
 var builder = WebApplication.CreateBuilder(args);
-
-// Validate configuration on startup
-try
-{
-    ConfigurationValidator.ValidateConfiguration(builder.Configuration);
-}
-catch (InvalidOperationException ex)
-{
-    Console.Error.WriteLine($"Startup failed: {ex.Message}");
-    Environment.Exit(1);
-}
 
 // Configure logging
 builder.Logging.ClearProviders();
@@ -108,56 +98,77 @@ var storageType = builder.Configuration["StorageType"] ?? "InMemory";
 var metadataStorageType = builder.Configuration["MetadataStorageType"] ?? storageType;
 var usesFilesystemData = storageType.Equals("Filesystem", StringComparison.OrdinalIgnoreCase);
 var usesFilesystemMetadata = metadataStorageType.Equals("Filesystem", StringComparison.OrdinalIgnoreCase);
-var storageCoordinator = builder.Configuration["StorageCoordinator"] ?? "InMemory";
-var usesRedis = storageCoordinator.Equals("Redis", StringComparison.OrdinalIgnoreCase);
-var usesSharedListing = usesRedis && usesFilesystemData && builder.Configuration.GetValue("ListingIndex:Enabled", true);
+var driverName = builder.Configuration["StorageCoordinator:Driver"] ?? "InMemory";
+var listingEnabled = usesFilesystemData && builder.Configuration.GetValue("StorageCoordinator:ListingIndex:Enabled", true);
 
-if (usesRedis)
+IOptions<FilesystemListingIndexSettings> RedisListingOptions(IServiceProvider provider)
 {
-    // Configure Redis settings
-    builder.Services.AddOptions<RedisSettings>()
-        .Bind(builder.Configuration.GetSection("Redis"))
-        .Validate(settings => { settings.Validate(); return true; })
-        .ValidateOnStart();
-
-    // Register Redis connection multiplexer
-    builder.Services.AddSingleton<ConnectionMultiplexer>(provider =>
+    var common = provider.GetRequiredService<IOptions<FilesystemListingIndexSettings>>().Value;
+    return Options.Create(new FilesystemListingIndexSettings
     {
-        var redisSettings = provider.GetRequiredService<IOptions<RedisSettings>>().Value;
-        var configuration = ConfigurationOptions.Parse(redisSettings.ConnectionString);
-        configuration.DefaultDatabase = redisSettings.Database;
-        if (usesSharedListing)
-        {
-            configuration.AbortOnConnectFail = false;
-            configuration.BacklogPolicy = BacklogPolicy.FailFast;
-        }
-        return ConnectionMultiplexer.Connect(configuration);
+        Enabled = common.Enabled,
+        AbsoluteExpirationSeconds = common.AbsoluteExpirationSeconds,
+        SlidingExpirationSeconds = common.SlidingExpirationSeconds,
+        SizeLimit = common.SizeLimit,
+        MaxConcurrentBuilds = common.MaxConcurrentBuilds,
+        RedisSizeLimit = builder.Configuration.GetValue("StorageCoordinator:Drivers:Redis:ListingIndexSizeLimit", common.RedisSizeLimit)
     });
+}
 
-    builder.Services.AddSingleton<RedisLockManager>();
-    builder.Services.AddSingleton<RedisObjectPublicationLock>();
-    builder.Services.AddSingleton<IStorageCoordinator>(provider => new StorageCoordinator(
-        provider.GetRequiredService<RedisLockManager>(),
-        provider.GetRequiredService<RedisObjectPublicationLock>(),
-        SharedListingIndex: provider.GetService<RedisFilesystemListingIndex>()));
-    if (usesSharedListing)
-    {
-        builder.Services.AddSingleton<RedisFilesystemListingIndex>();
-        builder.Services.AddSingleton<ISharedFilesystemListingIndex>(
-            provider => provider.GetRequiredService<IStorageCoordinator>().SharedListingIndex!);
-    }
-}
-else
+// Every driver is registered by name; resolving the selected driver remains lazy so
+// readiness and local scan admission never open a Redis connection.
+builder.Services.AddOptions<RedisSettings>()
+    .Bind(builder.Configuration.GetSection("StorageCoordinator:Drivers:Redis"))
+    .Validate(settings => { settings.Validate(); return true; });
+builder.Services.AddSingleton<ConnectionMultiplexer>(provider =>
 {
-    builder.Services.AddSingleton<InMemoryLockManager>();
-    builder.Services.AddSingleton<InMemoryObjectPublicationLock>();
-    builder.Services.AddSingleton<IStorageCoordinator>(provider => new StorageCoordinator(
-        provider.GetRequiredService<InMemoryLockManager>(),
-        provider.GetRequiredService<InMemoryObjectPublicationLock>(),
-        provider.GetService<FilesystemListingIndex>()));
-}
-builder.Services.AddSingleton<IFileSystemLockManager>(provider => provider.GetRequiredService<IStorageCoordinator>().FileLocks);
-builder.Services.AddSingleton<IObjectPublicationLock>(provider => provider.GetRequiredService<IStorageCoordinator>().PublicationLocks);
+    var settings = provider.GetRequiredService<IOptions<RedisSettings>>().Value;
+    var configuration = ConfigurationOptions.Parse(settings.ConnectionString);
+    configuration.DefaultDatabase = settings.Database;
+    if (listingEnabled)
+    {
+        configuration.AbortOnConnectFail = false;
+        configuration.BacklogPolicy = BacklogPolicy.FailFast;
+    }
+    return ConnectionMultiplexer.Connect(configuration);
+});
+builder.Services.AddStorageCoordinatorDriver<InMemoryStorageCoordinationDriver>("InMemory", provider => listingEnabled
+    ? InMemoryStorageCoordinationDriver.CreateIndexed(provider.GetRequiredService<IOptions<FilesystemListingIndexSettings>>(),
+        provider.GetRequiredService<FilesystemScanCoordinator>(), provider.GetRequiredService<ILoggerFactory>())
+    : new InMemoryStorageCoordinationDriver());
+builder.Services.AddStorageCoordinatorDriver<RedisStorageCoordinationDriver>("Redis", provider =>
+{
+    var connection = provider.GetRequiredService<ConnectionMultiplexer>();
+    var options = provider.GetRequiredService<IOptions<RedisSettings>>();
+    var loggerFactory = provider.GetRequiredService<ILoggerFactory>();
+    return listingEnabled
+        ? RedisStorageCoordinationDriver.CreateIndexed(connection, options, loggerFactory,
+            RedisListingOptions(provider), provider.GetRequiredService<FilesystemScanCoordinator>())
+        : new RedisStorageCoordinationDriver(connection, options, loggerFactory);
+}, requiresSharedListingValidation: true, validate: provider =>
+{
+    var redisSettings = provider.GetRequiredService<IOptions<RedisSettings>>().Value;
+    try
+    {
+        if (ConfigurationOptions.Parse(redisSettings.ConnectionString).EndPoints.Count == 0)
+            throw new FormatException("Redis requires at least one endpoint.");
+    }
+    catch (Exception ex) when (ex is ArgumentException or FormatException or RedisException)
+    {
+        // Never echo a connection string: it may contain credentials.
+        throw new OptionsValidationException(nameof(RedisSettings), typeof(RedisSettings),
+            ["StorageCoordinator:Drivers:Redis:ConnectionString is invalid."]);
+    }
+    if (listingEnabled && RedisListingOptions(provider).Value.RedisSizeLimit
+        is <= 0 or > FilesystemListingIndexSettings.MaxRedisSizeLimit)
+        throw new OptionsValidationException(nameof(FilesystemListingIndexSettings), typeof(FilesystemListingIndexSettings),
+            ["StorageCoordinator:Drivers:Redis:ListingIndexSizeLimit must be greater than zero and at most 1 TiB."]);
+});
+builder.Services.AddSingleton<IStorageCoordinator>(provider => new StorageCoordinator(
+    () => provider.GetRequiredKeyedService<IStorageCoordinationDriver>(
+        builder.Services.ResolveStorageCoordinatorDriver(driverName).Key),
+    provider.GetService<FilesystemScanCoordinator>(), provider.GetService<FilesystemListingReadLimiter>(),
+    listingEnabled));
 
 builder.Services.AddOptions<IntegrityPersistenceSettings>()
     .Bind(builder.Configuration.GetSection("IntegrityPersistence"))
@@ -245,15 +256,15 @@ if (usesFilesystemData || usesFilesystemMetadata)
         builder.Configuration.GetSection("FilesystemStorage"));
     builder.Services.AddSingleton<NetworkFileSystemHelper>();
     builder.Services.AddOptions<FilesystemListingReadSettings>()
-        .Bind(builder.Configuration.GetSection("FilesystemListingReads"))
-        .Validate(settings => settings.MaxConcurrency > 0, "FilesystemListingReads MaxConcurrency must be positive.")
+        .Bind(builder.Configuration.GetSection("StorageCoordinator:ListingReads"))
+        .Validate(settings => settings.MaxConcurrency > 0, "StorageCoordinator:ListingReads MaxConcurrency must be positive.")
         .ValidateOnStart();
     builder.Services.AddSingleton<FilesystemListingReadLimiter>();
     builder.Services.AddOptions<FilesystemScanSettings>()
-        .Bind(builder.Configuration.GetSection("FilesystemScans"))
+        .Bind(builder.Configuration.GetSection("StorageCoordinator:Scans"))
         .Validate(settings => settings.MaxConcurrency > 0 && settings.QueueCapacity > 0
             && settings.MaxBackgroundConcurrency > 0 && settings.MaxBackgroundConcurrency <= settings.MaxConcurrency,
-            "FilesystemScans limits must be positive; background concurrency cannot exceed total concurrency.")
+            "StorageCoordinator:Scans limits must be positive; background concurrency cannot exceed total concurrency.")
         .ValidateOnStart();
     builder.Services.AddSingleton<FilesystemScanCoordinator>();
 }
@@ -262,14 +273,11 @@ if (usesFilesystemData || usesFilesystemMetadata)
 if (usesFilesystemData)
 {
     builder.Services.AddOptions<FilesystemListingIndexSettings>()
-        .Bind(builder.Configuration.GetSection("ListingIndex"))
+        .Bind(builder.Configuration.GetSection("StorageCoordinator:ListingIndex"))
         .Validate(settings => settings.AbsoluteExpirationSeconds > 0 && settings.SlidingExpirationSeconds > 0
             && settings.SizeLimit > 0 && settings.MaxConcurrentBuilds > 0,
-            "ListingIndex expiration, size and concurrency limits must be positive.")
-        .Validate(settings => !usesSharedListing || settings.RedisSizeLimit is > 0 and <= FilesystemListingIndexSettings.MaxRedisSizeLimit,
-            "ListingIndex:RedisSizeLimit must be greater than zero and at most 1 TiB.")
+            "StorageCoordinator:ListingIndex expiration, size and concurrency limits must be positive.")
         .ValidateOnStart();
-    if (!usesRedis) builder.Services.AddSingleton<FilesystemListingIndex>();
     // LinuxZeroCopyHelper is only needed by the data side (copy_file_range multipart fast path)
     builder.Services.AddSingleton<LinuxZeroCopyHelper>();
 
@@ -369,6 +377,12 @@ if (lifecycleExpirationEnabled)
 }
 
 var app = builder.Build();
+
+// Validate the selected registration and its options without constructing a driver
+// or connecting to Redis. Third-party registrations can opt into the same hook.
+var selectedDriver = builder.Services.ResolveStorageCoordinatorDriver(driverName);
+ConfigurationValidator.ValidateConfiguration(builder.Configuration, selectedDriver.RequiresSharedListingValidation);
+selectedDriver.Validate?.Invoke(app.Services);
 
 if (metricsEnabled)
 {

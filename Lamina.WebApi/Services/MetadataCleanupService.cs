@@ -1,5 +1,4 @@
-using Lamina.Storage.Filesystem;
-using Lamina.Storage.Core.Integrity;
+using Lamina.Storage.Core.Coordination;
 using Lamina.Storage.Core.Abstract;
 
 namespace Lamina.WebApi.Services;
@@ -9,21 +8,18 @@ public class MetadataCleanupService : BackgroundService
     private readonly IServiceScopeFactory _serviceScopeFactory;
     private readonly ILogger<MetadataCleanupService> _logger;
     private readonly TimeSpan _cleanupInterval;
-    private readonly FilesystemScanCoordinator? _scanCoordinator;
     private readonly int _batchSize;
-    private readonly IObjectPublicationLock _publicationLock;
+    private readonly IStorageCoordinator _coordinator;
 
     public MetadataCleanupService(
         IServiceScopeFactory serviceScopeFactory,
         ILogger<MetadataCleanupService> logger,
         IConfiguration configuration,
-        IObjectPublicationLock? publicationLock = null,
-        FilesystemScanCoordinator? scanCoordinator = null)
+        IStorageCoordinator coordinator)
     {
         _serviceScopeFactory = serviceScopeFactory;
         _logger = logger;
-        _scanCoordinator = scanCoordinator;
-        _publicationLock = publicationLock ?? InMemoryObjectPublicationLock.Shared;
+        _coordinator = coordinator;
 
         // Load configuration with defaults
         _cleanupInterval = TimeSpan.FromMinutes(configuration.GetValue("MetadataCleanup:CleanupIntervalMinutes", 120));
@@ -79,12 +75,12 @@ public class MetadataCleanupService : BackgroundService
         {
             metrics.Scan();
             IAsyncEnumerator<(string bucketName, string key)> iterator;
-            using (var admission = _scanCoordinator == null ? null : await _scanCoordinator.AcquireBackgroundAsync(cancellationToken))
+            using (var admission = await _coordinator.AcquireScanAsync(cancellationToken, background: true))
                 iterator = objectMetadataStorage.ListAllMetadataKeysAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
             await using var entries = iterator;
             while (true)
             {
-                using (var admission = _scanCoordinator == null ? null : await _scanCoordinator.AcquireBackgroundAsync(cancellationToken))
+                using (var admission = await _coordinator.AcquireScanAsync(cancellationToken, background: true))
                 {
                     if (!await entries.MoveNextAsync()) break;
                 }
@@ -149,7 +145,7 @@ public class MetadataCleanupService : BackgroundService
 
             try
             {
-                await using var publication = await _publicationLock.AcquireAsync(bucketName, key, cancellationToken);
+                await using var publication = await _coordinator.AcquireObjectPublicationAsync(bucketName, key, cancellationToken);
                 // Check if data exists for this metadata entry
                 var dataExists = await dataStorage.DataExistsAsync(bucketName, key, cancellationToken);
 

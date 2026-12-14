@@ -3,7 +3,8 @@ using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Configuration;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
+using Lamina.Storage.Filesystem.Coordination;
+using Lamina.Storage.Core.Coordination;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -114,17 +115,16 @@ public class MetadataCacheVersionTests : IDisposable
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
     }
 
-    private sealed class GatedLockManager : IFileSystemLockManager
+    private sealed class GatedLockManager : TestCoordinator
     {
-        private readonly InMemoryLockManager _inner = new();
         public bool PauseRead { get; set; }
         public bool PauseWrite { get; set; }
         public TaskCompletionSource Paused { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public async Task<T?> ReadFileAsync<T>(string path, Func<string, Task<T>> operation, CancellationToken ct = default)
+        public override async Task<T?> ReadFileAsync<T>(string path, Func<string, Task<T>> operation, CancellationToken ct = default) where T : default
         {
-            var result = await _inner.ReadFileAsync(path, operation, ct);
+            var result = await Inner.ReadFileAsync(path, operation, ct);
             if (PauseRead)
             {
                 PauseRead = false;
@@ -134,9 +134,9 @@ public class MetadataCacheVersionTests : IDisposable
             return result;
         }
 
-        public async Task WriteFileAsync(string path, string content, CancellationToken ct = default)
+        public override async Task WriteFileAsync(string path, string content, CancellationToken ct = default, bool createDirectory = true)
         {
-            await _inner.WriteFileAsync(path, content, ct);
+            await Inner.WriteFileAsync(path, content, ct, createDirectory);
             if (PauseWrite)
             {
                 PauseWrite = false;
@@ -145,12 +145,10 @@ public class MetadataCacheVersionTests : IDisposable
             }
         }
 
-        public Task<bool> DeleteFile(string path, CancellationToken cancellationToken = default) => _inner.DeleteFile(path, cancellationToken);
-
-        public async Task<bool> UpdateFileAsync(string path, Func<string?, Task<string?>> transform, CancellationToken ct = default)
+        public override async Task<bool> UpdateFileAsync(string path, Func<string?, Task<string?>> transform, CancellationToken ct = default, bool createDirectory = true)
         {
             var originalStamp = File.GetLastWriteTimeUtc(path);
-            var updated = await _inner.UpdateFileAsync(path, transform, ct);
+            var updated = await Inner.UpdateFileAsync(path, transform, ct, createDirectory);
             // Make the two filesystem versions distinct even on coarse timestamp filesystems.
             if (updated) File.SetLastWriteTimeUtc(path, originalStamp.AddSeconds(1));
             return updated;

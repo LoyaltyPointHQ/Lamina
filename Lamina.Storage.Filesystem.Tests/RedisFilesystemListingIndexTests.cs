@@ -6,7 +6,8 @@ using Lamina.Storage.Core.Configuration;
 using Lamina.Storage.Core.Listing;
 using Lamina.Storage.Filesystem.Configuration;
 using Lamina.Storage.Filesystem.Helpers;
-using Lamina.Storage.Filesystem.Locking;
+using Lamina.Storage.Filesystem.Coordination;
+using Lamina.Storage.Core.Coordination;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using StackExchange.Redis;
@@ -58,12 +59,12 @@ public sealed class RedisFilesystemListingIndexTests
         Assert.Equal("report", Assert.Single((await GetWithoutScan(redis.B, Bucket, query, query)).Entries).Name);
 
         var settings = Options.Create(redis.Settings);
-        var publications = new RedisObjectPublicationLock(redis.Connection, settings, NullLogger<RedisObjectPublicationLock>.Instance);
-        var metadata = new RedisLockManager(redis.Connection, settings, NullLogger<RedisLockManager>.Instance);
+        var publications = TestCoordination.Redis(redis.Connection, settings);
+        var metadata = TestCoordination.Redis(redis.Connection, settings);
         var path = Path.Combine(Path.GetTempPath(), $"lamina-{Guid.NewGuid():N}", "metadata.json");
         var prefix = redis.Settings.KeyPrefix;
 
-        await using var publication = await publications.AcquireAsync(Bucket, "report");
+        await using var publication = await publications.AcquireObjectPublicationAsync(Bucket, "report");
         Assert.False(await metadata.UpdateFileAsync(path, async _ =>
         {
             var keys = await redis.KeysAsync(redis.Settings.Database, $"{prefix}:lamina:*");
@@ -246,15 +247,15 @@ public sealed class RedisFilesystemListingIndexTests
         await using var redis = await Replicas.ConnectAsync();
         redis.Settings.AcquisitionTimeoutMs = 100;
         var settings = Options.Create(redis.Settings);
-        var first = new RedisObjectPublicationLock(redis.Connection, settings, NullLogger<RedisObjectPublicationLock>.Instance);
-        var second = new RedisObjectPublicationLock(redis.OtherConnection, settings, NullLogger<RedisObjectPublicationLock>.Instance);
+        var first = TestCoordination.Redis(redis.Connection, settings);
+        var second = TestCoordination.Redis(redis.OtherConnection, settings);
         var query = new ListingQuery(BucketType.GeneralPurpose);
         await Get(redis.A, Bucket, query, query, ["report"]);
-        await using var held = await first.AcquireAsync(Bucket, "report");
+        await using var held = await first.AcquireObjectPublicationAsync(Bucket, "report");
 
         Assert.True(await redis.Database.KeyDeleteAsync(redis.ActiveKey));
         Assert.Equal("build", (await Get(redis.B, Bucket, query, query, ["report"])).Statistics.IndexOutcome);
-        await Assert.ThrowsAsync<LockAcquisitionException>(() => second.AcquireAsync(Bucket, "report").AsTask());
+        await Assert.ThrowsAsync<LockAcquisitionException>(() => second.AcquireObjectPublicationAsync(Bucket, "report").AsTask());
     }
 
     [RedisFact]
@@ -454,7 +455,7 @@ public sealed class RedisFilesystemListingIndexTests
         return new FilesystemObjectDataStorage(settings,
             new NetworkFileSystemHelper(settings, NullLogger<NetworkFileSystemHelper>.Instance),
             new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance),
-            NullLogger<FilesystemObjectDataStorage>.Instance, sharedListingIndex: index);
+            NullLogger<FilesystemObjectDataStorage>.Instance, TestCoordination.Shared(index));
     }
 
     private static Task<ListingCandidates> Get(ISharedFilesystemListingIndex index, string bucket, ListingQuery query,
