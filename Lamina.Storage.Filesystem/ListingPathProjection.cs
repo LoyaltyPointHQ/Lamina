@@ -75,6 +75,18 @@ internal static class ListingPathProjection
     internal static bool IsUnderScope(string scopePrefix, string relativePath) =>
         relativePath.StartsWith(ScopeDirectory(scopePrefix), StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// The directories whose scopes a change of <paramref name="relativePath"/> may affect: the
+    /// bucket root and every prefix ending with '/'. Writers consult only the scopes registered
+    /// under these (folded) directories.
+    /// </summary>
+    internal static IEnumerable<string> AncestorDirectories(string relativePath)
+    {
+        yield return string.Empty;
+        for (var slash = relativePath.IndexOf('/'); slash >= 0; slash = relativePath.IndexOf('/', slash + 1))
+            yield return relativePath[..(slash + 1)];
+    }
+
     /// <summary>Case folding used to detect common prefixes that alias on case-insensitive volumes.</summary>
     internal static string Fold(string name) => name.ToUpperInvariant();
 }

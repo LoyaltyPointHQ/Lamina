@@ -81,6 +81,18 @@ internal static class RedisListingScripts
                 finish_catchup_in(catchup, catchup_deadlines, journal, id)
             end
         end
+        -- A bucket's change sequence is created by its first build and never expires. Missing,
+        -- it was lost: new sequences would restart below those already applied to payloads and
+        -- journaled for builds. Retire the bucket generation (a stateless bucket has no index
+        -- to retire) and the journal, then restart the sequence.
+        local function ensure_sequence(seq, bucket_state, epoch, token, catchup, catchup_deadlines, journal)
+            if redis.call('EXISTS', seq) == 1 then return end
+            if redis.call('HGET', bucket_state, 'epoch') == epoch then
+                redis.call('HSET', bucket_state, 'generation', token)
+            end
+            redis.call('DEL', catchup, catchup_deadlines, journal)
+            redis.call('SET', seq, '0')
+        end
         """ + "\n";
 
     // Coarse invalidation of a bucket or of every bucket.
@@ -117,10 +129,17 @@ internal static class RedisListingScripts
         """;
 
     // Scope KEYS: epoch, volume state, bucket state, manifest, scope lease, volume build slots,
-    // reservation charges, reservation deadlines, bucket scope registry, bucket change sequence,
-    // bucket catch-up builds (build ID -> starting sequence), their deadlines, bucket change
-    // journal, scope staging state.
+    // reservation charges, reservation deadlines, scope registry of the scope's (folded)
+    // directory in its bucket, bucket change sequence, bucket catch-up builds (build ID ->
+    // starting sequence), their deadlines, bucket change journal, scope staging state.
     private const string Scope = State + """
+        -- Writers find the scopes they must keep up to date through the registries of their
+        -- ancestor directories. A registry lives at least as long as its scopes.
+        local function register(base, record, deadline)
+            redis.call('HSET', KEYS[9], base, record)
+            local ttl = redis.call('PTTL', KEYS[9])
+            if ttl < 0 or ttl < deadline - now_ms() then expires_at(KEYS[9], deadline) end
+        end
         local function retain_charge_until(id, deadline)
             -- In case a later command fails, keep accounting for any payload that
             -- might still have its previous (longer) TTL.
@@ -159,8 +178,7 @@ internal static class RedisListingScripts
                 expires_at(payload .. ':applied', expires)
                 expires_at(payload .. ':folded', expires)
                 redis.call('ZADD', KEYS[8], expires, m[4])
-                -- Writers find the scopes they must keep up to date through the registry.
-                redis.call('HSET', KEYS[9], ARGV[11], ARGV[12])
+                register(ARGV[11], ARGV[12], expires)
                 return { 'hit', redis.call('ZRANGE', payload, ARGV[2], ARGV[3], 'BYLEX', 'LIMIT', 0, ARGV[4]) }
             end
         end
@@ -174,6 +192,7 @@ internal static class RedisListingScripts
         redis.call('ZREMRANGEBYSCORE', KEYS[6], '-inf', now)
         if redis.call('ZCARD', KEYS[6]) >= tonumber(ARGV[9]) then return { 'busy' } end
         if ARGV[10] ~= '1' then return { 'miss' } end
+        ensure_sequence(KEYS[10], KEYS[3], epoch, ARGV[6], KEYS[11], KEYS[12], KEYS[13])
         volume = initialize(KEYS[2], epoch, ARGV[6], ARGV[7])
         bucket = initialize(KEYS[3], epoch, ARGV[6], ARGV[7])
         -- The slot and scope lease expire together; no process can publish merely by
@@ -184,16 +203,16 @@ internal static class RedisListingScripts
         -- publishes; anything committed earlier happened on disk before its scan starts.
         expire_catchups_in(KEYS[11], KEYS[12], KEYS[13], now)
         -- Writers prune scopes that are no longer live; sample a few here as well so that
-        -- the registry of a bucket that is only read stays bounded.
+        -- the registry of a directory that is only read stays bounded.
         for _, base in ipairs(redis.call('HRANDFIELD', KEYS[9], 4)) do
             if redis.call('EXISTS', base .. ':manifest', base .. ':lease', base .. ':staging') == 0 then
                 redis.call('HDEL', KEYS[9], base)
             end
         end
-        local start = redis.call('GET', KEYS[10]) or '0'
+        local start = redis.call('GET', KEYS[10])
         redis.call('ZADD', KEYS[11], start, ARGV[6])
         redis.call('ZADD', KEYS[12], now + tonumber(ARGV[8]), ARGV[6])
-        redis.call('HSET', KEYS[9], ARGV[11], ARGV[12])
+        register(ARGV[11], ARGV[12], now + tonumber(ARGV[7]))
         return { 'build', epoch, volume, bucket, string.format('%.0f', now + tonumber(ARGV[7])), start }
         """;
 
@@ -358,7 +377,7 @@ internal static class RedisListingScripts
         return 1
         """;
 
-    // Change KEYS: epoch, bucket scope registry, bucket change sequence, bucket catch-up builds,
+    // Change KEYS: epoch, bucket state, bucket change sequence, bucket catch-up builds,
     // their deadlines, bucket change journal, in-flight changes, their deadlines,
     // reservation charges, reservation deadlines.
 
@@ -378,8 +397,10 @@ internal static class RedisListingScripts
         return 1
         """;
 
-    // Orders a change after its disk work. ARGV: change ID, exact bucket, relative path,
-    // directory flag ('1'/'0'), folded relative path, journal capacity.
+    // Orders a change after its disk work. Additional KEYS: the scope registries of the
+    // change's ancestor directories; only their scopes can be affected, so the work does not
+    // grow with the bucket's other live scopes. ARGV: change ID, exact bucket, relative path,
+    // directory flag ('1'/'0'), folded relative path, journal capacity, fresh bucket generation.
     // Returns: sequence, concurrent-alias flag, journal overflow flag, then for each live scope
     // its base name, registry record, published payload ID and staged payload ID ('' if none).
     internal const string CommitChange = State + """
@@ -390,6 +411,7 @@ internal static class RedisListingScripts
             return { '0', '0', '0' }
         end
         local now = now_ms()
+        ensure_sequence(KEYS[3], KEYS[2], epoch, ARGV[7], KEYS[4], KEYS[5], KEYS[6])
         local seq = redis.call('INCR', KEYS[3])
         expire_catchups_in(KEYS[4], KEYS[5], KEYS[6], now)
         local overflow = '0'
@@ -418,20 +440,22 @@ internal static class RedisListingScripts
         end
 
         local result = { string.format('%.0f', seq), alias, overflow }
-        local registry = redis.call('HGETALL', KEYS[2])
         local payloads = false
-        for i = 1, #registry, 2 do
-            local base = registry[i]
-            local ready = redis.call('HGET', base .. ':manifest', 'id')
-            local staged = redis.call('HGET', base .. ':staging', 'id')
-            if ready or staged or redis.call('EXISTS', base .. ':lease') == 1 then
-                payloads = payloads or ready or staged
-                result[#result + 1] = base
-                result[#result + 1] = registry[i + 1]
-                result[#result + 1] = ready or ''
-                result[#result + 1] = staged or ''
-            else
-                redis.call('HDEL', KEYS[2], base)
+        for k = 11, #KEYS do
+            local registry = redis.call('HGETALL', KEYS[k])
+            for i = 1, #registry, 2 do
+                local base = registry[i]
+                local ready = redis.call('HGET', base .. ':manifest', 'id')
+                local staged = redis.call('HGET', base .. ':staging', 'id')
+                if ready or staged or redis.call('EXISTS', base .. ':lease') == 1 then
+                    payloads = payloads or ready or staged
+                    result[#result + 1] = base
+                    result[#result + 1] = registry[i + 1]
+                    result[#result + 1] = ready or ''
+                    result[#result + 1] = staged or ''
+                else
+                    redis.call('HDEL', KEYS[k], base)
+                end
             end
         end
         -- A build that has not staged its payload yet reconciles this change from the journal.

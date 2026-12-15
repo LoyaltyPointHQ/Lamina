@@ -82,13 +82,27 @@ internal sealed class SharedListingStrategy(ISharedFilesystemListingIndex index)
     /// <summary>The bucket-relative path whose names the mutation can change, or null when it has none.</summary>
     internal static SharedListingChange? ChangedPath(FilesystemMutation mutation)
     {
+        // A key the filesystem resolves to another path ('//', '.' or '..' segments) cannot be
+        // projected by name, so it invalidates the bucket instead.
         if (mutation.Kind is FilesystemMutationKind.Object or FilesystemMutationKind.HiddenObject && mutation.Key is { } key)
-            return new(mutation.Bucket, mutation.BucketPath, key, key.EndsWith('/'));
+            return IsCanonicalKey(key) ? new(mutation.Bucket, mutation.BucketPath, key, key.EndsWith('/')) : null;
         if (mutation.Path is not { } path || FilesystemStorageHelper.IsOutsideBucket(mutation.BucketPath, path))
             return null;
         var relative = Path.GetRelativePath(mutation.BucketPath, path);
         relative = relative == "." ? string.Empty : relative.Replace(Path.DirectorySeparatorChar, '/');
         return new(mutation.Bucket, mutation.BucketPath, relative, mutation.PathIsDirectory);
+    }
+
+    private static bool IsCanonicalKey(string key)
+    {
+        var segments = key.Split('/');
+        for (var i = 0; i < segments.Length; i++)
+        {
+            // Only a trailing '/' (a directory key) may leave an empty segment.
+            if (segments[i] is "." or ".." || (segments[i].Length == 0 && i != segments.Length - 1))
+                return false;
+        }
+        return true;
     }
 
     private sealed class SharedMutation(IAsyncDisposable lease) : IFilesystemMutationScope

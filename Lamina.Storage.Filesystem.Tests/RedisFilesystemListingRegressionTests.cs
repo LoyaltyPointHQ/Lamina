@@ -252,7 +252,8 @@ public sealed class RedisFilesystemListingRegressionTests
         RedisKey[] scopeKeys = [
             root + ":active", root + ":volume-state", root + ":bucket-state:" + Digest(Bucket.ToUpperInvariant()),
             scope + ":manifest", scope + ":lease", root + ":builds", root + ":charges", root + ":deadlines",
-            bucketRoot + ":scopes", bucketRoot + ":seq", bucketRoot + ":catchup", bucketRoot + ":catchup-deadlines",
+            bucketRoot + ":scopes:" + Digest(ListingPathProjection.Fold(ListingPathProjection.ScopeDirectory(Scope.Prefix))),
+            bucketRoot + ":seq", bucketRoot + ":catchup", bucketRoot + ":catchup-deadlines",
             bucketRoot + ":journal", scope + ":staging"
         ];
         RedisKey[] keys = [.. scopeKeys, scope + ":uncacheable"];

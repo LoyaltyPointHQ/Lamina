@@ -52,10 +52,52 @@ public sealed class ListingPathProjectionTests
     }
 
     [Theory]
+    [InlineData("a/b", true)]
+    [InlineData("a/b/", true)]
+    [InlineData("a//b", false)]
+    [InlineData("a/./b", false)]
+    [InlineData("x/../a/b", false)]
+    [InlineData("/a", false)]
+    public void OnlyKeysNamingTheirOwnFileAreIncrementalChanges(string key, bool incremental)
+    {
+        var bucketPath = Path.Combine(Path.GetTempPath(), "bucket");
+        var mutation = new Lamina.Storage.Core.Coordination.FilesystemMutation("bucket", bucketPath, key,
+            Path: Path.Combine(bucketPath, key));
+        Assert.Equal(incremental, Coordination.SharedListingStrategy.ChangedPath(mutation) is not null);
+    }
+
+    [Theory]
     [InlineData("Dir/", "dir/x", true)]
     [InlineData("dir/", "dir/x", false)]
     [InlineData("other/", "dir/x", false)]
     [InlineData("", "dir/x", false)]
     public void DetectsPathsUnderAScopeOnlyByAnotherSpelling(string scope, string path, bool alias) =>
         Assert.Equal(alias, ListingPathProjection.IsCaseAlias(scope, path));
+
+    [Theory]
+    [InlineData("top", new[] { "" })]
+    [InlineData("a/b/c", new[] { "", "a/", "a/b/" })]
+    [InlineData("a/b/", new[] { "", "a/", "a/b/" })]
+    public void AncestorDirectoriesEndAtEverySlash(string path, string[] expected) =>
+        Assert.Equal(expected, ListingPathProjection.AncestorDirectories(path));
+
+    // Writers consult only the scopes registered under the (folded) ancestor directories of
+    // the changed path, so every scope a change can affect must have its directory there.
+    [Fact]
+    public void EveryScopeAChangeCanAffectHasAnAncestorDirectory()
+    {
+        string[] scopes = ["", "a", "a/", "A/", "a/b", "a/b/", "a/B/c", "a/b/c/", "a/bc", "x/", "a/b/c/d/"];
+        string[] paths = ["a", "a/", "a/b", "a/b/", "a/b/c", "A/B/C", "a/b/c/", "a/bcd/q", "x/y", "a/.lamina-meta/o"];
+        foreach (var scope in scopes)
+        foreach (var path in paths)
+        foreach (var directory in new[] { false, true })
+        foreach (var delimiter in new[] { null, "/" })
+        {
+            var affected = ListingPathProjection.Project(scope, delimiter, path, directory, Meta, Temp) is not null
+                           || ListingPathProjection.IsUnderScope(scope, path);
+            if (!affected) continue;
+            var ancestors = ListingPathProjection.AncestorDirectories(ListingPathProjection.Fold(path));
+            Assert.Contains(ListingPathProjection.Fold(ListingPathProjection.ScopeDirectory(scope)), ancestors);
+        }
+    }
 }

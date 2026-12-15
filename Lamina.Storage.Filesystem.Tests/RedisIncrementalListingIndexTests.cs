@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using Lamina.Core.Models;
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Configuration;
@@ -224,6 +226,47 @@ public sealed class RedisIncrementalListingIndexTests
     }
 
     [RedisFact]
+    public async Task AWriteNeverConsultsScopesOutsideItsAncestorDirectories()
+    {
+        await using var env = await Environment.CreateAsync();
+        await env.PutAsync(env.StorageA, "unrelated/object");
+        var unrelated = new ListingQuery(BucketType.GeneralPurpose, "unrelated/", "/");
+        Assert.Equal("build", (await env.ListAsync(env.StorageA, unrelated)).Statistics.IndexOutcome);
+        // A write must neither pay for nor depend on the live scopes of other directories:
+        // corrupt one so that consulting it fails the change.
+        var manifest = Assert.Single(await env.KeysAsync(":manifest"));
+        await env.Database.KeyDeleteAsync(manifest);
+        await env.Database.StringSetAsync(manifest, "corrupt");
+
+        await env.PutAsync(env.StorageA, "a/first");
+        var query = new ListingQuery(BucketType.GeneralPurpose, "a/", "/");
+        Assert.Equal("build", (await env.ListAsync(env.StorageA, query)).Statistics.IndexOutcome);
+        await env.PutAsync(env.StorageB, "a/second");
+
+        var page = await env.ListAsync(env.StorageA, query);
+        Assert.Equal("hit", page.Statistics.IndexOutcome);
+        Assert.Equal(env.Truth(query), page.Entries);
+    }
+
+    [RedisFact]
+    public async Task ALostChangeSequenceInvalidatesTheBucketInsteadOfSkippingNewerChanges()
+    {
+        await using var env = await Environment.CreateAsync();
+        var query = new ListingQuery(BucketType.GeneralPurpose, delimiter: "/");
+        Assert.Equal("build", (await env.ListAsync(env.StorageA, query)).Statistics.IndexOutcome);
+        await env.PutAsync(env.StorageA, "object");
+        await env.PutAsync(env.StorageA, "other");
+        await env.PutAsync(env.StorageA, "object");
+        Assert.Equal("hit", (await env.ListAsync(env.StorageA, query)).Statistics.IndexOutcome);
+
+        // The sequence restarts below the ones already applied to the published payload.
+        Assert.True(await env.Database.KeyDeleteAsync(env.SequenceKey()));
+        Assert.True(await env.StorageB.DeleteDataAsync(Bucket, "object"));
+
+        Assert.Equal(env.Truth(query), (await env.ListAsync(env.StorageA, query)).Entries);
+    }
+
+    [RedisFact]
     public async Task AnOlderProbeNeverOverwritesANewerOne()
     {
         await using var env = await Environment.CreateAsync();
@@ -324,11 +367,16 @@ public sealed class RedisIncrementalListingIndexTests
             return selector.Finish();
         }
 
+        public RedisKey SequenceKey() => BucketRoot() + ":seq";
+
+        private string BucketRoot() => _prefix + ":bucket:" + BucketDigest;
+
+        private static string BucketDigest => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Bucket.ToUpperInvariant())));
+
         public RedisKey[] ChangeKeys()
         {
-            var bucketRoot = _prefix + ":bucket:" + Convert.ToHexString(
-                System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Bucket.ToUpperInvariant())));
-            return [_prefix + ":active", bucketRoot + ":scopes", bucketRoot + ":seq", bucketRoot + ":catchup",
+            var bucketRoot = BucketRoot();
+            return [_prefix + ":active", _prefix + ":bucket-state:" + BucketDigest, bucketRoot + ":seq", bucketRoot + ":catchup",
                 bucketRoot + ":catchup-deadlines", bucketRoot + ":journal", bucketRoot + ":inflight",
                 bucketRoot + ":inflight-deadlines", _prefix + ":charges", _prefix + ":deadlines"];
         }

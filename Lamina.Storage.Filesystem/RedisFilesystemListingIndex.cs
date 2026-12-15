@@ -642,9 +642,14 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
     /// </summary>
     private async Task CompleteChangeAsync(SharedListingChange change, RedisKey[] keys, string id, Func<ListingEntry, bool> probe)
     {
-        var reply = (RedisResult[])(await EvaluateAsync(RedisListingScripts.CommitChange, keys,
-            [id, change.Bucket, change.RelativePath, change.IsDirectory ? "1" : "0",
-                ListingPathProjection.Fold(change.RelativePath), JournalCapacity]))!;
+        var foldedPath = ListingPathProjection.Fold(change.RelativePath);
+        RedisKey[] commitKeys =
+        [
+            .. keys,
+            .. ListingPathProjection.AncestorDirectories(foldedPath).Select(directory => ScopeRegistry(change.Bucket, directory))
+        ];
+        var reply = (RedisResult[])(await EvaluateAsync(RedisListingScripts.CommitChange, commitKeys,
+            [id, change.Bucket, change.RelativePath, change.IsDirectory ? "1" : "0", foldedPath, JournalCapacity, NewId()]))!;
         var sequence = long.Parse((string)reply[0]!, CultureInfo.InvariantCulture);
         if (sequence == 0) return;
         var alias = (string?)reply[1] == "1";
@@ -790,8 +795,19 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
             if (!TryDecodeChange((string?)claimed[i + 1], out var changedBucket, out var path, out var directory)
                 || changedBucket != bucket)
                 continue;
-            await CompleteChangeAsync(new SharedListingChange(bucket, string.Empty, path, directory), keys, (string)claimed[i]!, probe);
-            repaired++;
+            try
+            {
+                await CompleteChangeAsync(new SharedListingChange(bucket, string.Empty, path, directory), keys, (string)claimed[i]!, probe);
+                repaired++;
+            }
+            catch (Exception ex) when (IsRedisFailure(ex) || ex is FormatException or InvalidCastException)
+            {
+                // The claimed changes stay registered for a later repair. Until then, do not
+                // serve indexes of this bucket that may miss them.
+                _logger.LogWarning(ex, "Could not repair unfinished shared LIST changes; invalidating the bucket index");
+                await InvalidateBucketAsync(bucket);
+                break;
+            }
         }
         if (repaired > 0) ListingMetrics.RecordChangeRepairs(repaired);
     }
@@ -839,17 +855,23 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
             EncodeRecord(bucket, indexQuery),
             [_epochKey, _volume, BucketState(bucket), scope + ":manifest", scope + ":lease",
                 _root + ":builds", _root + ":charges", _root + ":deadlines",
-                bucketRoot + ":scopes", bucketRoot + ":seq", bucketRoot + ":catchup", bucketRoot + ":catchup-deadlines",
+                ScopeRegistry(bucket, ListingPathProjection.Fold(ListingPathProjection.ScopeDirectory(indexQuery.Prefix))),
+                bucketRoot + ":seq", bucketRoot + ":catchup", bucketRoot + ":catchup-deadlines",
                 bucketRoot + ":journal", scope + ":staging"]);
     }
 
     private RedisKey[] ChangeKeys(string bucket)
     {
         var bucketRoot = BucketRoot(bucket);
-        return [_epochKey, bucketRoot + ":scopes", bucketRoot + ":seq", bucketRoot + ":catchup", bucketRoot + ":catchup-deadlines",
+        return [_epochKey, BucketState(bucket), bucketRoot + ":seq", bucketRoot + ":catchup", bucketRoot + ":catchup-deadlines",
             bucketRoot + ":journal", bucketRoot + ":inflight", bucketRoot + ":inflight-deadlines",
             _root + ":charges", _root + ":deadlines"];
     }
+
+    // Live scopes are registered by their folded directory, so that a writer consults only the
+    // registries of the changed path's ancestors (see ListingPathProjection.AncestorDirectories).
+    private string ScopeRegistry(string bucket, string foldedDirectory) =>
+        BucketRoot(bucket) + ":scopes:" + Digest(foldedDirectory);
 
     // Conservative invalidation for alternate bucket spelling on a case-insensitive
     // filesystem. Scope identities and names themselves remain case-sensitive.

@@ -215,10 +215,11 @@ internal sealed class FilesystemListingWalker : IDisposable
         {
             _owner._cancellationToken.ThrowIfCancellationRequested();
             _owner._selector.Statistics.ScannedEntries++;
-            // Attributes stat the entry on Unix. Directory links alias subtrees; file links
-            // (including dangling ones) change kind when Lamina creates or removes their
-            // target elsewhere, which no mutation of this scope reports. Neither is indexed.
-            _owner.HasSymlinks |= _owner._detectSymlinks && (entry.Attributes & FileAttributes.ReparsePoint) != 0;
+            // Attributes stat the entry on Unix, so only directories are inspected: a stat per
+            // file is too costly on network volumes. Directory links alias subtrees and are
+            // never indexed. Accepted trade-off: a file link changes kind when its target is
+            // created or removed elsewhere, which is observed only when the scope is rebuilt.
+            _owner.HasSymlinks |= _owner._detectSymlinks && entry.IsDirectory && (entry.Attributes & FileAttributes.ReparsePoint) != 0;
             if (!FilesystemStorageHelper.IsInternalListingSegment(entry.FileName, _owner._metadataDirectoryName, _owner._tempPrefix))
                 return true;
             _owner._selector.Statistics.ExcludedEntries++;

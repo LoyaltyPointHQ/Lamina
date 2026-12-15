@@ -552,12 +552,18 @@ is independently opt-in. Example settings with both enabled:
   one bucket-relative path (object, inline sidecar, created/pruned directory) is
   registered before the disk work, then sequenced per bucket, probed and applied to every
   live scope (`ListingPathProjection` mirrors the walker); a probe with a lower sequence
-  never overrides a higher one. Builds journal changes from their start, reconcile them
+  never overrides a higher one. Live scopes are registered by their folded directory and a
+  writer consults only the registries of the changed path's ancestor directories, so write
+  cost does not grow with unrelated live scopes. A lost per-bucket sequence retires that
+  bucket's generation and journal instead of restarting below applied sequences. Builds
+  journal changes from their start, reconcile them
   after uploading the scan, and writers update the staged payload directly
   (`RedisListingScripts.CommitChange/ApplyChange/OpenStaging`). Unfinished changes are
   completed by readers after 5 minutes. Only bucket create/delete, aliases/links and paths
   outside the bucket mark and invalidate generations (markers expire after 10 minutes);
-  scopes containing any symlink are never indexed. Lamina creates the internal index epoch
+  scopes containing a directory symlink are never indexed. File symlinks are not detected
+  (that would stat every file): creating or removing a file link's target elsewhere is
+  observed only when the scope is rebuilt. Lamina creates the internal index epoch
   on demand without operator activation. This behavior applies to the name index, not to
   recovery of lost Redis locks.
 - The estimated 128 MiB local budget includes names, build state and mutation journals.

@@ -339,38 +339,27 @@ public sealed class RedisFilesystemListingIndexTests
     }
 
     [RedisFact]
-    public async Task StagingCreatesDirectoryTarget_ChangesDanglingAliasInOtherBucketBeforeCommit()
+    public async Task ADanglingFileLinkDoesNotPreventIndexing()
     {
         if (OperatingSystem.IsWindows()) return;
         await using var redis = await Replicas.ConnectAsync();
         var root = Path.Combine(Path.GetTempPath(), $"lamina-shared-list-{Guid.NewGuid():N}");
         const string aliasBucket = "aliases";
         var aliasPath = Path.Combine(root, aliasBucket);
-        var target = Path.Combine(root, Bucket, "target");
         Directory.CreateDirectory(aliasPath);
         Directory.CreateDirectory(Path.Combine(root, Bucket));
         try
         {
-            File.CreateSymbolicLink(Path.Combine(aliasPath, "link"), target);
+            File.CreateSymbolicLink(Path.Combine(aliasPath, "link"), Path.Combine(root, Bucket, "target"));
             var query = new ListingQuery(BucketType.GeneralPurpose, delimiter: "/");
             var reader = CreateStorage(root, redis.A);
-            var writer = CreateStorage(root, redis.B);
             var page = await reader.ListDataCandidatesAsync(aliasBucket, query);
             Assert.Equal(new ListingEntry("link", IsCommonPrefix: false), Assert.Single(page.Entries));
-            // Directory creation is not a volume-wide change: a scope containing any link,
-            // including a dangling file link, is never indexed.
-            Assert.Equal("fallback_symlink", page.Statistics.IndexOutcome);
-            Assert.Equal("fallback_symlink", (await reader.ListDataCandidatesAsync(aliasBucket, query)).Statistics.IndexOutcome);
-
-            // Staging is private, but creating its parent makes the dangling
-            // symlink in the other bucket resolve to a visible directory now.
-            await using var write = await writer.BeginWriteAsync(Bucket, "target/report");
-            var whileStaging = await reader.ListDataCandidatesAsync(aliasBucket, query);
-            Assert.Equal(new ListingEntry("link/", IsCommonPrefix: true), Assert.Single(whileStaging.Entries));
-            await write.Stream.WriteAsync("payload"u8.ToArray());
-            using var ready = await write.SealAsync();
-            await writer.CommitPreparedDataAsync(ready);
-            Assert.Equal(whileStaging.Entries, (await reader.ListDataCandidatesAsync(aliasBucket, query)).Entries);
+            // Only directory links alias subtrees. Detecting file links would stat every scanned
+            // file; the accepted trade-off is that creating or removing a link's target elsewhere
+            // is observed only when the scope is rebuilt.
+            Assert.Equal("build", page.Statistics.IndexOutcome);
+            Assert.Equal("hit", (await reader.ListDataCandidatesAsync(aliasBucket, query)).Statistics.IndexOutcome);
         }
         finally { Directory.Delete(root, recursive: true); }
     }
