@@ -3,6 +3,7 @@ using Akka.Actor;
 using Akka.Cluster.Sharding;
 using Akka.Cluster.Tools.PublishSubscribe;
 using Akka.Configuration;
+using Akka.Discovery.KubernetesApi;
 using Akka.Management.Dsl;
 using Akka.Management.Cluster.Bootstrap;
 using Lamina.Coordination.Cluster.Listing;
@@ -214,7 +215,10 @@ public sealed class ClusterNode : IAsyncDisposable
             .WithFallback(ClusterSharding.DefaultConfig())
             .WithFallback(DistributedPubSub.DefaultConfig())
             .WithFallback(AkkaManagementProvider.DefaultConfiguration())
-            .WithFallback(ClusterBootstrap.DefaultConfiguration());
+            .WithFallback(ClusterBootstrap.DefaultConfiguration())
+            // Defines akka.discovery.kubernetes-api, including its `class`. The Kubernetes discovery injects
+            // these defaults only once it exists, but Akka.Discovery needs `class` to create it.
+            .WithFallback(KubernetesDiscovery.DefaultConfiguration());
     }
 
     private static string Quote(string value) => "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
