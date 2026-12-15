@@ -101,20 +101,6 @@ var usesFilesystemMetadata = metadataStorageType.Equals("Filesystem", StringComp
 var driverName = builder.Configuration["StorageCoordinator:Driver"] ?? "InMemory";
 var listingEnabled = usesFilesystemData && builder.Configuration.GetValue("StorageCoordinator:ListingIndex:Enabled", true);
 
-IOptions<FilesystemListingIndexSettings> RedisListingOptions(IServiceProvider provider)
-{
-    var common = provider.GetRequiredService<IOptions<FilesystemListingIndexSettings>>().Value;
-    return Options.Create(new FilesystemListingIndexSettings
-    {
-        Enabled = common.Enabled,
-        AbsoluteExpirationSeconds = common.AbsoluteExpirationSeconds,
-        SlidingExpirationSeconds = common.SlidingExpirationSeconds,
-        SizeLimit = common.SizeLimit,
-        MaxConcurrentBuilds = common.MaxConcurrentBuilds,
-        RedisSizeLimit = builder.Configuration.GetValue("StorageCoordinator:Drivers:Redis:ListingIndexSizeLimit", common.RedisSizeLimit)
-    });
-}
-
 // Every driver is registered by name; resolving the selected driver remains lazy so
 // readiness and local scan admission never open a Redis connection.
 builder.Services.AddOptions<RedisSettings>()
@@ -143,7 +129,7 @@ builder.Services.AddStorageCoordinatorDriver<RedisStorageCoordinationDriver>("Re
     var loggerFactory = provider.GetRequiredService<ILoggerFactory>();
     return listingEnabled
         ? RedisStorageCoordinationDriver.CreateIndexed(connection, options, loggerFactory,
-            RedisListingOptions(provider), provider.GetRequiredService<FilesystemScanCoordinator>())
+            provider.GetRequiredService<IOptions<FilesystemListingIndexSettings>>(), provider.GetRequiredService<FilesystemScanCoordinator>())
         : new RedisStorageCoordinationDriver(connection, options, loggerFactory);
 }, requiresSharedListingValidation: true, validate: provider =>
 {
@@ -159,10 +145,6 @@ builder.Services.AddStorageCoordinatorDriver<RedisStorageCoordinationDriver>("Re
         throw new OptionsValidationException(nameof(RedisSettings), typeof(RedisSettings),
             ["StorageCoordinator:Drivers:Redis:ConnectionString is invalid."]);
     }
-    if (listingEnabled && RedisListingOptions(provider).Value.RedisSizeLimit
-        is <= 0 or > FilesystemListingIndexSettings.MaxRedisSizeLimit)
-        throw new OptionsValidationException(nameof(FilesystemListingIndexSettings), typeof(FilesystemListingIndexSettings),
-            ["StorageCoordinator:Drivers:Redis:ListingIndexSizeLimit must be greater than zero and at most 1 TiB."]);
 });
 builder.Services.AddSingleton<IStorageCoordinator>(provider => new StorageCoordinator(
     () => provider.GetRequiredKeyedService<IStorageCoordinationDriver>(
@@ -275,8 +257,8 @@ if (usesFilesystemData)
     builder.Services.AddOptions<FilesystemListingIndexSettings>()
         .Bind(builder.Configuration.GetSection("StorageCoordinator:ListingIndex"))
         .Validate(settings => settings.AbsoluteExpirationSeconds > 0 && settings.SlidingExpirationSeconds > 0
-            && settings.SizeLimit > 0 && settings.MaxConcurrentBuilds > 0,
-            "StorageCoordinator:ListingIndex expiration, size and concurrency limits must be positive.")
+            && settings.SizeLimit is > 0 and <= FilesystemListingIndexSettings.MaxSizeLimit && settings.MaxConcurrentBuilds > 0,
+            "StorageCoordinator:ListingIndex expiration, size and concurrency limits must be positive; SizeLimit is at most 1 TiB.")
         .ValidateOnStart();
     // LinuxZeroCopyHelper is only needed by the data side (copy_file_range multipart fast path)
     builder.Services.AddSingleton<LinuxZeroCopyHelper>();

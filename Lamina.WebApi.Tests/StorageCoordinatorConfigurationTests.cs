@@ -86,41 +86,12 @@ public class StorageCoordinatorConfigurationTests
     }
 
     [Theory]
-    [InlineData("InMemory", "InMemory", true)]
-    [InlineData("Filesystem", "InMemory", true)]
-    [InlineData("Filesystem", "Redis", false)]
-    public async Task InactiveRedisBudgetDoesNotPreventStartup(string storageType, string driver, bool indexEnabled)
-    {
-        var root = Path.Combine(Path.GetTempPath(), "lamina-unused-redis-options-" + Guid.NewGuid().ToString("N"));
-        var settings = new Dictionary<string, string?>
-        {
-            ["StorageCoordinator:Driver"] = driver,
-            ["StorageCoordinator:ListingIndex:Enabled"] = indexEnabled.ToString(),
-            ["StorageCoordinator:Drivers:Redis:ListingIndexSizeLimit"] = "not-a-number",
-            ["StorageType"] = storageType,
-            ["FilesystemStorage:DataDirectory"] = Path.Combine(root, "data"),
-            ["FilesystemStorage:MetadataDirectory"] = Path.Combine(root, "metadata"),
-            ["AutoBucketCreation:Enabled"] = "false",
-            ["MultipartUploadCleanup:Enabled"] = "false",
-            ["MetadataCleanup:Enabled"] = "false",
-            ["TempFileCleanup:Enabled"] = "false",
-            ["LifecycleExpiration:Enabled"] = "false"
-        };
-        try
-        {
-            await using var factory = new ConfiguredLaminaFactory(settings);
-            using var client = factory.CreateClient();
-            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
-        }
-        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
-    }
-
-    [Theory]
     [InlineData("StorageCoordinator", "Redis")]
     [InlineData("Redis:KeyPrefix", "old")]
     [InlineData("ListingIndex:Enabled", "true")]
     [InlineData("FilesystemScans:MaxConcurrency", "2")]
     [InlineData("FilesystemListingReads:MaxConcurrency", "8")]
+    [InlineData("StorageCoordinator:Drivers:Redis:ListingIndexSizeLimit", "536870912")]
     public void LegacySectionsAreRejectedRatherThanIgnored(string key, string value)
     {
         var settings = new Dictionary<string, string?> { ["StorageCoordinator:Driver"] = "InMemory", [key] = value };

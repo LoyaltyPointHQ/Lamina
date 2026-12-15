@@ -15,6 +15,8 @@ public static class ConfigurationValidator
         foreach (var legacy in new[] { "Redis", "ListingIndex", "FilesystemScans", "FilesystemListingReads" })
             if (ContainsSetting(configuration, legacy))
                 throw new InvalidOperationException($"Configuration error: {legacy} has moved under StorageCoordinator. Remove the old section.");
+        if (ContainsSetting(configuration, "StorageCoordinator:Drivers:Redis:ListingIndexSizeLimit"))
+            throw new InvalidOperationException("Configuration error: StorageCoordinator:Drivers:Redis:ListingIndexSizeLimit has been removed; the Redis LIST index uses StorageCoordinator:ListingIndex:SizeLimit. Remove the old setting.");
         if (string.IsNullOrWhiteSpace(storageCoordinator) || storageCoordinator != storageCoordinator.Trim())
             throw new InvalidOperationException("Configuration error: StorageCoordinator:Driver must be a nonempty driver name without surrounding whitespace.");
 

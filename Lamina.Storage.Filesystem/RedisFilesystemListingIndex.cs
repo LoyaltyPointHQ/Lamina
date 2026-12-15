@@ -54,8 +54,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         var options = redisSettings.Value;
         options.Validate();
         _settings = settings.Value;
-        if (_settings.RedisSizeLimit is <= 0 or > FilesystemListingIndexSettings.MaxRedisSizeLimit ||
-            _settings.SizeLimit <= 0 || _settings.MaxConcurrentBuilds <= 0 ||
+        if (_settings.SizeLimit is <= 0 or > FilesystemListingIndexSettings.MaxSizeLimit || _settings.MaxConcurrentBuilds <= 0 ||
             _settings.AbsoluteExpirationSeconds <= 0 || _settings.SlidingExpirationSeconds <= 0)
             throw new ArgumentException("Listing index expiration, size and concurrency limits must be valid.", nameof(settings));
         if (leaseDuration.TotalMilliseconds is < 3 or > int.MaxValue || renewInterval <= TimeSpan.Zero ||
@@ -354,7 +353,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
             try
             {
                 var reservation = (string?)await EvaluateAsync(RedisListingScripts.Reserve, keys,
-                    [.. owner, reserved, _settings.RedisSizeLimit, scope.PayloadPrefix]);
+                    [.. owner, reserved, _settings.SizeLimit, scope.PayloadPrefix]);
                 if (reservation != "ok")
                 {
                     var reason = reservation == "budget" ? "budget_exhausted" : "write_race";

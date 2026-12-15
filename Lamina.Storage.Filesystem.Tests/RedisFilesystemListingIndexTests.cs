@@ -375,7 +375,7 @@ public sealed class RedisFilesystemListingIndexTests
     [RedisFact]
     public async Task RemoteBudgetIsSharedAcrossReplicasAndKeepsExistingIndex()
     {
-        await using var redis = await Replicas.ConnectAsync(new FilesystemListingIndexSettings { RedisSizeLimit = 4096 });
+        await using var redis = await Replicas.ConnectAsync(new FilesystemListingIndexSettings { SizeLimit = 4096 });
         var query = new ListingQuery(BucketType.GeneralPurpose);
         string[] names = [new string('a', 512)];
         await Get(redis.A, Bucket, query, query, names);
@@ -401,7 +401,7 @@ public sealed class RedisFilesystemListingIndexTests
     {
         await using var redis = await Replicas.ConnectAsync(new FilesystemListingIndexSettings
         {
-            RedisSizeLimit = 4096,
+            SizeLimit = 4096,
             SlidingExpirationSeconds = 1,
             AbsoluteExpirationSeconds = 30
         });

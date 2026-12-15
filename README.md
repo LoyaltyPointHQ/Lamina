@@ -421,7 +421,7 @@ Redis locking without indexing.
 |---|---|
 | `Redis:*` | `StorageCoordinator:Drivers:Redis:*` |
 | `ListingIndex:*` | `StorageCoordinator:ListingIndex:*` |
-| `ListingIndex:RedisSizeLimit` | `StorageCoordinator:Drivers:Redis:ListingIndexSizeLimit` |
+| `ListingIndex:RedisSizeLimit`, `StorageCoordinator:Drivers:Redis:ListingIndexSizeLimit` | removed; use `StorageCoordinator:ListingIndex:SizeLimit` |
 | `FilesystemScans:*` | `StorageCoordinator:Scans:*` |
 | `FilesystemListingReads:*` | `StorageCoordinator:ListingReads:*` |
 
@@ -474,8 +474,9 @@ Keep the configured temporary-file prefix (without glob wildcards) and inline me
 directory as single path components. The internal metadata tree must not alias visible
 data through symlinks or bind mounts. All replicas must observe the same filesystem
 namespace; invalidating an index cannot override filesystem client caching.
-`StorageCoordinator:Drivers:Redis:ListingIndexSizeLimit` sets the estimated aggregate byte budget per storage namespace,
-including builds (default 128 MiB). Concurrent LIST requests for the same index scope wait
+`StorageCoordinator:ListingIndex:SizeLimit` sets the estimated byte budget of the index (default 128 MiB, at most 1 TiB).
+With the Redis driver it is the aggregate budget per storage namespace, including builds, and also
+bounds each replica's local build workspace. There is no separate Redis-specific size limit. Concurrent LIST requests for the same index scope wait
 for one build across replicas, then read their own page from Redis. The configured
 `StorageCoordinator:ListingIndex:MaxConcurrentBuilds` limits builds across different scopes. Waiters do not
 hold filesystem scan slots; their queue is bounded per replica by
