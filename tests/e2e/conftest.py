@@ -1,7 +1,9 @@
 """Real-process E2E harness. No externally supplied endpoints or credentials.
 
 Every mutable runtime file lives in an owned TemporaryDirectory under /tmp.
-Only the child process/container created here is stopped; user storage is never touched.
+Only the child process/containers created here are stopped; user storage is never touched.
+By default one ephemeral Redis container serves the whole session as the storage
+coordinator; each profile gets its own key prefix.
 """
 
 from contextlib import closing, contextmanager
@@ -25,6 +27,8 @@ from botocore.config import Config
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
+REDIS_IMAGE = "docker.io/library/redis:7.4.12-alpine"
+POSTGRES_IMAGE = "docker.io/library/postgres:17.6"
 
 
 @dataclass(frozen=True)
@@ -71,6 +75,12 @@ def pytest_addoption(parser):
         "--lamina-dll", help="Use an already built Lamina.dll (otherwise build Release once)"
     )
     group.addoption("--container-engine", default="podman", choices=("podman", "docker"))
+    group.addoption(
+        "--coordinator",
+        default="Redis",
+        choices=("Redis", "InMemory"),
+        help="StorageCoordinator driver; Redis (default) starts one ephemeral container",
+    )
 
 
 def pytest_generate_tests(metafunc):
@@ -177,6 +187,88 @@ def lamina_dll(request):
     return dll
 
 
+def remove_container(engine, name):
+    # Exact UUID-owned name only; never prune volumes or stop unrelated containers.
+    result = subprocess.run(
+        [engine, "rm", "--force", name], capture_output=True, text=True, timeout=30
+    )
+    if result.returncode and "no such" not in result.stderr.lower():
+        pytest.fail(f"Could not remove E2E container {name}: {result.stderr}")
+
+
+@dataclass(frozen=True)
+class Redis:
+    engine: str
+    container: str
+    connection: str
+
+    def keys(self, prefix):
+        result = subprocess.run(
+            [self.engine, "exec", self.container, "redis-cli", "--scan", "--pattern", prefix + "*"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        return set(result.stdout.split())
+
+
+@pytest.fixture(scope="session")
+def redis(request):
+    """One ephemeral, unauthenticated, loopback-only Redis for the whole session."""
+    if request.config.getoption("--coordinator") != "Redis":
+        yield None
+        return
+    engine = request.config.getoption("--container-engine")
+    if not shutil.which(engine):
+        pytest.fail(f"{engine} is required for the Redis coordinator; use --coordinator InMemory")
+    name = "lamina-e2e-redis-" + uuid.uuid4().hex
+    command = [
+        engine,
+        "run",
+        "--detach",
+        "--rm",
+        "--name",
+        name,
+        "--label",
+        "lamina.e2e=true",
+        "--tmpfs",
+        "/data:rw",
+        "-p",
+        "127.0.0.1::6379",
+        REDIS_IMAGE,
+        "redis-server",
+        "--save",
+        "",
+        "--appendonly",
+        "no",
+    ]
+    try:
+        subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            ready = subprocess.run(
+                [engine, "exec", name, "redis-cli", "ping"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if ready.returncode == 0 and ready.stdout.strip() == "PONG":
+                break
+            time.sleep(0.25)
+        else:
+            pytest.fail("E2E Redis did not become ready in 60 seconds")
+        port = (
+            subprocess.check_output([engine, "port", name, "6379/tcp"], text=True, timeout=10)
+            .strip()
+            .splitlines()[0]
+            .rsplit(":", 1)[1]
+        )
+        yield Redis(engine, name, f"127.0.0.1:{port}")
+    finally:
+        remove_container(engine, name)
+
+
 @contextmanager
 def postgres(storage, root, engine):
     if storage.provider != "PostgreSQL":
@@ -209,7 +301,7 @@ def postgres(storage, root, engine):
         "POSTGRES_DB=lamina",
         "-p",
         "127.0.0.1::5432",
-        "docker.io/library/postgres:17.6",
+        POSTGRES_IMAGE,
     ]
     try:
         subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
@@ -232,17 +324,15 @@ def postgres(storage, root, engine):
         )
         yield f"Host=127.0.0.1;Port={port};Database=lamina;Username=postgres"
     finally:
-        # Exact UUID-owned name only; never prune volumes or stop unrelated containers.
-        result = subprocess.run(
-            [engine, "rm", "--force", name], capture_output=True, text=True, timeout=30
-        )
-        if result.returncode and "no such" not in result.stderr.lower():
-            pytest.fail(f"Could not remove E2E container {name}: {result.stderr}")
+        remove_container(engine, name)
 
 
 class Server:
-    def __init__(self, dll, root, storage, connection):
+    def __init__(self, dll, root, storage, connection, redis=None):
         self.dll, self.root, self.storage = dll, root, storage
+        self.redis = redis
+        # Unique per profile, kept across restarts: the shared Redis outlives the process.
+        self.redis_prefix = "e2e-" + uuid.uuid4().hex
         self.data_dir, self.metadata_dir = root / "data", root / "metadata"
         self.data_dir.mkdir()
         self.metadata_dir.mkdir()
@@ -265,7 +355,7 @@ class Server:
                 "FilesystemStorage__DataDirectory": str(self.data_dir),
                 "FilesystemStorage__MetadataDirectory": str(self.metadata_dir),
                 "FilesystemStorage__MetadataMode": storage.mode,
-                "StorageCoordinator__Driver": "InMemory",
+                "StorageCoordinator__Driver": "Redis" if redis else "InMemory",
                 "Authentication__Enabled": "true",
                 "Authentication__Users__0__AccessKeyId": self.access_key,
                 "Authentication__Users__0__SecretAccessKey": self.secret_key,
@@ -287,6 +377,13 @@ class Server:
                 "SqlStorage__EnableSensitiveDataLogging": "false",
             }
         )
+        if redis:
+            self.env.update(
+                {
+                    "StorageCoordinator__Drivers__Redis__ConnectionString": redis.connection,
+                    "StorageCoordinator__Drivers__Redis__KeyPrefix": self.redis_prefix,
+                }
+            )
         if storage.provider:
             self.env.update(
                 {
@@ -372,7 +469,7 @@ class Server:
 
 
 @pytest.fixture(scope="session")
-def server(storage, runtime_root, lamina_dll, request):
+def server(storage, runtime_root, lamina_dll, redis, request):
     with tempfile.TemporaryDirectory(prefix=storage.name + "-", dir=runtime_root) as path:
         root = Path(path)
         if storage.mode == "Xattr":
@@ -386,7 +483,7 @@ def server(storage, runtime_root, lamina_dll, request):
             finally:
                 probe.unlink()
         with postgres(storage, root, request.config.getoption("--container-engine")) as connection:
-            instance = Server(lamina_dll, root, storage, connection)
+            instance = Server(lamina_dll, root, storage, connection, redis)
             try:
                 instance.start()
                 yield instance

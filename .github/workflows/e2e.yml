@@ -51,7 +51,8 @@ jobs:
           uv run --project tests/e2e --locked ruff check tests/e2e
           uv run --project tests/e2e --locked ruff format --check tests/e2e
       - name: Run real-client E2E
-        # Hosted runners provide Docker; locally the harness defaults to rootless Podman.
+        # Hosted runners provide Docker (PostgreSQL and the Redis coordinator);
+        # locally the harness defaults to rootless Podman.
         run: >-
           uv run --project tests/e2e --locked pytest tests/e2e
           --storage '${{ matrix.storage }}' --container-engine docker

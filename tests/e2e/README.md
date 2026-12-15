@@ -33,6 +33,9 @@ uv run --project tests/e2e --locked pytest tests/e2e --storage-matrix local
 # All 11 combinations, including ephemeral PostgreSQL (rootless Podman by default).
 uv run --project tests/e2e --locked pytest tests/e2e --storage-matrix all
 
+# Without a container engine: the in-process coordinator instead of Redis.
+uv run --project tests/e2e --locked pytest tests/e2e --storage-matrix local --coordinator InMemory
+
 # Individual/repeated combinations.
 uv run --project tests/e2e --locked pytest tests/e2e --storage fs-inline --storage fs-xattr
 
@@ -48,6 +51,13 @@ uv run --project tests/e2e --locked pytest tests/e2e \
 uv run --project tests/e2e --locked python tests/e2e/render_report.py \
   e2e-results.xml --output e2e-report.html
 ```
+
+Lamina runs with the **Redis storage coordinator** by default: the session
+starts one ephemeral, loopback-only Redis container (`redis:7.4.12-alpine`, no
+persistence, tmpfs) shared by all profiles, each with its own
+`StorageCoordinator:Drivers:Redis:KeyPrefix` that survives process restarts. On
+filesystem data this also puts the LIST name index in Redis.
+`--coordinator InMemory` restores the in-process coordinator and needs no container.
 
 Selected profiles require their prerequisites: missing CLI binaries, unsupported
 xattrs or an unavailable container engine are **errors**, not silent skips.
@@ -114,6 +124,11 @@ profile. Modern Linux tmpfs supports `user.*` xattrs; `/tmp` need not be tmpfs.
 - **Directory buckets:** Lamina's signed creation-header extension, HEAD headers,
   deterministic V2 pagination, combined prefix/object page limits, invalid
   arguments and the V1 `d1:` marker extension. Not AWS S3 Express CreateSession.
+- **Shared LIST index (Redis):** the index is created under the profile's Redis
+  prefix; V2 listings with and without delimiter/prefix match the expected state
+  after every PUT/DELETE in a randomized sequence, after copies and batch deletes,
+  and drop common prefixes once a subtree's last object is gone. Skipped with
+  `--coordinator InMemory` and on InMemory data.
 - **Storage:** direct filesystem add/change/delete with metadata refresh,
   repeated GET/HEAD after external changes verifying refreshed SHA256/ETag and
   preserved user metadata/tags/content type,
@@ -122,9 +137,9 @@ profile. Modern Linux tmpfs supports `user.*` xattrs; `/tmp` need not be tmpfs.
   incomplete multipart upload that is completed after restart.
 
 All selected profiles execute the same client/API cases. Only direct filesystem
-mutation tests on InMemory data, and persistence tests on volatile data or
-metadata, are skipped with explicit reasons. InMemory configurations still run
-all ordinary client/API cases.
+mutation and shared LIST index tests on InMemory data, and persistence tests on
+volatile data or metadata, are skipped with explicit reasons. InMemory
+configurations still run all ordinary client/API cases.
 
 ### Signed streaming contract
 
@@ -199,7 +214,7 @@ Protocol reference: [AWS SigV4 streaming and transfer length](https://docs.aws.a
 
 Pins: boto3 1.42.68 (full transitive versions/hashes in `uv.lock`), AWS CLI 2.34.7,
 rclone 1.73.1, MinIO mc release `RELEASE.2025-08-13T08-35-41Z` / source commit
-`7394ce0dd2a8`, PostgreSQL image `postgres:17.6`. The mc binary archive currently
+`7394ce0dd2a8`, PostgreSQL image `postgres:17.6`, Redis image `redis:7.4.12-alpine`. The mc binary archive currently
 returns HTTP 410; the installer builds that pinned Go module, verified by Go's
 checksum database. Its `--version` reports `DEVELOPMENT.GOGET`; `go version -m`
 records the exact source revision (also included in CI artifacts).
@@ -217,8 +232,8 @@ bash -n tests/e2e/install-clients.sh
 
 ## Boundaries
 
-This suite does not claim exhaustive deployment coverage. Redis/distributed
-locking, multi-replica behavior, NFS/CIFS mounts, TLS/HTTP2, Helm, network-fault
+This suite does not claim exhaustive deployment coverage. Redis runs as a single
+instance with one Lamina process: multi-replica behavior, Redis failures, NFS/CIFS mounts, TLS/HTTP2, Helm, network-fault
 injection and sustained large-scale load are outside this matrix. Cleanup and
 lifecycle-expiration background jobs are disabled for deterministic client tests;
 lifecycle **configuration** is covered, timed expiration is not. Metadata caching

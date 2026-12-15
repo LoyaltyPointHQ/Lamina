@@ -49,6 +49,10 @@ SCOPE = {
     "wewnętrznych, kasowanie bucketa z pustymi katalogami; restart procesu i trwałość "
     "danych, checksum, metadanych, tagów, lifecycle oraz niedokończonego multipart. "
     "Przypadki wymagające dysku/trwałości są jawnie pomijane w profilach ulotnych.",
+    "test_listing_index": "Współdzielony indeks LIST w Redisie (koordynator Redis, dane "
+    "Filesystem): indeks powstaje pod prefiksem profilu, a listowania z delimiterem i bez, "
+    "z prefiksami i bez, zgadzają się z oczekiwanym stanem po każdym PUT/DELETE, kopiowaniu "
+    "i usuwaniu wsadowym, także gdy znika ostatni obiekt poddrzewa.",
     "test_signed_streaming": "Signed aws-chunked przez przypięty MinIO mc: HTTP + SigV4, "
     "bez --checksum. Single PUT z --disable-multipart: pusty obiekt, 1 bajt, granice "
     "64 KiB, wiele chunków oraz duży plik; osobno podpisywane części multipart. "
@@ -208,10 +212,12 @@ def test_category(test):
         return 10, "Buckety Directory"
     if module == "test_storage":
         return 11, "Filesystem, trwałość i restart"
+    if module == "test_listing_index":
+        return 12, "Indeks LIST w Redisie"
     if module == "test_signed_streaming":
-        return 12, "Signed streaming (aws-chunked)"
+        return 13, "Signed streaming (aws-chunked)"
     if module != "test_s3_api":
-        return 13, "Pozostałe testy"
+        return 14, "Pozostałe testy"
     function = name.split("[", 1)[0]
     if function in {"test_bucket_lifecycle", "test_nonempty_bucket_cannot_be_deleted"}:
         return 1, "Operacje na bucketach"
@@ -400,14 +406,17 @@ def render(source, command=""):
             f"<dt><strong>{module}.py</strong> — {len(selected)} wpisów</dt><dd>{description}</dd>"
         )
     parts += [
-        "</dl><h3>Poza zakresem</h3><p>Redis / blokady rozproszone, wiele replik, NFS/CIFS, "
+        "</dl><h3>Koordynacja</h3><p>Domyślnie wszystkie profile działają z koordynatorem "
+        "Redis: jeden jednorazowy kontener na całą sesję, osobny prefiks kluczy per profil "
+        "(<code>--coordinator InMemory</code> wyłącza Redisa).</p>"
+        "<h3>Poza zakresem</h3><p>Wiele replik, awarie Redisa, NFS/CIFS, "
         "TLS/HTTP2, wdrożenie i Helm, awarie sieci oraz długotrwałe duże obciążenie. "
         "Zadania tła cleanup i lifecycle expiration są wyłączone: badamy konfigurację "
         "lifecycle, nie czasowe wygasanie. Directory oznacza rozszerzenie Laminy, "
         "nie pełny AWS S3 Express / CreateSession. Nie jest to certyfikacja całego S3.</p>"
         "<h3>Izolacja</h3><p>Harness tworzy własny storage i pliki klientów pod "
-        "/tmp/lamina-e2e-* i sprząta je w finalizerach; PostgreSQL jest jednorazowym "
-        "kontenerem. Sam XML nie stanowi niezależnego dowodu posprzątania hosta.</p>"
+        "/tmp/lamina-e2e-* i sprząta je w finalizerach; PostgreSQL i Redis są jednorazowymi "
+        "kontenerami. Sam XML nie stanowi niezależnego dowodu posprzątania hosta.</p>"
         "<h3>Wersje i odtwarzalność</h3><p>Wersje zależności są przypięte w "
         "<code>tests/e2e/pyproject.toml</code>, <code>tests/e2e/uv.lock</code> oraz "
         "<code>tests/e2e/install-clients.sh</code>. XML nie potwierdza wersji "
