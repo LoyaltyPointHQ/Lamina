@@ -61,6 +61,11 @@ internal static class MetricCatalog
         Add("listing.index.removals", "In-memory listing index generations discarded, counted once regardless of the number of waiting requests.", "reason", "state");
         Add("listing.index.redis_mutation_unconfirmed", "Shared LIST mutation markers whose creation or completion was not confirmed.", "phase");
         Add("listing.index.estimated_bytes", "Estimated memory retained by the listing index.");
+        Add("listing.index.incremental_updates", "Entries a change added to or removed from a live shared LIST index, or payloads it had to drop.", "op");
+        Add("listing.index.catchup_entries", "Journaled changes a shared LIST index build reconciled before publication.");
+        Add("listing.index.catchup.duration", "Time a shared LIST index build spent reconciling changes made during its scan.");
+        Add("listing.index.change_repairs", "Shared LIST changes completed on behalf of writers that did not finish them.");
+        Add("listing.index.journal_overflow", "Shared LIST change journal overflows that abandoned in-progress builds.");
         Add("listing.phase.duration", "Duration of each LIST processing phase; phases are not additive.", "phase", "outcome");
 
         meter = "Lamina.Integrity.Hashing";

@@ -32,7 +32,9 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
 
         await using (var write = await storage.BeginWriteAsync("bucket", "logs/object"))
         {
-            Assert.Equal([("bucket", true, false, false), ("bucket", true, false, true)], events);
+            // Creating the staging directory is an incremental change of that directory,
+            // not a volume-wide invalidation.
+            Assert.Equal([("bucket", false, false, false), ("bucket", false, false, true)], events);
             Assert.Equal(0, index.Active);
             events.Clear();
 
@@ -45,6 +47,7 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
 
         Assert.True(await storage.DeleteDataAsync("bucket", "logs/object"));
         Assert.Equal([("bucket", false, true, true), ("bucket", false, false, false)], events);
+        Assert.Equal(["logs/", "logs/object", "logs/object"], index.Changes);
 
         void Record(string bucket, bool volumeWide) =>
             events.Add((bucket, volumeWide, File.Exists(target), Directory.Exists(Path.GetDirectoryName(target))));
@@ -371,6 +374,9 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
         public Action<string, bool>? OnEnd { get; init; }
         public (string Bucket, string Prefix) LastScope { get; private set; }
 
+        /// <summary>Paths reported as incremental changes (directories end with '/').</summary>
+        public List<string> Changes { get; } = [];
+
         public ValueTask<IAsyncDisposable> BeginMutationAsync(string bucket, bool volumeWide, CancellationToken cancellationToken)
         {
             if (Reject) throw new StorageOverloadedException("Test fence unavailable.");
@@ -379,15 +385,27 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
             return ValueTask.FromResult<IAsyncDisposable>(new Mutation(this, bucket, volumeWide));
         }
 
+        public ValueTask<ISharedListingChangeScope> BeginChangeAsync(SharedListingChange change, CancellationToken cancellationToken)
+        {
+            if (Reject) throw new StorageOverloadedException("Test fence unavailable.");
+            OnBegin?.Invoke(change.Bucket, false);
+            Active++;
+            Changes.Add(change.IsDirectory ? change.RelativePath + "/" : change.RelativePath);
+            return ValueTask.FromResult<ISharedListingChangeScope>(new Mutation(this, change.Bucket, false));
+        }
+
         public Task<ListingCandidates> GetAsync(string bucket, ListingQuery query, ListingQuery indexQuery,
-            IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, CancellationToken cancellationToken)
+            IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, CancellationToken cancellationToken,
+            Func<ListingEntry, bool>? probe = null)
         {
             LastScope = (bucket, indexQuery.Prefix);
             return Task.FromResult(indexScan((_, _) => { }, null, cancellationToken).Page);
         }
 
-        private sealed class Mutation(TestSharedIndex index, string bucket, bool volumeWide) : IAsyncDisposable
+        private sealed class Mutation(TestSharedIndex index, string bucket, bool volumeWide) : ISharedListingChangeScope
         {
+            public void MarkChanged() { }
+
             public ValueTask DisposeAsync()
             {
                 index.Active--;

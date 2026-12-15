@@ -48,9 +48,10 @@ public enum FilesystemMutationIntent
     PruneExistingDirectory
 }
 
+/// <param name="PathIsDirectory">True when <paramref name="Path"/> names a directory rather than a file.</param>
 public readonly record struct FilesystemMutation(string Bucket, string BucketPath, string? Key = null,
     FilesystemMutationKind Kind = FilesystemMutationKind.Object, bool VolumeWide = false, bool InvalidateAllLocal = false,
-    string? Path = null, bool FollowsFileLink = false);
+    string? Path = null, bool FollowsFileLink = false, bool PathIsDirectory = false);
 
 public interface IFilesystemMutationScope : IAsyncDisposable
 {

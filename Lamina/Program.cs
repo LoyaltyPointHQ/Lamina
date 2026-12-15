@@ -129,7 +129,8 @@ builder.Services.AddStorageCoordinatorDriver<RedisStorageCoordinationDriver>("Re
     var loggerFactory = provider.GetRequiredService<ILoggerFactory>();
     return listingEnabled
         ? RedisStorageCoordinationDriver.CreateIndexed(connection, options, loggerFactory,
-            provider.GetRequiredService<IOptions<FilesystemListingIndexSettings>>(), provider.GetRequiredService<FilesystemScanCoordinator>())
+            provider.GetRequiredService<IOptions<FilesystemListingIndexSettings>>(), provider.GetRequiredService<FilesystemScanCoordinator>(),
+            provider.GetService<IOptions<FilesystemStorageSettings>>()?.Value)
         : new RedisStorageCoordinationDriver(connection, options, loggerFactory);
 }, requiresSharedListingValidation: true, validate: provider =>
 {

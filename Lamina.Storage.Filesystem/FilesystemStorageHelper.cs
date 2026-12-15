@@ -19,6 +19,23 @@ public static class FilesystemStorageHelper
             || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// True when the LIST entry still exists as the same kind: a file for an object, a directory
+    /// for a common prefix. Access and I/O failures propagate; only absence or a type mismatch is
+    /// evidence that the entry should be removed.
+    /// </summary>
+    internal static bool ProbeListingEntry(string bucketPath, Lamina.Storage.Core.Listing.ListingEntry entry)
+    {
+        try
+        {
+            var path = Path.TrimEndingDirectorySeparator(Path.Combine(bucketPath, entry.Name));
+            var attributes = File.GetAttributes(path);
+            return ((attributes & FileAttributes.Directory) != 0) == entry.IsCommonPrefix;
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+    }
+
     internal static (long Size, DateTime LastModified)? StatFile(string path, string operation) =>
         StorageMetrics.ObserveIo<(long, DateTime)?>(operation, () =>
         {

@@ -1,6 +1,11 @@
 namespace Lamina.Storage.Filesystem;
 
 /// <summary>Single-primary Redis transactions for the disposable LIST index.</summary>
+/// <remarks>
+/// Scripts derive per-scope keys from a scope base name (payloads, their applied-sequence and
+/// folded-name companions, manifests). This requires a standalone primary, which the index
+/// already verifies before use.
+/// </remarks>
 internal static class RedisListingScripts
 {
     // StackExchange.Redis gates the general-purpose IServer.Info API behind
@@ -11,6 +16,13 @@ internal static class RedisListingScripts
         """;
 
     private const string State = """
+        local function now_ms()
+            local t = redis.call('TIME')
+            return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+        end
+        local function expires_at(key, deadline)
+            redis.call('PEXPIREAT', key, string.format('%.0f', deadline))
+        end
         local function current_epoch()
             local epoch = redis.call('GET', KEYS[1])
             if epoch and #epoch == 32 and string.match(epoch, '^[0-9a-fA-F]+$') and
@@ -22,11 +34,18 @@ internal static class RedisListingScripts
             redis.call('SET', KEYS[1], candidate)
             return candidate
         end
+        -- Coarse mutation markers are fields other than epoch/generation; their value is the
+        -- marker's deadline. An expired marker (a crashed writer) no longer fences anything.
         local function generation(key, epoch)
-            if redis.call('HGET', key, 'epoch') == epoch then
-                return redis.call('HGET', key, 'generation'), redis.call('HLEN', key) > 2
+            if redis.call('HGET', key, 'epoch') ~= epoch then return false, false end
+            local fields = redis.call('HGETALL', key)
+            local now, gen, dirty = now_ms(), false, false
+            for i = 1, #fields, 2 do
+                local field = fields[i]
+                if field == 'generation' then gen = fields[i + 1]
+                elseif field ~= 'epoch' and (tonumber(fields[i + 1]) or 0) > now then dirty = true end
             end
-            return false, false
+            return gen, dirty
         end
         local function initialize(key, epoch, token, lifetime)
             local gen = generation(key, epoch)
@@ -38,15 +57,41 @@ internal static class RedisListingScripts
             if redis.call('PTTL', key) < tonumber(lifetime) then redis.call('PEXPIRE', key, lifetime) end
             return gen
         end
+        local function uncharge_in(charges, deadlines, id)
+            local bytes = redis.call('HGET', charges, id)
+            if bytes then
+                redis.call('HINCRBY', charges, 'used', -tonumber(bytes))
+                redis.call('HDEL', charges, id)
+            end
+            redis.call('ZREM', deadlines, id)
+        end
+        -- A finished or abandoned build no longer needs journal entries it has not consumed.
+        local function finish_catchup_in(catchup, catchup_deadlines, journal, id)
+            redis.call('ZREM', catchup, id)
+            redis.call('ZREM', catchup_deadlines, id)
+            local first = redis.call('ZRANGE', catchup, 0, 0, 'WITHSCORES')
+            if #first == 0 then
+                redis.call('DEL', journal)
+            else
+                redis.call('XTRIM', journal, 'MINID', string.format('%.0f', tonumber(first[2]) + 1))
+            end
+        end
+        local function expire_catchups_in(catchup, catchup_deadlines, journal, now)
+            for _, id in ipairs(redis.call('ZRANGEBYSCORE', catchup_deadlines, '-inf', now, 'LIMIT', 0, 64)) do
+                finish_catchup_in(catchup, catchup_deadlines, journal, id)
+            end
+        end
         """ + "\n";
 
-    // KEYS: epoch, mutation state. ARGV: mutation ID (also a fresh generation).
+    // Coarse invalidation of a bucket or of every bucket.
+    // KEYS: epoch, mutation state. ARGV: mutation ID (also a fresh generation), marker lifetime.
     internal const string BeginMutation = State + """
         local epoch = ensure_epoch(ARGV[1])
         if redis.call('HGET', KEYS[2], 'epoch') ~= epoch then redis.call('DEL', KEYS[2]) end
-        -- A potentially paused writer must never become untracked just because time passes.
-        redis.call('PERSIST', KEYS[2])
-        redis.call('HSET', KEYS[2], 'epoch', epoch, 'generation', ARGV[1], ARGV[1], '1')
+        local lifetime = tonumber(ARGV[2])
+        redis.call('HSET', KEYS[2], 'epoch', epoch, 'generation', ARGV[1], ARGV[1], string.format('%.0f', now_ms() + lifetime))
+        local ttl = redis.call('PTTL', KEYS[2])
+        if ttl >= 0 and ttl < lifetime then redis.call('PEXPIRE', KEYS[2], lifetime) end
         return epoch
         """;
 
@@ -55,44 +100,44 @@ internal static class RedisListingScripts
         local epoch = current_epoch()
         -- With no current state, no ready or in-progress index can reference it.
         if not epoch or redis.call('HGET', KEYS[2], 'epoch') ~= epoch then return 1 end
-        -- The disk change still invalidates the current generation after an epoch loss,
-        -- but it never clears a marker owned by a different mutation or epoch.
+        -- The disk change still invalidates the current generation after an epoch loss or
+        -- after its marker expired, but it never clears a marker owned by another mutation.
         redis.call('HSET', KEYS[2], 'generation', ARGV[3])
         if epoch == ARGV[1] then redis.call('HDEL', KEYS[2], ARGV[2]) end
-        if redis.call('HLEN', KEYS[2]) == 2 then redis.call('PEXPIRE', KEYS[2], ARGV[4]) end
+        local fields = redis.call('HGETALL', KEYS[2])
+        local now, live = now_ms(), false
+        for i = 1, #fields, 2 do
+            local field = fields[i]
+            if field ~= 'epoch' and field ~= 'generation' then
+                if (tonumber(fields[i + 1]) or 0) > now then live = true else redis.call('HDEL', KEYS[2], field) end
+            end
+        end
+        if not live then redis.call('PEXPIRE', KEYS[2], ARGV[4]) end
         return 1
         """;
 
-    // Scope KEYS: epoch, volume state, bucket state, manifest, scope lease,
-    // volume lease deadlines, reservation charges, reservation deadlines.
+    // Scope KEYS: epoch, volume state, bucket state, manifest, scope lease, volume build slots,
+    // reservation charges, reservation deadlines, bucket scope registry, bucket change sequence,
+    // bucket catch-up builds (build ID -> starting sequence), their deadlines, bucket change
+    // journal, scope staging state.
     private const string Scope = State + """
-        local function now_ms()
-            local t = redis.call('TIME')
-            return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-        end
-        local function expires_at(key, deadline)
-            redis.call('PEXPIREAT', key, string.format('%.0f', deadline))
-        end
         local function retain_charge_until(id, deadline)
             -- In case a later command fails, keep accounting for any payload that
             -- might still have its previous (longer) TTL.
             local previous = tonumber(redis.call('ZSCORE', KEYS[8], id)) or 0
             redis.call('ZADD', KEYS[8], math.max(previous, deadline), id)
         end
-        local function uncharge(id)
-            local bytes = redis.call('HGET', KEYS[7], id)
-            if bytes then
-                redis.call('HINCRBY', KEYS[7], 'used', -tonumber(bytes))
-                redis.call('HDEL', KEYS[7], id)
-            end
-            redis.call('ZREM', KEYS[8], id)
+        local function uncharge(id) uncharge_in(KEYS[7], KEYS[8], id) end
+        local function finish_catchup(id) finish_catchup_in(KEYS[11], KEYS[12], KEYS[13], id) end
+        local function unlink_payload(payload)
+            redis.call('UNLINK', payload, payload .. ':applied', payload .. ':folded')
         end
         """ + "\n";
 
     // ARGV: payload key prefix, lower/upper lex bounds, candidate limit, idle TTL,
     // build ID, absolute TTL, build lease TTL, concurrent build limit,
-    // whether this call is allowed to acquire a build lease.
-    // KEYS[9] is a short-lived, generation-fenced uncacheable marker.
+    // whether this call is allowed to acquire a build lease, scope base name, registry record.
+    // KEYS[15] is a short-lived, generation-fenced uncacheable marker.
     internal const string ReadOrAcquire = Scope + """
         local epoch = ensure_epoch(ARGV[6])
         local volume, volume_dirty = generation(KEYS[2], epoch)
@@ -111,12 +156,16 @@ internal static class RedisListingScripts
                 retain_charge_until(m[4], expires)
                 expires_at(KEYS[4], expires)
                 expires_at(payload, expires)
+                expires_at(payload .. ':applied', expires)
+                expires_at(payload .. ':folded', expires)
                 redis.call('ZADD', KEYS[8], expires, m[4])
+                -- Writers find the scopes they must keep up to date through the registry.
+                redis.call('HSET', KEYS[9], ARGV[11], ARGV[12])
                 return { 'hit', redis.call('ZRANGE', payload, ARGV[2], ARGV[3], 'BYLEX', 'LIMIT', 0, ARGV[4]) }
             end
         end
 
-        local negative = redis.call('HMGET', KEYS[9], 'epoch', 'volume', 'bucket', 'reason')
+        local negative = redis.call('HMGET', KEYS[15], 'epoch', 'volume', 'bucket', 'reason')
         if volume and bucket and negative[1] == epoch and negative[2] == volume and negative[3] == bucket and negative[4] then
             return { 'uncacheable', negative[4] }
         end
@@ -131,11 +180,25 @@ internal static class RedisListingScripts
         -- holding an old token in memory after a slow filesystem call.
         redis.call('ZADD', KEYS[6], now + tonumber(ARGV[8]), ARGV[6])
         redis.call('SET', KEYS[5], ARGV[6], 'PX', ARGV[8])
-        return { 'build', epoch, volume, bucket, string.format('%.0f', now + tonumber(ARGV[7])) }
+        -- From this sequence on every change in the bucket is journaled until the build
+        -- publishes; anything committed earlier happened on disk before its scan starts.
+        expire_catchups_in(KEYS[11], KEYS[12], KEYS[13], now)
+        -- Writers prune scopes that are no longer live; sample a few here as well so that
+        -- the registry of a bucket that is only read stays bounded.
+        for _, base in ipairs(redis.call('HRANDFIELD', KEYS[9], 4)) do
+            if redis.call('EXISTS', base .. ':manifest', base .. ':lease', base .. ':staging') == 0 then
+                redis.call('HDEL', KEYS[9], base)
+            end
+        end
+        local start = redis.call('GET', KEYS[10]) or '0'
+        redis.call('ZADD', KEYS[11], start, ARGV[6])
+        redis.call('ZADD', KEYS[12], now + tonumber(ARGV[8]), ARGV[6])
+        redis.call('HSET', KEYS[9], ARGV[11], ARGV[12])
+        return { 'build', epoch, volume, bucket, string.format('%.0f', now + tonumber(ARGV[7])), start }
         """;
 
-    // Upload/publish add KEYS[9] = staged payload. Shared ARGV: epoch, volume and
-    // bucket generations, owning build ID. Upload scripts only work while the
+    // Build scripts add KEYS[15] = staged payload, KEYS[16] = uncacheable marker. Shared ARGV:
+    // epoch, volume and bucket generations, owning build ID. Upload scripts only work while the
     // build's reservation and its scope lease are both live.
     private const string Build = Scope + """
         local function is_current()
@@ -159,24 +222,29 @@ internal static class RedisListingScripts
         if deadline <= now then return 0 end
         expires_at(KEYS[5], deadline)
         redis.call('ZADD', KEYS[6], deadline, ARGV[4])
+        redis.call('ZADD', KEYS[12], 'XX', deadline, ARGV[4])
+        if redis.call('HGET', KEYS[14], 'id') == ARGV[4] then expires_at(KEYS[14], deadline) end
         -- Reserve creates these only after the filesystem scan. Renew their
         -- lifetimes as one transaction if publication is still in progress.
         if redis.call('HGET', KEYS[7], ARGV[4]) then
             redis.call('ZADD', KEYS[8], deadline, ARGV[4])
-            if redis.call('EXISTS', KEYS[9]) == 1 then expires_at(KEYS[9], deadline) end
+            if redis.call('EXISTS', KEYS[15]) == 1 then
+                expires_at(KEYS[15], deadline)
+                expires_at(KEYS[15] .. ':applied', deadline)
+                expires_at(KEYS[15] .. ':folded', deadline)
+            end
         end
         return 1
         """;
 
-    // KEYS[10] is the uncacheable marker. A stale owner or a concurrent
-    // mutation cannot prevent a newer generation from being indexed.
+    // A stale owner or a concurrent mutation cannot prevent a newer generation from being indexed.
     internal const string MarkUncacheable = Build + """
         if not is_current() then return 0 end
         local now = now_ms()
         local lease_expiry = tonumber(redis.call('ZSCORE', KEYS[6], ARGV[4]))
         if not lease_expiry or lease_expiry <= now then return 0 end
-        redis.call('HSET', KEYS[10], 'epoch', ARGV[1], 'volume', ARGV[2], 'bucket', ARGV[3], 'reason', ARGV[5])
-        redis.call('PEXPIRE', KEYS[10], ARGV[6])
+        redis.call('HSET', KEYS[16], 'epoch', ARGV[1], 'volume', ARGV[2], 'bucket', ARGV[3], 'reason', ARGV[5])
+        redis.call('PEXPIRE', KEYS[16], ARGV[6])
         return 1
         """;
 
@@ -192,7 +260,7 @@ internal static class RedisListingScripts
         local old = redis.call('HGET', KEYS[4], 'id')
         if old then
             redis.call('DEL', KEYS[4])
-            redis.call('UNLINK', ARGV[7] .. old)
+            unlink_payload(ARGV[7] .. old)
             uncharge(old)
         end
         -- Bound Lua work. If the accounting has not caught up with expiries yet,
@@ -206,35 +274,59 @@ internal static class RedisListingScripts
         redis.call('ZADD', KEYS[8], lease_expiry, ARGV[4])
         -- Seed the staged set with a sentinel so no large upload is ever made
         -- to a key that has not already been given an expiration.
-        redis.call('ZADD', KEYS[9], 0, '')
-        expires_at(KEYS[9], lease_expiry)
+        redis.call('ZADD', KEYS[15], 0, '')
+        expires_at(KEYS[15], lease_expiry)
         return 'ok'
         """;
 
+    // Additional ARGV: member count N, N members, then folded/exact pairs for common prefixes.
     internal const string Append = Build + """
-        if not is_current() or not redis.call('ZSCORE', KEYS[9], '') then return 0 end
-        local args = {}
-        for i = 5, #ARGV do
-            args[#args + 1] = 0
-            args[#args + 1] = ARGV[i]
+        if not is_current() or not redis.call('ZSCORE', KEYS[15], '') then return 0 end
+        local count = tonumber(ARGV[5])
+        local members = {}
+        for i = 6, 5 + count do
+            members[#members + 1] = 0
+            members[#members + 1] = ARGV[i]
         end
-        redis.call('ZADD', KEYS[9], unpack(args))
+        if count > 0 then redis.call('ZADD', KEYS[15], unpack(members)) end
+        local folded = {}
+        for i = 6 + count, #ARGV do folded[#folded + 1] = ARGV[i] end
+        if #folded > 0 then
+            redis.call('HSET', KEYS[15] .. ':folded', unpack(folded))
+            redis.call('PEXPIRE', KEYS[15] .. ':folded', redis.call('PTTL', KEYS[15]))
+        end
         return 1
+        """;
+
+    // After the scan has been uploaded, writers apply their changes to the staged payload
+    // directly. Returns the last sequence the builder itself must reconcile from the journal.
+    internal const string OpenStaging = Build + """
+        if not is_current() or not redis.call('ZSCORE', KEYS[15], '') then return false end
+        local now = now_ms()
+        local lease_expiry = tonumber(redis.call('ZSCORE', KEYS[6], ARGV[4]))
+        if not lease_expiry or lease_expiry <= now then return false end
+        local watermark = redis.call('GET', KEYS[10]) or '0'
+        redis.call('HSET', KEYS[14], 'id', ARGV[4], 'watermark', watermark)
+        expires_at(KEYS[14], lease_expiry)
+        return watermark
         """;
 
     // Additional ARGV: remaining absolute lifetime, idle TTL, build deadline.
     internal const string Publish = Build + """
-        if not is_current() or not redis.call('ZSCORE', KEYS[9], '') then return 0 end
+        if not is_current() or not redis.call('ZSCORE', KEYS[15], '') then return 0 end
+        if redis.call('HGET', KEYS[14], 'id') ~= ARGV[4] then return 0 end
         if tonumber(ARGV[5]) <= 0 then return 0 end
         local now = now_ms()
         local absolute = math.min(now + tonumber(ARGV[5]), tonumber(ARGV[7]))
         if absolute <= now then return 0 end
         local expires = math.min(absolute, now + tonumber(ARGV[6]))
         retain_charge_until(ARGV[4], expires)
-        redis.call('ZREM', KEYS[9], '')
-        expires_at(KEYS[9], expires)
+        redis.call('ZREM', KEYS[15], '')
+        expires_at(KEYS[15], expires)
+        expires_at(KEYS[15] .. ':applied', expires)
+        expires_at(KEYS[15] .. ':folded', expires)
         redis.call('HSET', KEYS[4], 'epoch', ARGV[1], 'volume', ARGV[2], 'bucket', ARGV[3],
-            'id', ARGV[4], 'count', redis.call('ZCARD', KEYS[9]), 'absolute', string.format('%.0f', absolute))
+            'id', ARGV[4], 'count', redis.call('ZCARD', KEYS[15]), 'absolute', string.format('%.0f', absolute))
         expires_at(KEYS[4], expires)
         redis.call('ZADD', KEYS[8], expires, ARGV[4])
         -- The absolute lifetime is measured from the beginning of the scan, not
@@ -242,22 +334,207 @@ internal static class RedisListingScripts
         if redis.call('PTTL', KEYS[2]) < absolute - now then expires_at(KEYS[2], absolute) end
         if redis.call('PTTL', KEYS[3]) < absolute - now then expires_at(KEYS[3], absolute) end
         -- End the build lease atomically with publication. A racing renewal
-        -- cannot shorten or extend the published index's own lifetime.
+        -- cannot shorten or extend the published index's own lifetime. Writers now
+        -- update the published payload, which is the staged one.
         redis.call('DEL', KEYS[5])
+        redis.call('DEL', KEYS[14])
         redis.call('ZREM', KEYS[6], ARGV[4])
-        redis.call('DEL', KEYS[10])
+        redis.call('DEL', KEYS[16])
+        finish_catchup(ARGV[4])
         return 1
         """;
 
     // Checking the manifest makes cleanup safe even after a successful publish
-    // whose Redis response did not reach the caller.
+    // whose Redis response did not reach the caller. KEYS[15] is the build's payload.
     internal const string CloseBuild = Scope + """
         if redis.call('GET', KEYS[5]) == ARGV[1] then redis.call('DEL', KEYS[5]) end
         redis.call('ZREM', KEYS[6], ARGV[1])
+        if redis.call('HGET', KEYS[14], 'id') == ARGV[1] then redis.call('DEL', KEYS[14]) end
+        finish_catchup(ARGV[1])
         if redis.call('HGET', KEYS[4], 'id') ~= ARGV[1] then
-            redis.call('UNLINK', KEYS[9])
+            unlink_payload(KEYS[15])
             uncharge(ARGV[1])
         end
         return 1
+        """;
+
+    // Change KEYS: epoch, bucket scope registry, bucket change sequence, bucket catch-up builds,
+    // their deadlines, bucket change journal, in-flight changes, their deadlines,
+    // reservation charges, reservation deadlines.
+
+    // Registers a change before its disk work so that a crashed writer can be repaired.
+    // ARGV: change ID (also an epoch candidate), encoded change, lifetime.
+    internal const string BeginChange = State + """
+        local epoch = ensure_epoch(ARGV[1])
+        redis.call('HSET', KEYS[7], ARGV[1], ARGV[2])
+        redis.call('ZADD', KEYS[8], now_ms() + tonumber(ARGV[3]), ARGV[1])
+        return epoch
+        """;
+
+    // Releases a registered change whose disk work did not happen.
+    internal const string CancelChange = State + """
+        redis.call('HDEL', KEYS[7], ARGV[1])
+        redis.call('ZREM', KEYS[8], ARGV[1])
+        return 1
+        """;
+
+    // Orders a change after its disk work. ARGV: change ID, exact bucket, relative path,
+    // directory flag ('1'/'0'), folded relative path, journal capacity.
+    // Returns: sequence, concurrent-alias flag, journal overflow flag, then for each live scope
+    // its base name, registry record, published payload ID and staged payload ID ('' if none).
+    internal const string CommitChange = State + """
+        local epoch = current_epoch()
+        if not epoch then
+            redis.call('HDEL', KEYS[7], ARGV[1])
+            redis.call('ZREM', KEYS[8], ARGV[1])
+            return { '0', '0', '0' }
+        end
+        local now = now_ms()
+        local seq = redis.call('INCR', KEYS[3])
+        expire_catchups_in(KEYS[4], KEYS[5], KEYS[6], now)
+        local overflow = '0'
+        if redis.call('ZCARD', KEYS[4]) > 0 then
+            if redis.call('XLEN', KEYS[6]) >= tonumber(ARGV[6]) then
+                -- Abandon every catch-up rather than retain an unbounded journal. Builders
+                -- detect the missing entries and do not publish.
+                redis.call('DEL', KEYS[4], KEYS[5], KEYS[6])
+                overflow = '1'
+            else
+                redis.call('XADD', KEYS[6], string.format('%.0f', seq) .. '-0', 'b', ARGV[2], 'r', ARGV[3], 'd', ARGV[4])
+            end
+        end
+
+        -- Two in-flight changes of one name under different spellings may resolve to the
+        -- same file on a case-insensitive volume.
+        local alias = '0'
+        local same = ARGV[5] .. '\0'
+        local mine = same .. ARGV[2] .. '\0' .. ARGV[3] .. '\0'
+        local inflight = redis.call('HGETALL', KEYS[7])
+        for i = 1, #inflight, 2 do
+            local other = inflight[i + 1]
+            if inflight[i] ~= ARGV[1] and string.sub(other, 1, #same) == same and string.sub(other, 1, #mine) ~= mine then
+                alias = '1'
+            end
+        end
+
+        local result = { string.format('%.0f', seq), alias, overflow }
+        local registry = redis.call('HGETALL', KEYS[2])
+        local payloads = false
+        for i = 1, #registry, 2 do
+            local base = registry[i]
+            local ready = redis.call('HGET', base .. ':manifest', 'id')
+            local staged = redis.call('HGET', base .. ':staging', 'id')
+            if ready or staged or redis.call('EXISTS', base .. ':lease') == 1 then
+                payloads = payloads or ready or staged
+                result[#result + 1] = base
+                result[#result + 1] = registry[i + 1]
+                result[#result + 1] = ready or ''
+                result[#result + 1] = staged or ''
+            else
+                redis.call('HDEL', KEYS[2], base)
+            end
+        end
+        -- A build that has not staged its payload yet reconciles this change from the journal.
+        if not payloads then
+            redis.call('HDEL', KEYS[7], ARGV[1])
+            redis.call('ZREM', KEYS[8], ARGV[1])
+        end
+        return result
+        """;
+
+    // Applies probed entries to published or staged payloads. ARGV: change ID ('' for a
+    // builder), namespace budget, then six values per entry: sequence, scope base, payload ID,
+    // member, state ('1' exists, '0' absent, 'x' drop the payload), folded name ('' for objects).
+    // A stale sequence never overwrites a newer probe of the same member.
+    // Returns: added, removed, dropped payloads.
+    internal const string ApplyChange = State + """
+        local added, removed, dropped = 0, 0, 0
+        local gone = {}
+        local budget = tonumber(ARGV[2])
+        local function drop(base, id, payload)
+            if redis.call('HGET', base .. ':manifest', 'id') == id then redis.call('DEL', base .. ':manifest') end
+            if redis.call('HGET', base .. ':staging', 'id') == id then redis.call('DEL', base .. ':staging') end
+            redis.call('UNLINK', payload, payload .. ':applied', payload .. ':folded')
+            uncharge_in(KEYS[9], KEYS[10], id)
+            gone[payload] = true
+            dropped = dropped + 1
+        end
+        for i = 3, #ARGV, 6 do
+            local seq, base, id, member, state, folded =
+                tonumber(ARGV[i]), ARGV[i + 1], ARGV[i + 2], ARGV[i + 3], ARGV[i + 4], ARGV[i + 5]
+            local payload = base .. ':names:' .. id
+            if not gone[payload] then
+                -- An empty published payload has no Redis key; its manifest carries the lifetime.
+                local ready = redis.call('HGET', base .. ':manifest', 'id') == id
+                local staged = redis.call('HGET', base .. ':staging', 'id') == id
+                if ready or staged then
+                    if state == 'x' then
+                        drop(base, id, payload)
+                    else
+                        local applied = payload .. ':applied'
+                        local previous = tonumber(redis.call('HGET', applied, member)) or -1
+                        if seq > previous then
+                            local ttl = redis.call('PTTL', ready and (base .. ':manifest') or payload)
+                            redis.call('HSET', applied, member, string.format('%.0f', seq))
+                            if ttl > 0 then redis.call('PEXPIRE', applied, ttl) end
+                            local present = redis.call('ZSCORE', payload, member)
+                            local cost = 256 + 4 * #member
+                            if state == '1' and not present then
+                                local existing = folded ~= '' and redis.call('HGET', payload .. ':folded', folded)
+                                local used = tonumber(redis.call('HGET', KEYS[9], 'used')) or 0
+                                if (existing and existing ~= member) or used + cost > budget then
+                                    drop(base, id, payload)
+                                else
+                                    redis.call('HINCRBY', KEYS[9], id, cost)
+                                    redis.call('HINCRBY', KEYS[9], 'used', cost)
+                                    redis.call('ZADD', payload, 0, member)
+                                    if ttl > 0 and redis.call('PTTL', payload) < 0 then redis.call('PEXPIRE', payload, ttl) end
+                                    if folded ~= '' then
+                                        redis.call('HSET', payload .. ':folded', folded, member)
+                                        if ttl > 0 then redis.call('PEXPIRE', payload .. ':folded', ttl) end
+                                    end
+                                    if ready then redis.call('HINCRBY', base .. ':manifest', 'count', 1) end
+                                    added = added + 1
+                                end
+                            elseif state == '0' and present then
+                                redis.call('ZREM', payload, member)
+                                if redis.call('HGET', KEYS[9], id) then
+                                    redis.call('HINCRBY', KEYS[9], id, -cost)
+                                    redis.call('HINCRBY', KEYS[9], 'used', -cost)
+                                end
+                                if folded ~= '' and redis.call('HGET', payload .. ':folded', folded) == member then
+                                    redis.call('HDEL', payload .. ':folded', folded)
+                                end
+                                if ready then redis.call('HINCRBY', base .. ':manifest', 'count', -1) end
+                                removed = removed + 1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if ARGV[1] ~= '' then
+            redis.call('HDEL', KEYS[7], ARGV[1])
+            redis.call('ZREM', KEYS[8], ARGV[1])
+        end
+        return { added, removed, dropped }
+        """;
+
+    // Claims changes whose writers did not finish in time, postponing them for the claimant.
+    // ARGV: limit, claim duration. Returns change ID / encoded change pairs.
+    internal const string ClaimExpiredChanges = State + """
+        local now = now_ms()
+        local result = {}
+        for _, id in ipairs(redis.call('ZRANGEBYSCORE', KEYS[8], '-inf', now, 'LIMIT', 0, tonumber(ARGV[1]))) do
+            local change = redis.call('HGET', KEYS[7], id)
+            if change then
+                redis.call('ZADD', KEYS[8], now + tonumber(ARGV[2]), id)
+                result[#result + 1] = id
+                result[#result + 1] = change
+            else
+                redis.call('ZREM', KEYS[8], id)
+            end
+        end
+        return result
         """;
 }

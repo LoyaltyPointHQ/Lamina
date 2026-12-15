@@ -38,10 +38,12 @@ public sealed class RedisStorageCoordinationDriver : IStorageCoordinationDriver
         ListingStrategy = index == null ? null : new SharedListingStrategy(index);
     }
 
+    /// <param name="storage">Internal metadata directory and temporary-file names, which LIST never shows.</param>
     public static RedisStorageCoordinationDriver CreateIndexed(ConnectionMultiplexer redis, IOptions<RedisSettings> settings,
-        ILoggerFactory loggerFactory, IOptions<FilesystemListingIndexSettings> listing, FilesystemScanCoordinator scans) =>
+        ILoggerFactory loggerFactory, IOptions<FilesystemListingIndexSettings> listing, FilesystemScanCoordinator scans,
+        FilesystemStorageSettings? storage = null) =>
         new(redis, settings, loggerFactory,
-            new RedisFilesystemListingIndex(redis, settings, listing, scans, loggerFactory.CreateLogger<RedisFilesystemListingIndex>()));
+            new RedisFilesystemListingIndex(redis, settings, listing, scans, loggerFactory.CreateLogger<RedisFilesystemListingIndex>(), storage));
 
     public ValueTask<IAsyncDisposable> AcquireFileAsync(string filePath, FileLockOperation operation, CancellationToken cancellationToken)
     {

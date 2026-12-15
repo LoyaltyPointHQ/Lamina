@@ -248,15 +248,19 @@ public sealed class RedisFilesystemListingRegressionTests
         var scopeId = FormattableString.Invariant($"{Bucket.Length}:{Bucket}:{(int)Scope.Order}:{Scope.Delimiter}:{Scope.Prefix}");
         var scope = root + ":index:" + Digest(scopeId);
         var namesPrefix = scope + ":names:";
-        RedisKey[] keys = [
+        var bucketRoot = root + ":bucket:" + Digest(Bucket.ToUpperInvariant());
+        RedisKey[] scopeKeys = [
             root + ":active", root + ":volume-state", root + ":bucket-state:" + Digest(Bucket.ToUpperInvariant()),
             scope + ":manifest", scope + ":lease", root + ":builds", root + ":charges", root + ":deadlines",
-            scope + ":uncacheable"
+            bucketRoot + ":scopes", bucketRoot + ":seq", bucketRoot + ":catchup", bucketRoot + ":catchup-deadlines",
+            bucketRoot + ":journal", scope + ":staging"
         ];
-        RedisKey[] uploadKeys = [.. keys[..8], namesPrefix + id, keys[8]];
+        RedisKey[] keys = [.. scopeKeys, scope + ":uncacheable"];
+        RedisKey[] uploadKeys = [.. scopeKeys, namesPrefix + id, scope + ":uncacheable"];
         var bounds = RedisListingEncoding.Bounds(Scope);
         var reply = (RedisResult[])(await db.ScriptEvaluateAsync(RedisListingScripts.ReadOrAcquire, keys,
-            [namesPrefix, bounds.Lower, bounds.Upper, Scope.CandidateLimit, 30_000, id, 120_000, 30_000, 2, "1"]))!;
+            [namesPrefix, bounds.Lower, bounds.Upper, Scope.CandidateLimit, 30_000, id, 120_000, 30_000, 2, "1",
+                scope, $"{Bucket}\0{(int)Scope.Order}\0\0{Scope.Prefix}"]))!;
         Assert.Equal("build", (string?)reply[0]);
         RedisValue[] owner = [(string?)reply[1], (string?)reply[2], (string?)reply[3], id];
         var hardDeadline = (long)reply[4];
@@ -266,14 +270,16 @@ public sealed class RedisFilesystemListingRegressionTests
             Scope.Order, RedisListingEncoding.MemberLength(name, Scope.Order))).ToArray();
         Assert.Equal("ok", (string?)await db.ScriptEvaluateAsync(RedisListingScripts.Reserve, uploadKeys,
             [.. owner, 100_000, 200_000, namesPrefix]));
-        Assert.Equal(1L, (long)await db.ScriptEvaluateAsync(RedisListingScripts.Append, uploadKeys, [.. owner, .. members[..256]]));
+        Assert.Equal(1L, (long)await db.ScriptEvaluateAsync(RedisListingScripts.Append, uploadKeys, [.. owner, 256, .. members[..256]]));
         var beforeRenewal = await ReadDeadlinesAsync();
         Assert.Equal(1L, (long)await db.ScriptEvaluateAsync(RedisListingScripts.Renew, uploadKeys, [.. owner, 60_000, hardDeadline]));
         var afterRenewal = await ReadDeadlinesAsync();
         Assert.True(afterRenewal[1] > beforeRenewal[1]);
         Assert.Equal(afterRenewal[1], afterRenewal[2]);
-        Assert.Equal(1L, (long)await db.ScriptEvaluateAsync(RedisListingScripts.Append, uploadKeys, [.. owner, .. members[256..]]));
+        Assert.Equal(1L, (long)await db.ScriptEvaluateAsync(RedisListingScripts.Append, uploadKeys,
+            [.. owner, members.Length - 256, .. members[256..]]));
 
+        Assert.False((await db.ScriptEvaluateAsync(RedisListingScripts.OpenStaging, uploadKeys, owner)).IsNull);
         Assert.Equal(1L, (long)await db.ScriptEvaluateAsync(RedisListingScripts.Publish, uploadKeys, [.. owner, 120_000, 30_000, hardDeadline]));
         Assert.False(await db.KeyExistsAsync(keys[4]));
         Assert.Null(await db.SortedSetScoreAsync(keys[5], id));
@@ -305,7 +311,7 @@ public sealed class RedisFilesystemListingRegressionTests
                     return now + ttl
                 end
                 return {deadline(KEYS[1]), deadline(KEYS[2]), tonumber(redis.call('ZSCORE', KEYS[3], ARGV[1]))}
-                """, [keys[3], uploadKeys[8], keys[7]], [id]))!;
+                """, [keys[3], uploadKeys[14], keys[7]], [id]))!;
             return raw.Select(value => (long)value).ToArray();
         }
     }
@@ -709,7 +715,7 @@ public sealed class RedisFilesystemListingRegressionTests
             _a = a;
             _b = b;
             _settings = new RedisSettings { KeyPrefix = $"test-{Guid.NewGuid():N}", Database = a.GetDatabase().Database };
-            _prefix = $"{_settings.KeyPrefix}:lamina:list:v1";
+            _prefix = $"{_settings.KeyPrefix}:lamina:list:v2";
             ScansA = NewScanCoordinator(scanConcurrency, scanQueueCapacity);
             var settings = Options.Create(new FilesystemListingIndexSettings
             {

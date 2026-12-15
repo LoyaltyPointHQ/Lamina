@@ -17,6 +17,11 @@ internal static class ListingMetrics
     internal static readonly UpDownCounter<long> RetainedBytes = Meter.CreateUpDownCounter<long>("listing.index.estimated_bytes", "By");
     private static readonly Histogram<double> ScanDuration = Meter.CreateHistogram<double>("listing.scan.duration", "ms");
     private static readonly Counter<long> ScannedEntries = Meter.CreateCounter<long>("listing.scan.entries");
+    private static readonly Counter<long> IncrementalUpdates = Meter.CreateCounter<long>("listing.index.incremental_updates");
+    private static readonly Counter<long> CatchUpEntries = Meter.CreateCounter<long>("listing.index.catchup_entries");
+    private static readonly Histogram<double> CatchUpDuration = Meter.CreateHistogram<double>("listing.index.catchup.duration", "ms");
+    private static readonly Counter<long> ChangeRepairs = Meter.CreateCounter<long>("listing.index.change_repairs");
+    private static readonly Counter<long> JournalOverflows = Meter.CreateCounter<long>("listing.index.journal_overflow");
 
     internal static void RecordScan(ListingStatistics statistics, long started)
     {
@@ -30,4 +35,21 @@ internal static class ListingMetrics
     internal static void RecordSharedWaiter(long change) => SharedWaiters.Add(change);
     internal static void RecordSharedWaitRejected() => SharedWaitRejected.Add(1);
     internal static void RecordUnconfirmedMutation(string phase) => UnconfirmedMutations.Add(1, new KeyValuePair<string, object?>("phase", phase));
+
+    /// <summary>Entries added to, removed from, or payloads dropped from a live shared index by changes.</summary>
+    internal static void RecordIncrementalUpdates(long added, long removed, long dropped)
+    {
+        if (added != 0) IncrementalUpdates.Add(added, new KeyValuePair<string, object?>("op", "add"));
+        if (removed != 0) IncrementalUpdates.Add(removed, new KeyValuePair<string, object?>("op", "remove"));
+        if (dropped != 0) IncrementalUpdates.Add(dropped, new KeyValuePair<string, object?>("op", "drop"));
+    }
+
+    internal static void RecordCatchUp(long entries, long started)
+    {
+        CatchUpEntries.Add(entries);
+        CatchUpDuration.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+    }
+
+    internal static void RecordChangeRepairs(long count) => ChangeRepairs.Add(count);
+    internal static void RecordJournalOverflow() => JournalOverflows.Add(1);
 }

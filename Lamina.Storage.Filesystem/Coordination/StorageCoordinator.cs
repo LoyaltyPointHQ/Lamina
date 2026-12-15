@@ -77,15 +77,17 @@ public sealed class StorageCoordinator(
             {
                 case FilesystemMutationIntent.EnsureDirectory:
                     // Skip mkdir entirely: checking first and then invoking a helper that
-                    // can recreate the directory would race outside the volume fence.
+                    // can recreate the directory would race outside the fence. The new
+                    // directories are reported as a change of this path: each indexed scope
+                    // above it re-probes the common prefix it projects to.
                     if (Directory.Exists(mutation.Path)) return NoMutation.Skipped;
-                    mutation = mutation with { VolumeWide = true };
+                    mutation = mutation with { PathIsDirectory = true };
                     break;
                 case FilesystemMutationIntent.WriteMayCreateParent:
                     canCreateParent = !Directory.Exists(parent);
                     mutation = mutation with
                     {
-                        VolumeWide = mutation.VolumeWide || canCreateParent ||
+                        VolumeWide = mutation.VolumeWide ||
                             (mutation.FollowsFileLink && new FileInfo(mutation.Path).LinkTarget != null)
                     };
                     break;

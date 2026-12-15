@@ -68,16 +68,39 @@ internal sealed class SharedListingStrategy(ISharedFilesystemListingIndex index)
     {
         var scope = ListingScope.Create(query, exactDirectoryPrefix: true);
         return index.GetAsync(bucket, query, scope, (observer, abandon, token) => scan(query, observer, abandon, token),
-            (observer, abandon, token) => scan(scope, observer, abandon, token), cancellationToken);
+            (observer, abandon, token) => scan(scope, observer, abandon, token), cancellationToken, exists);
     }
 
-    public async ValueTask<IFilesystemMutationScope> BeginMutationAsync(FilesystemMutation mutation, CancellationToken cancellationToken) =>
-        new SharedMutation(await index.BeginMutationAsync(mutation.Bucket, mutation.VolumeWide, cancellationToken));
+    public async ValueTask<IFilesystemMutationScope> BeginMutationAsync(FilesystemMutation mutation, CancellationToken cancellationToken)
+    {
+        if (!mutation.VolumeWide && mutation.Kind is not (FilesystemMutationKind.BucketCreated or FilesystemMutationKind.BucketDeleted)
+            && ChangedPath(mutation) is { } change)
+            return new SharedChange(await index.BeginChangeAsync(change, cancellationToken));
+        return new SharedMutation(await index.BeginMutationAsync(mutation.Bucket, mutation.VolumeWide, cancellationToken));
+    }
+
+    /// <summary>The bucket-relative path whose names the mutation can change, or null when it has none.</summary>
+    internal static SharedListingChange? ChangedPath(FilesystemMutation mutation)
+    {
+        if (mutation.Kind is FilesystemMutationKind.Object or FilesystemMutationKind.HiddenObject && mutation.Key is { } key)
+            return new(mutation.Bucket, mutation.BucketPath, key, key.EndsWith('/'));
+        if (mutation.Path is not { } path || FilesystemStorageHelper.IsOutsideBucket(mutation.BucketPath, path))
+            return null;
+        var relative = Path.GetRelativePath(mutation.BucketPath, path);
+        relative = relative == "." ? string.Empty : relative.Replace(Path.DirectorySeparatorChar, '/');
+        return new(mutation.Bucket, mutation.BucketPath, relative, mutation.PathIsDirectory);
+    }
 
     private sealed class SharedMutation(IAsyncDisposable lease) : IFilesystemMutationScope
     {
         public void MarkChanged() { }
         public ValueTask DisposeAsync() => lease.DisposeAsync();
+    }
+
+    private sealed class SharedChange(ISharedListingChangeScope change) : IFilesystemMutationScope
+    {
+        public void MarkChanged() => change.MarkChanged();
+        public ValueTask DisposeAsync() => change.DisposeAsync();
     }
 }
 

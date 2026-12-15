@@ -464,7 +464,9 @@ The index shares names and common prefixes, not object metadata or file contents
 reads at most one page of candidates from Redis and still stats files and reads metadata as
 before. `StorageCoordinator:Drivers:Redis:Database` selects the logical database for both locks and LIST (default `0`).
 `StorageCoordinator:Drivers:Redis:KeyPrefix` optionally prepends the same prefix to both sets of keys (default `""`).
-For example, `media` yields `media:lamina:lock:...` and `media:lamina:list:v1:...`.
+For example, `media` yields `media:lamina:lock:...` and `media:lamina:list:v2:...`.
+The `v2` LIST schema (incremental maintenance, below) does not share indexes with `v1`;
+replace every replica of a namespace together when upgrading across it.
 Deployments with different filesystems sharing a Redis server must use different databases
 or prefixes. A prefix must not contain a per-pod name or mount path.
 In Filesystem SeparateDirectory mode, data and metadata roots must be physically
@@ -500,17 +502,34 @@ in addition to the commands used by locks and the index. Automatic failover,
 dynamic policy changes, and restoring older Redis state are not supported in this mode.
 
 Lamina creates the index's internal epoch on demand, including after loss of the LIST epoch.
-No manual activation is required. Lamina marks visible filesystem mutations before the disk
-operation and invalidates the current generation on completion, even if the epoch changed.
-Completion does not clear other writers' markers. LIST name selection scans disk when Redis
-coordination is unavailable or the affected generation has active markers. New visible
-mutations cannot start without Redis coordination; LIST fallback does not bypass Redis locks.
+No manual activation is required.
 
-If the mutation marker was lost and the completion notification does not reach Redis, a rebuilt
-index can miss that change until its absolute lifetime expires. An orphaned marker that still
-exists does not expire on its own; LIST keeps scanning the affected scopes. Do not clear live
-coordination state. Changes made outside Lamina also become visible on index rebuild, not
-immediately.
+**Incremental maintenance.** The index assumes Lamina is the only writer of the filesystem.
+A change of one path (an object write or delete, an inline metadata sidecar, a created or
+pruned directory) does not invalidate indexes. Lamina registers it before the disk
+operation; after the operation it assigns the change a per-bucket sequence number, probes the
+one name the change can affect in each live scope (an object, or the common prefix of the
+directory below the scope) and adds or removes it. A probe never overrides the result of a
+probe with a higher sequence number, so concurrent writers of one directory converge on the
+filesystem state. A build records the sequence at which it started; changes committed during
+its scan are journaled in Redis and reconciled before publication, and once its payload is
+uploaded, writers update the staged payload directly. A build is therefore not abandoned
+because the bucket is being written to. A change whose writer stops before completing it is
+completed by a later LIST of the bucket once its registration expires (5 minutes).
+
+Coarse invalidation remains for events that are not changes of a path inside the bucket:
+bucket creation and deletion (that bucket only), aliases and links, and paths outside the
+bucket (every bucket). Lamina marks these before the disk operation and invalidates the
+current generation on completion, even if the epoch changed; LIST scans the affected scopes
+while a marker is active. A marker of a writer that never completes stops fencing after
+10 minutes. Scopes containing any symbolic link, including a dangling link to a file, are
+never indexed, because Lamina creating a directory elsewhere can change what the link shows.
+New visible mutations cannot start without Redis coordination; LIST fallback does not bypass
+Redis locks.
+
+Changes made outside Lamina become visible when the index expires
+(`StorageCoordinator:ListingIndex:SlidingExpirationSeconds` / `AbsoluteExpirationSeconds`)
+and is rebuilt, not immediately.
 
 **Index recovery does not recover publication locks.** Redis must not resume serving writers
 against reset lock state while earlier filesystem operations can still complete. If Redis loses

@@ -582,19 +582,10 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
             entry => ProbeListingEntry(bucketName, entry), cancellationToken, targetsInternalRoot: internalBucket);
     }
 
-    private bool ProbeListingEntry(string bucketName, ListingEntry entry)
-    {
-        // Exists hides access and I/O failures. Only genuine absence or a type
-        // mismatch is evidence that this object or common prefix should be removed.
-        try
-        {
-            var path = Path.TrimEndingDirectorySeparator(GetDataPath(bucketName, entry.Name));
-            var attributes = File.GetAttributes(path);
-            return ((attributes & FileAttributes.Directory) != 0) == entry.IsCommonPrefix;
-        }
-        catch (FileNotFoundException) { return false; }
-        catch (DirectoryNotFoundException) { return false; }
-    }
+    // Exists hides access and I/O failures. Only genuine absence or a type
+    // mismatch is evidence that this object or common prefix should be removed.
+    private bool ProbeListingEntry(string bucketName, ListingEntry entry) =>
+        FilesystemStorageHelper.ProbeListingEntry(Path.Combine(_dataDirectory, bucketName), entry);
 
     private ValueTask<IFilesystemMutationScope> BeginObjectMutationAsync(
         string bucket, string key, string path, CancellationToken token) =>

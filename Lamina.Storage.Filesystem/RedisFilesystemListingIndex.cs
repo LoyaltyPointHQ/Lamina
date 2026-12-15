@@ -1,5 +1,7 @@
 using Lamina.Storage.Filesystem.Coordination;
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using Lamina.Storage.Core;
@@ -12,12 +14,27 @@ using StackExchange.Redis;
 
 namespace Lamina.Storage.Filesystem;
 
-/// <summary>Disposable, versioned Redis pages. No remote index is copied into a replica's steady-state RAM.</summary>
+/// <summary>
+/// Disposable, versioned Redis pages. No remote index is copied into a replica's steady-state RAM.
+/// Lamina is assumed to be the only writer of the filesystem: each change it makes is applied to
+/// the live scopes it affects, and a build reconciles the changes made during its scan before it
+/// publishes. Only coarse events (bucket lifecycle, aliases) invalidate whole buckets.
+/// </summary>
 internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
 {
     private const int LeaseMilliseconds = 120_000;
     private const int UncacheableMilliseconds = 5_000;
     private const int UploadBatchSize = 256;
+    // A coarse marker outlives any ordinary bucket lifecycle or alias change. A crashed writer
+    // stops fencing after this long; its completion, if any, still invalidates.
+    private const long MarkerMilliseconds = 600_000;
+    // A change not completed within this time is completed by readers of its bucket.
+    private const long ChangeMilliseconds = 300_000;
+    private const long JournalCapacity = 262_144;
+    private const int CatchUpBatchSize = 1024;
+    private const int ApplyBatchSize = 256;
+    private const int RepairBatchSize = 32;
+    private static readonly TimeSpan RepairInterval = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan DefaultRenewInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan DefaultBusyPollInterval = TimeSpan.FromMilliseconds(250);
     private static readonly Version MinimumRedisVersion = new(6, 2);
@@ -36,19 +53,23 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
     private readonly TimeSpan _busyPollInterval;
     private readonly SemaphoreSlim _waitingBuilds;
     private readonly SemaphoreSlim _checkGate = new(1);
+    private readonly string _metadataDirectoryName;
+    private readonly string _tempPrefix;
+    private readonly ConcurrentDictionary<string, long> _nextRepair = new(StringComparer.Ordinal);
     private long _workspaceBytes;
     private long _verifiedUntil;
 
     public RedisFilesystemListingIndex(ConnectionMultiplexer redis, IOptions<RedisSettings> redisSettings,
-        IOptions<FilesystemListingIndexSettings> settings, FilesystemScanCoordinator scans, ILogger<RedisFilesystemListingIndex> logger)
+        IOptions<FilesystemListingIndexSettings> settings, FilesystemScanCoordinator scans, ILogger<RedisFilesystemListingIndex> logger,
+        FilesystemStorageSettings? storage = null)
         : this(redis, redisSettings, settings, scans, logger, TimeSpan.FromMilliseconds(LeaseMilliseconds),
-            DefaultRenewInterval, DefaultBusyPollInterval)
+            DefaultRenewInterval, DefaultBusyPollInterval, storage)
     {
     }
 
     internal RedisFilesystemListingIndex(ConnectionMultiplexer redis, IOptions<RedisSettings> redisSettings,
         IOptions<FilesystemListingIndexSettings> settings, FilesystemScanCoordinator scans, ILogger<RedisFilesystemListingIndex> logger,
-        TimeSpan leaseDuration, TimeSpan renewInterval, TimeSpan busyPollInterval)
+        TimeSpan leaseDuration, TimeSpan renewInterval, TimeSpan busyPollInterval, FilesystemStorageSettings? storage = null)
     {
         _redis = redis;
         var options = redisSettings.Value;
@@ -60,8 +81,12 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         if (leaseDuration.TotalMilliseconds is < 3 or > int.MaxValue || renewInterval <= TimeSpan.Zero ||
             renewInterval >= leaseDuration || busyPollInterval <= TimeSpan.Zero)
             throw new ArgumentException("Listing index lease and polling intervals must be positive and renewal must precede expiry.");
+        storage ??= new FilesystemStorageSettings();
+        _metadataDirectoryName = storage.InlineMetadataDirectoryName;
+        _tempPrefix = storage.TempFilePrefix;
         _database = redis.GetDatabase(options.Database);
-        _root = options.QualifyKey("lamina:list:v1");
+        // v2: indexes are maintained incrementally. Replicas must not mix this schema with v1.
+        _root = options.QualifyKey("lamina:list:v2");
         _epochKey = _root + ":active";
         _volume = _root + ":volume-state";
         _absoluteMilliseconds = _settings.AbsoluteExpirationSeconds * 1000L;
@@ -86,7 +111,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
                 cancellationToken.ThrowIfCancellationRequested();
                 // Await the acknowledgement before starting disk work. Timing out is
                 // not evidence that the command was never applied; an orphan is safe.
-                var epoch = (string?)await EvaluateAsync(RedisListingScripts.BeginMutation, keys, [id]);
+                var epoch = (string?)await EvaluateAsync(RedisListingScripts.BeginMutation, keys, [id, MarkerMilliseconds]);
                 if (epoch != null)
                 {
                     var mutation = new Mutation(this, keys, epoch, id);
@@ -108,8 +133,44 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         throw new StorageOverloadedException("Shared LIST coordination is unavailable.");
     }
 
+    public async ValueTask<ISharedListingChangeScope> BeginChangeAsync(SharedListingChange change, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var keys = ChangeKeys(change.Bucket);
+        var id = NewId();
+        try
+        {
+            if (await HasSupportedServerAsync(cancellationToken))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                // Registered before the disk work, so that a writer that never completes the
+                // change is completed by readers of the bucket instead of leaving a stale index.
+                var epoch = (string?)await EvaluateAsync(RedisListingScripts.BeginChange, keys,
+                    [id, EncodeChange(change.Bucket, change.RelativePath, change.IsDirectory), ChangeMilliseconds]);
+                if (epoch != null)
+                {
+                    var scope = new Change(this, change, keys, id);
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        await scope.CancelAsync();
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    return scope;
+                }
+            }
+        }
+        catch (Exception ex) when (IsRedisFailure(ex))
+        {
+            _logger.LogWarning(ex, "Could not register the shared LIST change {ChangeId}", id);
+            ListingMetrics.RecordUnconfirmedMutation("begin");
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        throw new StorageOverloadedException("Shared LIST coordination is unavailable.");
+    }
+
     public async Task<ListingCandidates> GetAsync(string bucket, ListingQuery query, ListingQuery indexQuery,
-        IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, CancellationToken cancellationToken)
+        IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, CancellationToken cancellationToken,
+        Func<ListingEntry, bool>? probe = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (query.CandidateLimit == 0) return WithOutcome(new ListingCandidates([], new()), "fallback_disabled");
@@ -120,6 +181,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         try { bounds = RedisListingEncoding.Bounds(query); }
         catch (EncoderFallbackException) { return await ScanAsync(scan, "redis_unsupported_name", cancellationToken); }
 
+        if (probe != null) ScheduleRepair(bucket, probe);
         var id = NewId();
         var scope = Scope(bucket, indexQuery);
         var waiting = false;
@@ -149,6 +211,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
                     {
                         RedisValue[] owner = [(string?)reply![1], (string?)reply[2], (string?)reply[3], id];
                         RedisValue buildDeadline = (string?)reply[4];
+                        var start = long.Parse((string)reply[5]!, CultureInfo.InvariantCulture);
                         var ownedAdmission = admission ?? throw new InvalidOperationException("A build requires scan admission.");
                         admission = null; // The independent build owns this slot until its scan really stops.
                         if (waiting)
@@ -157,7 +220,8 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
                             ListingMetrics.RecordSharedWaiter(-1);
                             waiting = false;
                         }
-                        return await StartBuildAsync(scope, owner, id, buildDeadline, scan, indexScan, ownedAdmission, cancellationToken);
+                        return await StartBuildAsync(scope, owner, id, buildDeadline, start, scan, indexScan, ownedAdmission, probe,
+                            cancellationToken);
                     }
                     cancellationToken.ThrowIfCancellationRequested();
                     if (status == "hit")
@@ -227,7 +291,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
             var lookup = EvaluateAsync(RedisListingScripts.ReadOrAcquire, [.. scope.Keys, scope.UncacheableKey],
                 [scope.PayloadPrefix, bounds.Lower, bounds.Upper, limit, _idleMilliseconds,
                     id, _absoluteMilliseconds, Math.Min(_absoluteMilliseconds, _leaseMilliseconds), _settings.MaxConcurrentBuilds,
-                    acquire ? "1" : "0"]);
+                    acquire ? "1" : "0", scope.Base, scope.Record]);
             // An acquiring script may still execute after a canceled await. Await
             // its reply so an acquired lease is always handed to a build/cleanup.
             return (RedisResult[])(acquire ? await lookup : await lookup.WaitAsync(cancellationToken))!;
@@ -247,7 +311,8 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
     }
 
     private async Task<ListingCandidates> StartBuildAsync(IndexScope scope, RedisValue[] owner, string id, RedisValue buildDeadline,
-        IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, IDisposable admission, CancellationToken requestToken)
+        long start, IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, IDisposable admission,
+        Func<ListingEntry, bool>? probe, CancellationToken requestToken)
     {
         var workCancellation = new CancellationTokenSource();
         var registration = requestToken.Register(() =>
@@ -257,7 +322,11 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         {
             work = Task.Run(async () =>
             {
-                try { return await BuildAsync(scope, owner, id, buildDeadline, scan, indexScan, admission, workCancellation.Token); }
+                try
+                {
+                    return await BuildAsync(scope, owner, id, buildDeadline, start, scan, indexScan, admission, probe,
+                        workCancellation.Token);
+                }
                 finally { registration.Dispose(); admission.Dispose(); workCancellation.Dispose(); }
             });
         }
@@ -279,10 +348,12 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
     }
 
     private async Task<ListingCandidates> BuildAsync(IndexScope scope, RedisValue[] owner, string id, RedisValue buildDeadline,
-        IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, IDisposable admission, CancellationToken cancellationToken)
+        long start, IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, IDisposable admission,
+        Func<ListingEntry, bool>? probe, CancellationToken cancellationToken)
     {
         RedisKey[] keys = [.. scope.Keys, scope.PayloadPrefix + id, scope.UncacheableKey];
         var members = new List<RedisValue>();
+        var folded = new List<RedisValue>();
         long reserved = 0;
         string? rejection = null;
         var lostLease = 0;
@@ -365,12 +436,25 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var count = Math.Min(UploadBatchSize, members.Count - offset);
-                    var args = new RedisValue[owner.Length + count];
-                    owner.CopyTo(args, 0);
-                    members.CopyTo(offset, args, owner.Length, count);
-                    if ((long)await EvaluateAsync(RedisListingScripts.Append, keys, args) != 1)
+                    if (!await AppendAsync(keys, owner, members, offset, count, isMembers: true))
                         return Fallback(page, "write_race");
                 }
+                for (var offset = 0; offset < folded.Count; offset += UploadBatchSize * 2)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var count = Math.Min(UploadBatchSize * 2, folded.Count - offset);
+                    if (!await AppendAsync(keys, owner, folded, offset, count, isMembers: false))
+                        return Fallback(page, "write_race");
+                }
+
+                // From here writers apply their changes to the staged payload themselves; the
+                // build reconciles only the changes journaled between its start and this point.
+                var staging = await EvaluateAsync(RedisListingScripts.OpenStaging, keys, owner);
+                if (staging.IsNull) return Fallback(page, "write_race");
+                var watermark = long.Parse((string)staging!, CultureInfo.InvariantCulture);
+                var catchUp = await CatchUpAsync(scope, id, start, watermark, probe, cancellationToken);
+                if (catchUp != null) return Fallback(page, catchUp);
+                if (Volatile.Read(ref lostLease) != 0) return Fallback(page, "write_race");
 
                 cancellationToken.ThrowIfCancellationRequested();
                 var remaining = _absoluteMilliseconds - (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
@@ -391,6 +475,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
             finally
             {
                 members.Clear();
+                folded.Clear();
                 Interlocked.Add(ref _workspaceBytes, -reserved);
                 await ReleaseBuildAsync(keys, id);
             }
@@ -402,15 +487,97 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
             try
             {
                 var bytes = RedisListingEncoding.MemberLength(name, scope.Order);
-                if (!ReserveWorkspace(256 + bytes * 4L, ref reserved))
+                // A common prefix also retains its folded spelling for alias detection.
+                if (!ReserveWorkspace(256 + bytes * (prefix ? 6L : 4L), ref reserved))
                 {
                     rejection = "budget_exhausted";
                     return;
                 }
-                members.Add(RedisListingEncoding.Member(name, prefix ? (byte)1 : (byte)0, scope.Order, bytes));
+                var member = RedisListingEncoding.Member(name, prefix ? (byte)1 : (byte)0, scope.Order, bytes);
+                members.Add(member);
+                if (prefix)
+                {
+                    folded.Add(ListingPathProjection.Fold(name.ToString()));
+                    folded.Add(member);
+                }
             }
             catch (EncoderFallbackException) { rejection = "redis_unsupported_name"; }
         }
+    }
+
+    private async Task<bool> AppendAsync(RedisKey[] keys, RedisValue[] owner, List<RedisValue> values, int offset, int count, bool isMembers)
+    {
+        var args = new RedisValue[owner.Length + 1 + count];
+        owner.CopyTo(args, 0);
+        args[owner.Length] = isMembers ? count : 0;
+        values.CopyTo(offset, args, owner.Length + 1, count);
+        return (long)await EvaluateAsync(RedisListingScripts.Append, keys, args) == 1;
+    }
+
+    /// <summary>
+    /// Applies the changes journaled after the build started (up to the staging watermark) to the
+    /// staged payload. Returns a fallback reason when the build cannot be published.
+    /// </summary>
+    private async Task<string?> CatchUpAsync(IndexScope scope, string id, long start, long watermark,
+        Func<ListingEntry, bool>? probe, CancellationToken cancellationToken)
+    {
+        if (watermark <= start) return null;
+        if (probe == null) return "write_race";
+        var started = Stopwatch.GetTimestamp();
+        var latest = new Dictionary<ListingEntry, long>();
+        long seen = 0;
+        var next = start + 1;
+        while (next <= watermark)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var batch = await _database.StreamRangeAsync(scope.Keys[12], $"{next}-0", $"{watermark}-0", CatchUpBatchSize,
+                Order.Ascending, CommandFlags.DemandMaster);
+            if (batch.Length == 0) break;
+            foreach (var entry in batch)
+            {
+                var sequence = ParseSequence(entry.Id);
+                if (sequence < next) continue;
+                seen++;
+                next = sequence + 1;
+                var bucket = (string?)entry["b"] ?? string.Empty;
+                var path = (string?)entry["r"] ?? string.Empty;
+                if (bucket != scope.Bucket || ListingPathProjection.IsCaseAlias(scope.Prefix, path))
+                {
+                    // Another spelling of this scope may resolve to the same directory.
+                    if (ListingPathProjection.IsUnderScope(scope.Prefix, path)) return ListingIndexRemovalReason.DirectoryAlias.Label;
+                    continue;
+                }
+                if (ListingPathProjection.Project(scope.Prefix, scope.Delimiter, path, (string?)entry["d"] == "1",
+                        _metadataDirectoryName, _tempPrefix) is { } projected)
+                    latest[projected] = sequence;
+            }
+        }
+        if (seen != watermark - start)
+        {
+            ListingMetrics.RecordJournalOverflow();
+            return "redis_journal_overflow";
+        }
+
+        var operations = new List<RedisValue>(latest.Count * 6);
+        foreach (var (entry, sequence) in latest)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            bool exists;
+            try { exists = probe(entry); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogDebug(ex, "Could not probe a LIST entry changed during the build; not publishing");
+                return ListingIndexRemovalReason.MutationProbeError.Label;
+            }
+            byte[] member;
+            try { member = Member(entry, scope.Order); }
+            catch (EncoderFallbackException) { return "redis_unsupported_name"; }
+            operations.AddRange([sequence, scope.Base, id, member, exists ? "1" : "0",
+                entry.IsCommonPrefix ? ListingPathProjection.Fold(entry.Name) : string.Empty]);
+        }
+        var (_, _, dropped) = await ApplyAsync(ChangeKeys(scope.Bucket), string.Empty, operations);
+        ListingMetrics.RecordCatchUp(latest.Count, started);
+        return dropped == 0 ? null : "write_race";
     }
 
     private async Task RenewLeaseAsync(RedisKey[] keys, RedisValue[] owner, string id, long leaseMilliseconds, RedisValue buildDeadline,
@@ -468,6 +635,167 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         return Fallback(scan(null, null, cancellationToken).Page, reason);
     }
 
+    /// <summary>
+    /// Orders a change after its disk work, probes the entries it may have altered in every live
+    /// scope of the bucket and applies them. Probing after the sequence is assigned guarantees that
+    /// the probe of the highest sequence observed every change with a lower one.
+    /// </summary>
+    private async Task CompleteChangeAsync(SharedListingChange change, RedisKey[] keys, string id, Func<ListingEntry, bool> probe)
+    {
+        var reply = (RedisResult[])(await EvaluateAsync(RedisListingScripts.CommitChange, keys,
+            [id, change.Bucket, change.RelativePath, change.IsDirectory ? "1" : "0",
+                ListingPathProjection.Fold(change.RelativePath), JournalCapacity]))!;
+        var sequence = long.Parse((string)reply[0]!, CultureInfo.InvariantCulture);
+        if (sequence == 0) return;
+        var alias = (string?)reply[1] == "1";
+        if ((string?)reply[2] == "1") ListingMetrics.RecordJournalOverflow();
+
+        var operations = new List<RedisValue>();
+        var probes = new Dictionary<ListingEntry, string>();
+        var payloads = false;
+        for (var i = 3; i + 3 < reply.Length; i += 4)
+        {
+            var scopeBase = (string)reply[i]!;
+            var ready = (string?)reply[i + 2];
+            var staged = (string?)reply[i + 3];
+            if (string.IsNullOrEmpty(ready) && string.IsNullOrEmpty(staged)) continue;
+            payloads = true;
+            if (!TryParseRecord((string?)reply[i + 1], out var record)) continue;
+
+            string state;
+            byte[] member = [];
+            var folded = string.Empty;
+            if ((alias && ListingPathProjection.IsUnderScope(record.Prefix, change.RelativePath))
+                || ListingPathProjection.IsCaseAlias(record.Prefix, change.RelativePath)
+                || (record.Bucket != change.Bucket && ListingPathProjection.IsUnderScope(record.Prefix, change.RelativePath)))
+            {
+                // The change may resolve to an indexed name under another spelling.
+                state = "x";
+            }
+            else if (ListingPathProjection.Project(record.Prefix, record.Delimiter, change.RelativePath, change.IsDirectory,
+                         _metadataDirectoryName, _tempPrefix) is { } entry)
+            {
+                try
+                {
+                    member = Member(entry, record.Order);
+                    if (probes.TryGetValue(entry, out var probed)) state = probed;
+                    else
+                    {
+                        try { state = probe(entry) ? "1" : "0"; }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            _logger.LogDebug(ex, "Could not probe a changed LIST entry; dropping the affected index");
+                            state = "x";
+                        }
+                        probes[entry] = state;
+                    }
+                    if (entry.IsCommonPrefix) folded = ListingPathProjection.Fold(entry.Name);
+                }
+                catch (EncoderFallbackException) { state = "x"; }
+            }
+            else continue;
+
+            foreach (var payload in new[] { ready, staged })
+                if (!string.IsNullOrEmpty(payload))
+                    operations.AddRange([sequence, scopeBase, payload, member, state, folded]);
+        }
+        // Without a payload the commit already released the change: an in-progress build
+        // reconciles it from the journal.
+        if (!payloads) return;
+        var (added, removed, dropped) = await ApplyAsync(keys, id, operations);
+        ListingMetrics.RecordIncrementalUpdates(added, removed, dropped);
+    }
+
+    private async Task<(long Added, long Removed, long Dropped)> ApplyAsync(RedisKey[] keys, string id, List<RedisValue> operations)
+    {
+        long added = 0, removed = 0, dropped = 0;
+        if (operations.Count == 0 && id.Length == 0) return (added, removed, dropped);
+        var batch = ApplyBatchSize * 6;
+        var offset = 0;
+        do
+        {
+            var count = Math.Min(batch, operations.Count - offset);
+            var last = offset + count >= operations.Count;
+            var args = new RedisValue[2 + count];
+            // The change is released only with its final batch.
+            args[0] = last ? id : string.Empty;
+            args[1] = _settings.SizeLimit;
+            operations.CopyTo(offset, args, 2, count);
+            var result = (RedisResult[])(await EvaluateAsync(RedisListingScripts.ApplyChange, keys, args))!;
+            added += (long)result[0];
+            removed += (long)result[1];
+            dropped += (long)result[2];
+            offset += count;
+        } while (offset < operations.Count);
+        return (added, removed, dropped);
+    }
+
+    private async Task CompleteChangeSafelyAsync(SharedListingChange change, RedisKey[] keys, string id)
+    {
+        try
+        {
+            await CompleteChangeAsync(change, keys, id, entry => FilesystemStorageHelper.ProbeListingEntry(change.BucketPath, entry));
+        }
+        catch (Exception ex) when (IsRedisFailure(ex) || ex is FormatException or InvalidCastException)
+        {
+            // The registered change stays in Redis and is completed by a reader after it expires.
+            // Until then, do not serve indexes of this bucket that may miss the change.
+            _logger.LogWarning(ex, "Could not apply the shared LIST change {ChangeId}; invalidating the bucket index", id);
+            ListingMetrics.RecordUnconfirmedMutation("end");
+            await InvalidateBucketAsync(change.Bucket);
+        }
+    }
+
+    private async Task InvalidateBucketAsync(string bucket)
+    {
+        RedisKey[] keys = [_epochKey, BucketState(bucket)];
+        var id = NewId();
+        try
+        {
+            if ((string?)await EvaluateAsync(RedisListingScripts.BeginMutation, keys, [id, MarkerMilliseconds]) is { } epoch)
+                await EvaluateAsync(RedisListingScripts.EndMutation, keys, [epoch, id, NewId(), _absoluteMilliseconds]);
+        }
+        catch (Exception ex) when (IsRedisFailure(ex))
+        {
+            _logger.LogDebug(ex, "Could not invalidate the shared LIST indexes of a bucket");
+        }
+    }
+
+    /// <summary>Completes, at most every few seconds per bucket, changes whose writers did not finish.</summary>
+    private void ScheduleRepair(string bucket, Func<ListingEntry, bool> probe)
+    {
+        var now = Stopwatch.GetTimestamp();
+        if (_nextRepair.TryGetValue(bucket, out var next) && next > now) return;
+        _nextRepair[bucket] = now + (long)(RepairInterval.TotalSeconds * Stopwatch.Frequency);
+        _ = Task.Run(async () =>
+        {
+            try { await RepairAsync(bucket, probe); }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Could not complete unfinished shared LIST changes of a bucket");
+            }
+        });
+    }
+
+    private async Task RepairAsync(string bucket, Func<ListingEntry, bool> probe)
+    {
+        if (!_redis.IsConnected) return;
+        var keys = ChangeKeys(bucket);
+        var claimed = (RedisResult[])(await EvaluateAsync(RedisListingScripts.ClaimExpiredChanges, keys,
+            [RepairBatchSize, ChangeMilliseconds]))!;
+        var repaired = 0;
+        for (var i = 0; i + 1 < claimed.Length; i += 2)
+        {
+            // Another spelling of the bucket probes its own path; leave its changes to its readers.
+            if (!TryDecodeChange((string?)claimed[i + 1], out var changedBucket, out var path, out var directory)
+                || changedBucket != bucket)
+                continue;
+            await CompleteChangeAsync(new SharedListingChange(bucket, string.Empty, path, directory), keys, (string)claimed[i]!, probe);
+            repaired++;
+        }
+        if (repaired > 0) ListingMetrics.RecordChangeRepairs(repaired);
+    }
+
     private async Task<bool> HasSupportedServerAsync(CancellationToken cancellationToken)
     {
         if (!_redis.IsConnected) return false;
@@ -506,16 +834,68 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
     {
         var identity = FormattableString.Invariant($"{bucket.Length}:{bucket}:{(int)indexQuery.Order}:{indexQuery.Delimiter}:{indexQuery.Prefix}");
         var scope = _root + ":index:" + Digest(identity);
-        return new(indexQuery.Order, scope + ":names:", scope + ":uncacheable",
+        var bucketRoot = BucketRoot(bucket);
+        return new(indexQuery.Order, scope, scope + ":names:", scope + ":uncacheable", bucket, indexQuery.Prefix, indexQuery.Delimiter,
+            EncodeRecord(bucket, indexQuery),
             [_epochKey, _volume, BucketState(bucket), scope + ":manifest", scope + ":lease",
-                _root + ":builds", _root + ":charges", _root + ":deadlines"]);
+                _root + ":builds", _root + ":charges", _root + ":deadlines",
+                bucketRoot + ":scopes", bucketRoot + ":seq", bucketRoot + ":catchup", bucketRoot + ":catchup-deadlines",
+                bucketRoot + ":journal", scope + ":staging"]);
+    }
+
+    private RedisKey[] ChangeKeys(string bucket)
+    {
+        var bucketRoot = BucketRoot(bucket);
+        return [_epochKey, bucketRoot + ":scopes", bucketRoot + ":seq", bucketRoot + ":catchup", bucketRoot + ":catchup-deadlines",
+            bucketRoot + ":journal", bucketRoot + ":inflight", bucketRoot + ":inflight-deadlines",
+            _root + ":charges", _root + ":deadlines"];
     }
 
     // Conservative invalidation for alternate bucket spelling on a case-insensitive
     // filesystem. Scope identities and names themselves remain case-sensitive.
     private string BucketState(string bucket) => _root + ":bucket-state:" + Digest(bucket.ToUpperInvariant());
+    // Changes of every spelling of a bucket share one sequence, journal and scope registry.
+    private string BucketRoot(string bucket) => _root + ":bucket:" + Digest(bucket.ToUpperInvariant());
     private static string Digest(string input) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input)));
     private static string NewId() => Guid.NewGuid().ToString("N");
+
+    private static byte[] Member(ListingEntry entry, ListingOrder order) =>
+        RedisListingEncoding.Member(entry.Name, entry.IsCommonPrefix ? (byte)1 : (byte)0, order,
+            RedisListingEncoding.MemberLength(entry.Name, order));
+
+    private static long ParseSequence(RedisValue id)
+    {
+        var text = (string)id!;
+        var dash = text.IndexOf('-');
+        return long.Parse(dash < 0 ? text : text[..dash], CultureInfo.InvariantCulture);
+    }
+
+    // Names and bucket names cannot contain NUL (see RedisListingEncoding).
+    private static string EncodeRecord(string bucket, ListingQuery query) =>
+        string.Join('\0', bucket, ((int)query.Order).ToString(CultureInfo.InvariantCulture), query.Delimiter ?? string.Empty, query.Prefix);
+
+    private static bool TryParseRecord(string? record, out ScopeRecord parsed)
+    {
+        parsed = default;
+        var parts = record?.Split('\0', 4);
+        if (parts is not { Length: 4 } || !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var order))
+            return false;
+        parsed = new(parts[0], (ListingOrder)order, parts[2].Length == 0 ? null : parts[2], parts[3]);
+        return true;
+    }
+
+    private static string EncodeChange(string bucket, string path, bool directory) =>
+        string.Join('\0', ListingPathProjection.Fold(path), bucket, path, directory ? "1" : "0");
+
+    private static bool TryDecodeChange(string? change, out string bucket, out string path, out bool directory)
+    {
+        var parts = change?.Split('\0');
+        bucket = path = string.Empty;
+        directory = false;
+        if (parts is not { Length: 4 }) return false;
+        (bucket, path, directory) = (parts[1], parts[2], parts[3] == "1");
+        return true;
+    }
 
     private Task<RedisResult> EvaluateAsync(string script, RedisKey[] keys, RedisValue[] args) =>
         _database.ScriptEvaluateAsync(script, keys, args, CommandFlags.DemandMaster);
@@ -534,7 +914,10 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         return page;
     }
 
-    private readonly record struct IndexScope(ListingOrder Order, string PayloadPrefix, RedisKey UncacheableKey, RedisKey[] Keys);
+    private readonly record struct IndexScope(ListingOrder Order, string Base, string PayloadPrefix, RedisKey UncacheableKey,
+        string Bucket, string Prefix, string? Delimiter, string Record, RedisKey[] Keys);
+
+    private readonly record struct ScopeRecord(string Bucket, ListingOrder Order, string? Delimiter, string Prefix);
 
     private sealed class Mutation(RedisFilesystemListingIndex index, RedisKey[] keys, string epoch, string id) : IAsyncDisposable
     {
@@ -554,6 +937,33 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
             {
                 index._logger.LogWarning(ex, "Could not confirm the final Redis LIST invalidation for mutation {MutationId}; no filesystem rollback was attempted", id);
                 ListingMetrics.RecordUnconfirmedMutation("end");
+            }
+        }
+    }
+
+    private sealed class Change(RedisFilesystemListingIndex index, SharedListingChange change, RedisKey[] keys, string id)
+        : ISharedListingChangeScope
+    {
+        private int _ended;
+
+        // Every completed scope is probed, marked or not: a failed operation may still have
+        // changed the filesystem (for example, created directories), and the probe tells.
+        public void MarkChanged() { }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _ended, 1) != 0) return;
+            // Caller cancellation must not prevent applying a change whose disk work stopped.
+            await index.CompleteChangeSafelyAsync(change, keys, id);
+        }
+
+        internal async Task CancelAsync()
+        {
+            if (Interlocked.Exchange(ref _ended, 1) != 0) return;
+            try { await index.EvaluateAsync(RedisListingScripts.CancelChange, keys, [id]); }
+            catch (Exception ex) when (IsRedisFailure(ex))
+            {
+                index._logger.LogDebug(ex, "Could not release the shared LIST change {ChangeId}; it will be repaired", id);
             }
         }
     }

@@ -52,7 +52,7 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
             }
 
             await using var mutation = await _coordinator.BeginMutationAsync(new(bucketName, bucketPath, Kind: FilesystemMutationKind.BucketCreated,
-                VolumeWide: true, Path: bucketPath), cancellationToken);
+                Path: bucketPath), cancellationToken);
             if (!mutation.ShouldRun) return false;
             await _networkHelper.EnsureDirectoryExistsAsync(bucketPath, $"CreateBucket-{bucketName}", cancellationToken);
             mutation.MarkChanged();

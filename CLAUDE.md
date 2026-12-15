@@ -548,14 +548,18 @@ is independently opt-in. Example settings with both enabled:
   or a frozen pagination snapshot.
 - In Redis mode, GeneralPurpose shares a canonical directory index and Directory
   indexes the exact request prefix, so each read returns only the bounded ordered page.
-  Visible mutations mark the relevant generation before touching the filesystem and
-  invalidate the current generation on completion, even after an epoch change.
-  Completion preserves other writers' markers. Reads and builders cannot use old
-  generations; LIST uses the bounded scanner when coordination is unavailable or
-  there are active markers. Lamina creates the internal index epoch on demand without
-  operator activation. If both the marker and completion notification are lost,
-  a rebuilt index can remain stale until absolute expiration. This behavior applies
-  to the name index, not to recovery of lost Redis locks.
+  Lamina is assumed to be the only filesystem writer (keys `lamina:list:v2`). A change of
+  one bucket-relative path (object, inline sidecar, created/pruned directory) is
+  registered before the disk work, then sequenced per bucket, probed and applied to every
+  live scope (`ListingPathProjection` mirrors the walker); a probe with a lower sequence
+  never overrides a higher one. Builds journal changes from their start, reconcile them
+  after uploading the scan, and writers update the staged payload directly
+  (`RedisListingScripts.CommitChange/ApplyChange/OpenStaging`). Unfinished changes are
+  completed by readers after 5 minutes. Only bucket create/delete, aliases/links and paths
+  outside the bucket mark and invalidate generations (markers expire after 10 minutes);
+  scopes containing any symlink are never indexed. Lamina creates the internal index epoch
+  on demand without operator activation. This behavior applies to the name index, not to
+  recovery of lost Redis locks.
 - The estimated 128 MiB local budget includes names, build state and mutation journals.
   Memory pressure evicts least-recently-used indexes. Oversized/unstable builds,
   directory symlinks and build saturation fall back to the bounded scanner.

@@ -68,8 +68,8 @@ public sealed class RedisFilesystemListingIndexTests
         Assert.False(await metadata.UpdateFileAsync(path, async _ =>
         {
             var keys = await redis.KeysAsync(redis.Settings.Database, $"{prefix}:lamina:*");
-            Assert.Contains($"{prefix}:lamina:list:v1:active", keys);
-            Assert.Contains(keys, key => key.StartsWith($"{prefix}:lamina:list:v1:index:", StringComparison.Ordinal));
+            Assert.Contains($"{prefix}:lamina:list:v2:active", keys);
+            Assert.Contains(keys, key => key.StartsWith($"{prefix}:lamina:list:v2:index:", StringComparison.Ordinal));
             Assert.Contains(keys, key => key.StartsWith($"{prefix}:lamina:lock:object-publication:", StringComparison.Ordinal));
             Assert.Contains(keys, key => key.StartsWith($"{prefix}:lamina:lock:{Path.GetFullPath(path).ToLowerInvariant()}", StringComparison.Ordinal));
             Assert.Empty(await redis.KeysAsync(0, $"{prefix}:lamina:*"));
@@ -357,7 +357,10 @@ public sealed class RedisFilesystemListingIndexTests
             var writer = CreateStorage(root, redis.B);
             var page = await reader.ListDataCandidatesAsync(aliasBucket, query);
             Assert.Equal(new ListingEntry("link", IsCommonPrefix: false), Assert.Single(page.Entries));
-            Assert.Equal("hit", (await reader.ListDataCandidatesAsync(aliasBucket, query)).Statistics.IndexOutcome);
+            // Directory creation is not a volume-wide change: a scope containing any link,
+            // including a dangling file link, is never indexed.
+            Assert.Equal("fallback_symlink", page.Statistics.IndexOutcome);
+            Assert.Equal("fallback_symlink", (await reader.ListDataCandidatesAsync(aliasBucket, query)).Statistics.IndexOutcome);
 
             // Staging is private, but creating its parent makes the dangling
             // symlink in the other bucket resolve to a visible directory now.
@@ -506,7 +509,7 @@ public sealed class RedisFilesystemListingIndexTests
             _left = left;
             _right = right;
             Settings = new RedisSettings { KeyPrefix = $"test-{Guid.NewGuid():N}", Database = database ?? left.GetDatabase().Database };
-            _prefix = $"{Settings.KeyPrefix}:lamina:list:v1";
+            _prefix = $"{Settings.KeyPrefix}:lamina:list:v2";
             var settings = Options.Create(Settings);
             A = NewIndex(_left);
             B = NewIndex(_right);
