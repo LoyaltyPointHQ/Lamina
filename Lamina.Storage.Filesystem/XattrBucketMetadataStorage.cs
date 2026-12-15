@@ -226,6 +226,8 @@ public class XattrBucketMetadataStorage : IBucketMetadataStorage
 
     public async Task<Bucket?> UpdateBucketTagsAsync(string bucketName, Dictionary<string, string> tags, CancellationToken cancellationToken = default)
     {
+        // Replacing the tag set removes and re-adds attributes: serialize it across replicas.
+        await using var configuration = await AcquireConfigurationAsync(bucketName, cancellationToken);
         var bucket = await GetBucketMetadataAsync(bucketName, cancellationToken);
         if (bucket == null)
         {
@@ -322,6 +324,7 @@ public class XattrBucketMetadataStorage : IBucketMetadataStorage
 
     public async Task<bool> UpdateBucketLifecycleAsync(string bucketName, LifecycleConfiguration? lifecycle, CancellationToken cancellationToken = default)
     {
+        await using var configuration = await AcquireConfigurationAsync(bucketName, cancellationToken);
         if (!await _dataStorage.BucketExistsAsync(bucketName, cancellationToken))
         {
             return false;
@@ -353,10 +356,17 @@ public class XattrBucketMetadataStorage : IBucketMetadataStorage
         var json = System.Text.Json.JsonSerializer.Serialize(
             new BucketSupplement { Lifecycle = lifecycle },
             new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
-        await File.WriteAllTextAsync(path, json, cancellationToken);
+        // Atomic replacement, so a concurrent reader never sees a partially written configuration.
+        // A sidecar symlink is preserved: its final target is the file that gets replaced.
+        var sidecar = new FileInfo(path);
+        var target = sidecar.LinkTarget != null ? sidecar.ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? path : path;
+        await _coordinator.WriteFileAsync(target, json, cancellationToken, createDirectory: false);
         mutation.MarkChanged();
         return true;
     }
+
+    private ValueTask<IAsyncDisposable> AcquireConfigurationAsync(string bucketName, CancellationToken cancellationToken) =>
+        _coordinator.AcquireAsync(CoordinationLock.ForBucketConfiguration(bucketName), LockMode.Exclusive, cancellationToken);
 
     private string GetBucketSupplementPath(string bucketName) =>
         Path.Combine(_dataDirectory, bucketName, ".lamina-bucket.json");

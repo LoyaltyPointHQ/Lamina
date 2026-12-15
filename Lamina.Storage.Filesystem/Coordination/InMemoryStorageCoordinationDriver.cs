@@ -9,7 +9,7 @@ namespace Lamina.Storage.Filesystem.Coordination;
 
 public sealed class InMemoryStorageCoordinationDriver : IStorageCoordinationDriver, IAsyncDisposable
 {
-    private readonly Dictionary<(string Name, string? ObjectKey), Entry> _locks = new();
+    private readonly Dictionary<CoordinationLock, Entry> _locks = new();
     private readonly FilesystemListingIndex? _index;
 
     public InMemoryStorageCoordinationDriver() : this(null) { }
@@ -26,15 +26,10 @@ public sealed class InMemoryStorageCoordinationDriver : IStorageCoordinationDriv
         FilesystemScanCoordinator scans, ILoggerFactory loggerFactory) =>
         new(new FilesystemListingIndex(settings, scans: scans), loggerFactory.CreateLogger<FilesystemObjectDataStorage>());
 
-    public ValueTask<IAsyncDisposable> AcquireFileAsync(string filePath, FileLockOperation operation, CancellationToken cancellationToken) =>
-        AcquireAsync((StorageCoordinator.NormalizePath(filePath), null), operation == FileLockOperation.Read,
-            operation == FileLockOperation.Read ? "metadata_read" : "metadata_write", cancellationToken);
-
-    public ValueTask<IAsyncDisposable> AcquireObjectPublicationAsync(string bucketName, string key, CancellationToken cancellationToken) =>
-        AcquireAsync((bucketName, key), false, "publication", cancellationToken);
-
-    private async ValueTask<IAsyncDisposable> AcquireAsync((string, string?) key, bool read, string metric, CancellationToken ct)
+    public async ValueTask<IAsyncDisposable> AcquireAsync(CoordinationLock key, LockMode mode, CancellationToken ct)
     {
+        var read = mode == LockMode.Shared;
+        var metric = key.MetricKind(mode);
         ct.ThrowIfCancellationRequested();
         Entry entry;
         lock (_locks)
@@ -60,7 +55,7 @@ public sealed class InMemoryStorageCoordinationDriver : IStorageCoordinationDriv
         }
     }
 
-    private void Release((string, string?) key, Entry entry)
+    private void Release(CoordinationLock key, Entry entry)
     {
         lock (_locks)
             if (--entry.References == 0) _locks.Remove(key);
@@ -72,7 +67,7 @@ public sealed class InMemoryStorageCoordinationDriver : IStorageCoordinationDriv
         internal int References;
     }
 
-    private sealed class Lease(InMemoryStorageCoordinationDriver owner, (string, string?) key, Entry entry, IDisposable handle)
+    private sealed class Lease(InMemoryStorageCoordinationDriver owner, CoordinationLock key, Entry entry, IDisposable handle)
         : IAsyncDisposable
     {
         private IDisposable? _handle = handle;

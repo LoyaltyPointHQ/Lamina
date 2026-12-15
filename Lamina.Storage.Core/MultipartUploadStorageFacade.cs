@@ -22,23 +22,6 @@ public class MultipartUploadStorageFacade : IMultipartUploadStorageFacade
 
     private const long MinimumPartSizeBytes = 5 * 1024 * 1024; // 5 MiB per AWS S3 spec
 
-    // Per-upload serialisation for metadata mutations. MultipartUpload.Parts is a plain
-    // Dictionary<int, PartMetadata> shared across concurrent UploadPart requests for the same
-    // uploadId (aws s3 cp fires ~10 parallel parts). Without this lock, Get→Mutate→Update racing
-    // produces IndexOutOfRangeException / NullReferenceException during dictionary resize and can
-    // silently drop entries under last-writer-wins.
-    //
-    // MUST be static: the facade is registered as Scoped, so concurrent requests for the same
-    // upload get different instances. A non-static lock dictionary would give each request its
-    // own SemaphoreSlim and defeat the whole point. Making the dictionary static makes the lock
-    // pool process-wide, which is what we actually need.
-    private static readonly Dictionary<string, UploadLockEntry> _uploadLocks = new();
-    private sealed class UploadLockEntry
-    {
-        public readonly SemaphoreSlim Semaphore = new(1, 1);
-        public int References;
-    }
-
     public MultipartUploadStorageFacade(
         IMultipartUploadDataStorage dataStorage,
         IMultipartUploadMetadataStorage metadataStorage,
@@ -59,42 +42,10 @@ public class MultipartUploadStorageFacade : IMultipartUploadStorageFacade
         _hashCoordinator = hashCoordinator ?? IntegrityHashCoordinator.Default;
     }
 
-    private static async Task<IDisposable> AcquireUploadLockAsync(string uploadId, CancellationToken cancellationToken)
-    {
-        UploadLockEntry entry;
-        lock (_uploadLocks)
-        {
-            if (!_uploadLocks.TryGetValue(uploadId, out entry!))
-                _uploadLocks.Add(uploadId, entry = new UploadLockEntry());
-            entry.References++;
-        }
-        try { await entry.Semaphore.WaitAsync(cancellationToken); }
-        catch { ReleaseReference(uploadId, entry); throw; }
-        return new UploadLockLease(uploadId, entry);
-    }
-
-    private static void ReleaseReference(string uploadId, UploadLockEntry entry)
-    {
-        lock (_uploadLocks)
-        {
-            if (--entry.References == 0)
-            {
-                _uploadLocks.Remove(uploadId);
-                entry.Semaphore.Dispose();
-            }
-        }
-    }
-
-    private sealed class UploadLockLease(string uploadId, UploadLockEntry entry) : IDisposable
-    {
-        private int _disposed;
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            entry.Semaphore.Release();
-            ReleaseReference(uploadId, entry);
-        }
-    }
+    // Per-upload serialisation of the upload's metadata read-modify-writes and of part publication.
+    // A coordinator lock, so replicas sharing the upload's state serialise against each other too.
+    private ValueTask<IAsyncDisposable> AcquireUploadLockAsync(string bucketName, string uploadId, CancellationToken cancellationToken) =>
+        _coordinator.AcquireAsync(CoordinationLock.ForUpload(bucketName, uploadId), LockMode.Exclusive, cancellationToken);
 
     public async Task<MultipartUpload> InitiateMultipartUploadAsync(string bucketName, string key, InitiateMultipartUploadRequest request, CancellationToken cancellationToken = default)
     {
@@ -124,7 +75,7 @@ public class MultipartUploadStorageFacade : IMultipartUploadStorageFacade
             throw new IOException("Prepared part size does not match the validated payload.");
         // Publish and its metadata are serialized together so parallel replacements cannot
         // associate one part's bytes with another part's checksum.
-        using var uploadLock = await AcquireUploadLockAsync(uploadId, cancellationToken);
+        await using var uploadLock = await AcquireUploadLockAsync(bucketName, uploadId, cancellationToken);
         await _dataStorage.CommitPreparedPartAsync(bucketName, key, uploadId, partNumber, prepared, cancellationToken);
         var part = new UploadPart
         {
@@ -186,12 +137,9 @@ public class MultipartUploadStorageFacade : IMultipartUploadStorageFacade
             return StorageResult<CompleteMultipartUploadResponse>.Error("NoSuchUpload", $"Upload '{request.UploadId}' not found");
         }
 
-        // Serialise against in-flight UploadPart metadata writers for the same upload: we're about
-        // to read Upload.Parts and must see a consistent snapshot. Acquired and released manually
-        // so the per-upload SemaphoreSlim can be freed (only) after a successful Complete; error
-        // paths leave it intact so subsequent retries still see a live lock.
-        var uploadLockReleaser = await AcquireUploadLockAsync(request.UploadId, cancellationToken);
-        try
+        // Serialise against in-flight UploadPart metadata writers for the same upload (on any
+        // replica): we're about to read Upload.Parts and must see a consistent snapshot.
+        await using (await AcquireUploadLockAsync(bucketName, request.UploadId, cancellationToken))
         {
 
             // Load persisted integrity in the facade; raw storage only lists part data.
@@ -357,18 +305,13 @@ public class MultipartUploadStorageFacade : IMultipartUploadStorageFacade
 
             return response;
         }
-        finally
-        {
-            uploadLockReleaser.Dispose();
-
-        }
     }
 
     public async Task<bool> AbortMultipartUploadAsync(string bucketName, string key, string uploadId, CancellationToken cancellationToken = default)
     {
         bool dataDeleted;
         bool metadataDeleted;
-        using (await AcquireUploadLockAsync(uploadId, cancellationToken))
+        await using (await AcquireUploadLockAsync(bucketName, uploadId, cancellationToken))
         {
             dataDeleted = await _dataStorage.DeleteAllPartsAsync(bucketName, key, uploadId, cancellationToken);
             metadataDeleted = await _metadataStorage.DeleteUploadMetadataAsync(bucketName, key, uploadId, cancellationToken);
@@ -381,7 +324,7 @@ public class MultipartUploadStorageFacade : IMultipartUploadStorageFacade
     {
         // Serialise against concurrent UploadPart writers - we read Upload.Parts and must not see
         // it mid-resize.
-        using var _ = await AcquireUploadLockAsync(uploadId, cancellationToken);
+        await using var _ = await AcquireUploadLockAsync(bucketName, uploadId, cancellationToken);
 
         // Reuse persisted integrity before reading any part payload.
         var upload = await _metadataStorage.GetUploadMetadataAsync(bucketName, key, uploadId, cancellationToken);

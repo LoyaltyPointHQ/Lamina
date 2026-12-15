@@ -1,9 +1,11 @@
+using Lamina.Storage.Core.Coordination;
 using Lamina.Storage.Core.Abstract;
 
 namespace Lamina.WebApi.Services;
 
 public class MultipartUploadCleanupService : BackgroundService
 {
+    private readonly IBackgroundLeadership? _leadership;
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<MultipartUploadCleanupService> _logger;
     private readonly TimeSpan _cleanupInterval;
@@ -12,8 +14,10 @@ public class MultipartUploadCleanupService : BackgroundService
     public MultipartUploadCleanupService(
         IServiceProvider serviceProvider,
         ILogger<MultipartUploadCleanupService> logger,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        IBackgroundLeadership? leadership = null)
     {
+        _leadership = leadership;
         _serviceProvider = serviceProvider;
         _logger = logger;
 
@@ -36,7 +40,7 @@ public class MultipartUploadCleanupService : BackgroundService
                 if (stoppingToken.IsCancellationRequested)
                     break;
 
-                await CleanupStaleUploadsAsync(stoppingToken);
+                await _leadership.RunIfLeaderAsync("multipart-upload-cleanup", CleanupStaleUploadsAsync, _logger, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

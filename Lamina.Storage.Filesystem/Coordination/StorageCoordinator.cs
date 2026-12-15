@@ -41,7 +41,14 @@ public sealed class StorageCoordinator(
         (listingReads ?? FilesystemListingReadLimiter.Shared).ReadBatchAsync(keys, read, cancellationToken);
 
     public ValueTask<IAsyncDisposable> AcquireObjectPublicationAsync(string bucketName, string key,
-        CancellationToken cancellationToken = default) => GetDriver().AcquireObjectPublicationAsync(bucketName, key, cancellationToken);
+        CancellationToken cancellationToken = default) =>
+        AcquireAsync(CoordinationLock.ForObjectPublication(bucketName, key), LockMode.Exclusive, cancellationToken);
+
+    public ValueTask<IAsyncDisposable> AcquireAsync(CoordinationLock target, LockMode mode, CancellationToken cancellationToken = default) =>
+        GetDriver().AcquireAsync(target, mode, cancellationToken);
+
+    private ValueTask<IAsyncDisposable> AcquireFileAsync(string filePath, LockMode mode, CancellationToken cancellationToken) =>
+        AcquireAsync(CoordinationLock.ForFile(NormalizePath(filePath)), mode, cancellationToken);
 
     public async Task<ListingCandidates> ListAsync(string bucket, string bucketPath, ListingQuery query,
         FilesystemListingScan scan, Func<ListingEntry, bool> exists,
@@ -137,7 +144,7 @@ public sealed class StorageCoordinator(
 
     public async Task<T?> ReadFileAsync<T>(string filePath, Func<string, Task<T>> readOperation, CancellationToken cancellationToken = default)
     {
-        await using var lease = await GetDriver().AcquireFileAsync(filePath, FileLockOperation.Read, cancellationToken);
+        await using var lease = await AcquireFileAsync(filePath, LockMode.Shared, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         var content = await StorageMetrics.ObserveIoAsync<string?>("metadata_read", async () =>
         {
@@ -150,7 +157,7 @@ public sealed class StorageCoordinator(
 
     public async Task WriteFileAsync(string filePath, string content, CancellationToken cancellationToken = default, bool createDirectory = true)
     {
-        await using var lease = await GetDriver().AcquireFileAsync(filePath, FileLockOperation.Write, cancellationToken);
+        await using var lease = await AcquireFileAsync(filePath, LockMode.Exclusive, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         await WriteAtomicAsync(filePath, content, createDirectory, cancellationToken);
     }
@@ -158,7 +165,7 @@ public sealed class StorageCoordinator(
     public async Task<bool> UpdateFileAsync(string filePath, Func<string?, Task<string?>> transform,
         CancellationToken cancellationToken = default, bool createDirectory = true)
     {
-        await using var lease = await GetDriver().AcquireFileAsync(filePath, FileLockOperation.Update, cancellationToken);
+        await using var lease = await AcquireFileAsync(filePath, LockMode.Exclusive, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         var current = File.Exists(filePath)
             ? await StorageMetrics.ObserveIoAsync("metadata_read", () => File.ReadAllTextAsync(filePath, cancellationToken))
@@ -171,7 +178,7 @@ public sealed class StorageCoordinator(
 
     public async Task<bool> DeleteFileAsync(string filePath, CancellationToken cancellationToken = default)
     {
-        await using var lease = await GetDriver().AcquireFileAsync(filePath, FileLockOperation.Delete, cancellationToken);
+        await using var lease = await AcquireFileAsync(filePath, LockMode.Exclusive, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         if (!File.Exists(filePath)) return false;
         File.Delete(filePath);

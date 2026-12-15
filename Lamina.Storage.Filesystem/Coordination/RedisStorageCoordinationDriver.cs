@@ -45,17 +45,24 @@ public sealed class RedisStorageCoordinationDriver : IStorageCoordinationDriver
         new(redis, settings, loggerFactory,
             new RedisFilesystemListingIndex(redis, settings, listing, scans, loggerFactory.CreateLogger<RedisFilesystemListingIndex>(), storage));
 
-    public ValueTask<IAsyncDisposable> AcquireFileAsync(string filePath, FileLockOperation operation, CancellationToken cancellationToken)
+    public ValueTask<IAsyncDisposable> AcquireAsync(CoordinationLock target, LockMode mode, CancellationToken cancellationToken)
     {
-        var read = operation == FileLockOperation.Read;
-        return AcquireAsync(_keyRoot + ":" + StorageCoordinator.NormalizePath(filePath), read,
-            operation.ToString().ToLowerInvariant(), filePath, cancellationToken);
+        var read = mode == LockMode.Shared;
+        // File and publication keys are unchanged, so replicas of earlier versions exclude these leases.
+        return target.Kind switch
+        {
+            CoordinationLockKind.File => AcquireAsync(_keyRoot + ":" + target.Name, read, read ? "read" : "write", target.Name,
+                target.MetricKind(mode), cancellationToken),
+            CoordinationLockKind.ObjectPublication => AcquireAsync(GetObjectPublicationLockName(_keyRoot, target.Bucket!, target.Name), read,
+                "object publication", null, target.MetricKind(mode), cancellationToken),
+            _ => AcquireAsync(GetLockName(_keyRoot, target), read, target.MetricKind(mode).Replace('_', ' '), null,
+                target.MetricKind(mode), cancellationToken)
+        };
     }
 
-    public ValueTask<IAsyncDisposable> AcquireObjectPublicationAsync(string bucketName, string key, CancellationToken cancellationToken)
-    {
-        return AcquireAsync(GetObjectPublicationLockName(_keyRoot, bucketName, key), false, "object publication", null, cancellationToken);
-    }
+    internal static string GetLockName(string prefix, CoordinationLock target) =>
+        prefix + ":" + target.Kind.ToString().ToLowerInvariant() + ":" +
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(target.Identity)));
 
     internal static string GetObjectPublicationLockName(string prefix, string bucketName, string key)
     {
@@ -63,7 +70,8 @@ public sealed class RedisStorageCoordinationDriver : IStorageCoordinationDriver
         return prefix + ":object-publication:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
     }
 
-    private async ValueTask<IAsyncDisposable> AcquireAsync(string name, bool read, string operation, string? path, CancellationToken ct)
+    private async ValueTask<IAsyncDisposable> AcquireAsync(string name, bool read, string operation, string? path, string metric,
+        CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var distributed = new RedisDistributedReaderWriterLock(name, _database, options =>
@@ -73,7 +81,6 @@ public sealed class RedisStorageCoordinationDriver : IStorageCoordinationDriver
                 options.BusyWaitSleepTime(TimeSpan.FromMilliseconds(_settings.MinBusyWaitSleepTimeMs ?? 10),
                     TimeSpan.FromMilliseconds(_settings.MaxBusyWaitSleepTimeMs ?? 800));
         });
-        var metric = path == null ? "publication" : read ? "metadata_read" : "metadata_write";
         var started = Stopwatch.GetTimestamp();
         RedisDistributedReaderWriterLockHandle? handle;
         try

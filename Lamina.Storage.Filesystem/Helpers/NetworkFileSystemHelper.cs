@@ -163,80 +163,20 @@ public class NetworkFileSystemHelper
         }, operationName, cancellationToken);
     }
 
+    /// <summary>
+    /// Renames <paramref name="sourcePath"/> to <paramref name="destPath"/>, replacing an existing destination in one
+    /// step: readers see either the old or the new file under the name, never no file. On CIFS the kernel issues an
+    /// SMB rename that replaces the target on the server; transient failures (e.g. a sharing violation while another
+    /// client reads the target) are retried.
+    /// </summary>
     public async Task<bool> AtomicMoveAsync(string sourcePath, string destPath, bool overwrite = false)
     {
-        if (_mode == NetworkFileSystemMode.CIFS && overwrite && File.Exists(destPath))
+        await ExecuteWithRetryAsync(() =>
         {
-            // For CIFS with overwrite, use a two-step approach to be safer
-            var tempBackup = $"{destPath}.backup_{Guid.NewGuid():N}";
-
-            try
-            {
-                // First, rename existing file to backup
-                await ExecuteWithRetryAsync(() =>
-                {
-                    File.Move(destPath, tempBackup);
-                    return Task.CompletedTask;
-                }, "BackupExistingFile");
-
-                try
-                {
-                    // Then move new file to destination
-                    await ExecuteWithRetryAsync(() =>
-                    {
-                        File.Move(sourcePath, destPath);
-                        return Task.CompletedTask;
-                    }, "MoveNewFile");
-
-                    // Finally, delete backup
-                    try
-                    {
-                        File.Delete(tempBackup);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Failed to delete backup file {BackupPath}", tempBackup);
-                    }
-
-                    return true;
-                }
-                catch
-                {
-                    // If move fails, restore backup
-                    try
-                    {
-                        if (!File.Exists(destPath) && File.Exists(tempBackup))
-                        {
-                            File.Move(tempBackup, destPath);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Failed to restore backup file {BackupPath} to {DestPath}", tempBackup, destPath);
-                    }
-                    throw;
-                }
-            }
-            catch
-            {
-                // Clean up backup if initial rename failed
-                if (File.Exists(tempBackup))
-                {
-                    try { File.Delete(tempBackup); } catch { }
-                }
-                throw;
-            }
-        }
-        else
-        {
-            // For NFS or non-overwrite scenarios, use standard atomic move
-            await ExecuteWithRetryAsync(() =>
-            {
-                File.Move(sourcePath, destPath, overwrite);
-                return Task.CompletedTask;
-            }, "AtomicMove");
-            return true;
-        }
+            File.Move(sourcePath, destPath, overwrite);
+            return Task.CompletedTask;
+        }, "AtomicMove");
+        return true;
     }
 
     public Task<bool> DeleteDirectoryIfEmptyAsync(string directoryPath, string? stopAtDirectory = null, CancellationToken cancellationToken = default) =>

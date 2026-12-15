@@ -2,6 +2,7 @@ using System.Text;
 using System.Xml;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using Lamina;
 using Lamina.Core.Models;
 using Lamina.Monitoring;
 using Lamina.Storage.Core.Diagnostics;
@@ -147,6 +148,9 @@ builder.Services.AddStorageCoordinatorDriver<RedisStorageCoordinationDriver>("Re
             ["StorageCoordinator:Drivers:Redis:ConnectionString is invalid."]);
     }
 });
+builder.Services.AddClusterCoordination(builder.Configuration,
+    selected: driverName.Equals(ClusterCoordinationRegistration.DriverName, StringComparison.OrdinalIgnoreCase), listingEnabled);
+var backgroundLeadership = builder.Services.AddBackgroundLeadership(builder.Configuration);
 builder.Services.AddSingleton<IStorageCoordinator>(provider => new StorageCoordinator(
     () => provider.GetRequiredKeyedService<IStorageCoordinationDriver>(
         builder.Services.ResolveStorageCoordinatorDriver(driverName).Key),
@@ -384,6 +388,7 @@ app.Logger.LogInformation("Starting Lamina {Version}, Git revision {GitRevision}
     assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "unknown",
     assembly.GetCustomAttributes<AssemblyMetadataAttribute>().FirstOrDefault(a => a.Key == "GitCommit")?.Value ?? "unknown",
     RuntimeInformation.FrameworkDescription);
+app.Logger.LogInformation("Storage coordination: {Driver}; background task leadership: {Leadership}", driverName, backgroundLeadership);
 
 // Run database migrations if SQL metadata storage is enabled
 if (metadataStorageType.Equals("Sql", StringComparison.OrdinalIgnoreCase))

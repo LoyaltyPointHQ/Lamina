@@ -9,6 +9,7 @@ namespace Lamina.WebApi.Services;
 
 public class TempFileCleanupService : BackgroundService
 {
+    private readonly IBackgroundLeadership? _leadership;
     private readonly ILogger<TempFileCleanupService> _logger;
     private readonly TimeSpan _cleanupInterval;
     private readonly TimeSpan _tempFileAge;
@@ -21,8 +22,10 @@ public class TempFileCleanupService : BackgroundService
         ILogger<TempFileCleanupService> logger,
         IConfiguration configuration,
         IStorageCoordinator coordinator,
-        IOptions<FilesystemStorageSettings>? filesystemSettings = null)
+        IOptions<FilesystemStorageSettings>? filesystemSettings = null,
+        IBackgroundLeadership? leadership = null)
     {
+        _leadership = leadership;
         _logger = logger;
         _coordinator = coordinator;
 
@@ -72,7 +75,7 @@ public class TempFileCleanupService : BackgroundService
                 if (stoppingToken.IsCancellationRequested)
                     break;
 
-                await CleanupStaleTempFilesAsync(stoppingToken);
+                await _leadership.RunIfLeaderAsync("temp-file-cleanup", CleanupStaleTempFilesAsync, _logger, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

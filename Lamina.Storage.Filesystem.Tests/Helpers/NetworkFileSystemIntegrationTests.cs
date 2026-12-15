@@ -65,6 +65,28 @@ public class NetworkFileSystemIntegrationTests : IDisposable
     }
 
     [Fact]
+    public async Task Cifs_OverwriteReplacesTheDestinationWithoutMovingItAway()
+    {
+        // A replaced object must never disappear from its name, not even briefly, and no
+        // intermediate file may become visible as an object.
+        var helper = CreateHelper(NetworkFileSystemMode.CIFS);
+        var destination = Path.Combine(_testDir, "object");
+        await File.WriteAllTextAsync(destination, "old");
+        var source = Path.Combine(_testDir, ".lamina-tmp-new");
+        await File.WriteAllTextAsync(source, "new");
+        var movedAway = new ConcurrentQueue<string>();
+        using var watcher = new FileSystemWatcher(_testDir) { EnableRaisingEvents = true };
+        watcher.Renamed += (_, e) => { if (e.OldFullPath == destination) movedAway.Enqueue(e.FullPath); };
+
+        Assert.True(await helper.AtomicMoveAsync(source, destination, overwrite: true));
+        await Task.Delay(300);
+
+        Assert.Equal("new", await File.ReadAllTextAsync(destination));
+        Assert.Empty(movedAway);
+        Assert.Equal([destination], Directory.GetFiles(_testDir));
+    }
+
+    [Fact]
     public async Task EndToEnd_FileOperations_CreateMoveDelete()
     {
         // Arrange

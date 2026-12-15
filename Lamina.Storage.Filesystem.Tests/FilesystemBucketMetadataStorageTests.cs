@@ -26,7 +26,7 @@ public class FilesystemBucketMetadataStorageTests : IDisposable
         Directory.CreateDirectory(_metadataDirectory);
     }
 
-    private FilesystemBucketMetadataStorage CreateStorage(IBucketDataStorage dataStorage)
+    private FilesystemBucketMetadataStorage CreateStorage(IBucketDataStorage dataStorage, IStorageCoordinator? coordinator = null)
     {
         var settings = new FilesystemStorageSettings
         {
@@ -37,7 +37,7 @@ public class FilesystemBucketMetadataStorageTests : IDisposable
         var networkHelper = new NetworkFileSystemHelper(
             Options.Create(settings),
             NullLogger<NetworkFileSystemHelper>.Instance);
-        var lockManager = TestCoordination.Local();
+        var lockManager = coordinator ?? TestCoordination.Local();
 
         return new FilesystemBucketMetadataStorage(
             Options.Create(settings),
@@ -118,6 +118,54 @@ public class FilesystemBucketMetadataStorageTests : IDisposable
         if (Directory.Exists(_testDirectory))
         {
             try { Directory.Delete(_testDirectory, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentTagAndLifecycleUpdatesBothSurvive()
+    {
+        const string bucketName = "configured";
+        var data = new Mock<IBucketDataStorage>();
+        data.Setup(x => x.BucketExistsAsync(bucketName, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        data.Setup(x => x.GetBucketCreationTimeAsync(bucketName, It.IsAny<CancellationToken>())).ReturnsAsync(DateTime.UtcNow);
+        var coordinator = new PausingCoordinator();
+        var storage = CreateStorage(data.Object, coordinator);
+        Assert.NotNull(await storage.StoreBucketMetadataAsync(bucketName, new CreateBucketRequest()));
+
+        // The tag update stalls between reading and writing the bucket's configuration; the
+        // lifecycle update must not read the configuration the tag update is about to replace.
+        coordinator.PauseNextWrite();
+        var tagging = storage.UpdateBucketTagsAsync(bucketName, new Dictionary<string, string> { ["team"] = "backup" });
+        await coordinator.Paused.WaitAsync(TimeSpan.FromSeconds(5));
+        var lifecycle = storage.UpdateBucketLifecycleAsync(bucketName,
+            new LifecycleConfiguration { Rules = [new LifecycleRule { Id = "expire", Expiration = new LifecycleExpiration { Days = 1 } }] });
+        await Task.Delay(200);
+        coordinator.Resume();
+        await Task.WhenAll(tagging, lifecycle).WaitAsync(TimeSpan.FromSeconds(5));
+
+        var bucket = await storage.GetBucketMetadataAsync(bucketName);
+        Assert.Equal("backup", bucket!.Tags["team"]);
+        Assert.Equal("expire", Assert.Single(bucket.Lifecycle!.Rules).Id);
+    }
+
+    private sealed class PausingCoordinator : TestCoordinator
+    {
+        private readonly TaskCompletionSource _paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _armed;
+
+        public Task Paused => _paused.Task;
+        public void PauseNextWrite() => Interlocked.Exchange(ref _armed, 1);
+        public void Resume() => _resume.TrySetResult();
+
+        public override async Task WriteFileAsync(string path, string content, CancellationToken ct = default, bool createDirectory = true)
+        {
+            if (Interlocked.Exchange(ref _armed, 0) == 1)
+            {
+                _paused.TrySetResult();
+                await _resume.Task;
+            }
+            await base.WriteFileAsync(path, content, ct, createDirectory);
         }
     }
 }

@@ -34,6 +34,16 @@ public sealed class FilesystemBucketDataStorageTests : IDisposable
 
     [Theory]
     [MemberData(nameof(Modes))]
+    public async Task TheCoordinationDirectoryIsNeverListedAsABucket(MetadataStorageMode mode)
+    {
+        var storage = CreateStorage(mode);
+        Directory.CreateDirectory(BucketPath);
+        Directory.CreateDirectory(Path.Combine(_root, "data", Coordination.StorageBackgroundLeadership.DirectoryName));
+        Assert.Equal([BucketName], await storage.ListBucketNamesAsync());
+    }
+
+    [Theory]
+    [MemberData(nameof(Modes))]
     public async Task DeleteBucketAsync_EmptyBucket_Succeeds(MetadataStorageMode mode)
     {
         var storage = CreateStorage(mode);

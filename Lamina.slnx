@@ -1,4 +1,8 @@
 <Solution>
+  <Folder Name="/Coordination/">
+    <Project Path="Lamina.Coordination.Cluster.Tests/Lamina.Coordination.Cluster.Tests.csproj" />
+    <Project Path="Lamina.Coordination.Cluster/Lamina.Coordination.Cluster.csproj" />
+  </Folder>
   <Folder Name="/Storage/">
     <Project Path="Lamina.Storage.Core.Tests/Lamina.Storage.Core.Tests.csproj" />
     <Project Path="Lamina.Storage.Core/Lamina.Storage.Core.csproj" />

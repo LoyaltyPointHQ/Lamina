@@ -551,6 +551,21 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var listing = PrepareListing(bucketName, query);
+        // Multipart and bucket metadata do not change names in normal buckets.
+        // A request targeting the internal directory itself (e.g. in Xattr mode)
+        // may see its children in the scanner; never share a snapshot of that root.
+        var internalBucket = _metadataMode != MetadataStorageMode.SeparateDirectory
+            && bucketName.Equals(_inlineMetadataDirectoryName, StringComparison.OrdinalIgnoreCase);
+        return await _coordinator.ListAsync(bucketName, listing.BucketPath, query, listing.Scan, listing.Exists, cancellationToken,
+            targetsInternalRoot: internalBucket);
+    }
+
+    internal string BucketPath(string bucketName) => Path.Combine(_dataDirectory, bucketName);
+
+    /// <summary>The scan and probe that list <paramref name="query"/> in a bucket on this replica's filesystem.</summary>
+    internal PreparedListing PrepareListing(string bucketName, ListingQuery query)
+    {
         (ListingCandidates Page, bool HasSymlinks) Scan(ListingQuery scanQuery, ListingEntryObserver? observer,
             Func<bool>? isAbandoned, CancellationToken token)
         {
@@ -573,13 +588,7 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
             }
             finally { ListingMetrics.RecordScan(selector.Statistics, started); }
         }
-        // Multipart and bucket metadata do not change names in normal buckets.
-        // A request targeting the internal directory itself (e.g. in Xattr mode)
-        // may see its children in the scanner; never share a snapshot of that root.
-        var internalBucket = _metadataMode != MetadataStorageMode.SeparateDirectory
-            && bucketName.Equals(_inlineMetadataDirectoryName, StringComparison.OrdinalIgnoreCase);
-        return await _coordinator.ListAsync(bucketName, Path.Combine(_dataDirectory, bucketName), query, Scan,
-            entry => ProbeListingEntry(bucketName, entry), cancellationToken, targetsInternalRoot: internalBucket);
+        return new PreparedListing(Path.Combine(_dataDirectory, bucketName), Scan, entry => ProbeListingEntry(bucketName, entry));
     }
 
     // Exists hides access and I/O failures. Only genuine absence or a type
@@ -606,3 +615,6 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
         return Path.Combine(_dataDirectory, bucketName, key);
     }
 }
+
+/// <summary>What a listing strategy needs to list one query of one bucket on this replica.</summary>
+internal sealed record PreparedListing(string BucketPath, FilesystemListingScan Scan, Func<ListingEntry, bool> Exists);

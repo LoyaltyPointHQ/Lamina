@@ -12,6 +12,12 @@
     <PackageVersion Include="Nito.AsyncEx.Coordination" Version="5.1.2" />
     <PackageVersion Include="System.IO.Hashing" Version="10.0.12" />
 
+    <!-- Cluster coordination -->
+    <PackageVersion Include="Akka.Cluster.Sharding" Version="1.5.76" />
+    <PackageVersion Include="Akka.Management" Version="1.5.73" />
+    <PackageVersion Include="Akka.Discovery.KubernetesApi" Version="1.5.73" />
+    <PackageVersion Include="KubernetesClient" Version="17.0.14" />
+
     <!-- Microsoft.Extensions -->
     <PackageVersion Include="Microsoft.Extensions.Caching.Memory" Version="10.0.12" />
     <PackageVersion Include="Microsoft.Extensions.Configuration.Abstractions" Version="10.0.12" />
@@ -38,6 +44,7 @@
     <PackageVersion Include="coverlet.collector" Version="10.1.0" />
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.10.1" />
     <PackageVersion Include="Moq" Version="4.21.0" />
+    <PackageVersion Include="Microsoft.Extensions.TimeProvider.Testing" Version="10.10.0" />
     <PackageVersion Include="RedLock.net" Version="2.3.2" />
     <PackageVersion Include="Testcontainers.PostgreSql" Version="4.15.0" />
     <PackageVersion Include="xunit" Version="2.9.3" />

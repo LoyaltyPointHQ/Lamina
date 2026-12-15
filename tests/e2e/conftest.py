@@ -78,8 +78,9 @@ def pytest_addoption(parser):
     group.addoption(
         "--coordinator",
         default="Redis",
-        choices=("Redis", "InMemory"),
-        help="StorageCoordinator driver; Redis (default) starts one ephemeral container",
+        choices=("Redis", "InMemory", "Cluster"),
+        help="StorageCoordinator driver; Redis (default) starts one ephemeral container, "
+        "Cluster runs each Lamina as a single-node cluster",
     )
 
 
@@ -328,9 +329,10 @@ def postgres(storage, root, engine):
 
 
 class Server:
-    def __init__(self, dll, root, storage, connection, redis=None):
+    def __init__(self, dll, root, storage, connection, redis=None, coordinator="InMemory"):
         self.dll, self.root, self.storage = dll, root, storage
         self.redis = redis
+        self.coordinator = "Redis" if redis else coordinator
         # Unique per profile, kept across restarts: the shared Redis outlives the process.
         self.redis_prefix = "e2e-" + uuid.uuid4().hex
         self.data_dir, self.metadata_dir = root / "data", root / "metadata"
@@ -355,7 +357,7 @@ class Server:
                 "FilesystemStorage__DataDirectory": str(self.data_dir),
                 "FilesystemStorage__MetadataDirectory": str(self.metadata_dir),
                 "FilesystemStorage__MetadataMode": storage.mode,
-                "StorageCoordinator__Driver": "Redis" if redis else "InMemory",
+                "StorageCoordinator__Driver": self.coordinator,
                 "Authentication__Enabled": "true",
                 "Authentication__Users__0__AccessKeyId": self.access_key,
                 "Authentication__Users__0__SecretAccessKey": self.secret_key,
@@ -382,6 +384,15 @@ class Server:
                 {
                     "StorageCoordinator__Drivers__Redis__ConnectionString": redis.connection,
                     "StorageCoordinator__Drivers__Redis__KeyPrefix": self.redis_prefix,
+                }
+            )
+        if self.coordinator == "Cluster":
+            # A single replica on loopback forms its own cluster (no seeds, free remoting port).
+            self.env.update(
+                {
+                    "StorageCoordinator__Drivers__Cluster__Hostname": "127.0.0.1",
+                    "StorageCoordinator__Drivers__Cluster__BindHostname": "127.0.0.1",
+                    "StorageCoordinator__Drivers__Cluster__Port": "0",
                 }
             )
         if storage.provider:
@@ -421,7 +432,9 @@ class Server:
             if match:
                 self.endpoint = match.group(1)
                 try:
-                    with urlopen(self.endpoint + "/health", timeout=1) as response:
+                    # A cluster replica serves once it has joined the cluster.
+                    probe = "/health/ready" if self.coordinator == "Cluster" else "/health"
+                    with urlopen(self.endpoint + probe, timeout=1) as response:
                         if response.status == 200:
                             return
                 except (OSError, URLError):
@@ -483,7 +496,14 @@ def server(storage, runtime_root, lamina_dll, redis, request):
             finally:
                 probe.unlink()
         with postgres(storage, root, request.config.getoption("--container-engine")) as connection:
-            instance = Server(lamina_dll, root, storage, connection, redis)
+            instance = Server(
+                lamina_dll,
+                root,
+                storage,
+                connection,
+                redis,
+                request.config.getoption("--coordinator"),
+            )
             try:
                 instance.start()
                 yield instance

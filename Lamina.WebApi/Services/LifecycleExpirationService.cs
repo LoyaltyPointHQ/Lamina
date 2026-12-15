@@ -1,3 +1,4 @@
+using Lamina.Storage.Core.Coordination;
 using Lamina.Core.Models;
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Helpers;
@@ -6,6 +7,7 @@ namespace Lamina.WebApi.Services;
 
 public class LifecycleExpirationService : BackgroundService
 {
+    private readonly IBackgroundLeadership? _leadership;
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<LifecycleExpirationService> _logger;
     private readonly TimeSpan _checkInterval;
@@ -13,8 +15,10 @@ public class LifecycleExpirationService : BackgroundService
     public LifecycleExpirationService(
         IServiceProvider serviceProvider,
         ILogger<LifecycleExpirationService> logger,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        IBackgroundLeadership? leadership = null)
     {
+        _leadership = leadership;
         _serviceProvider = serviceProvider;
         _logger = logger;
         _checkInterval = TimeSpan.FromMinutes(configuration.GetValue("LifecycleExpiration:CheckIntervalMinutes", 60));
@@ -31,7 +35,7 @@ public class LifecycleExpirationService : BackgroundService
                 await Task.Delay(_checkInterval, stoppingToken);
                 if (stoppingToken.IsCancellationRequested) break;
 
-                await ExecuteCycleAsync(stoppingToken);
+                await _leadership.RunIfLeaderAsync("lifecycle-expiration", token => ExecuteCycleAsync(token), _logger, stoppingToken);
             }
             catch (TaskCanceledException)
             {
@@ -112,8 +116,11 @@ public class LifecycleExpirationService : BackgroundService
         {
             try
             {
-                _logger.LogInformation("Lifecycle expiring object {Bucket}/{Key}", bucketName, key);
-                await objectStorage.DeleteObjectAsync(bucketName, key, cancellationToken);
+                // Re-evaluated under the publication lock: a version written since the scan is kept.
+                if (await objectStorage.DeleteObjectIfAsync(bucketName, key,
+                        current => rules.Any(rule => rule.Expiration != null && LifecycleRuleEvaluator.IsEligibleForExpiration(current, rule, now)),
+                        cancellationToken))
+                    _logger.LogInformation("Lifecycle expired object {Bucket}/{Key}", bucketName, key);
             }
             catch (Exception ex)
             {

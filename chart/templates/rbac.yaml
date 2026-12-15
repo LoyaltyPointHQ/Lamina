@@ -1,0 +1,38 @@
+{{- $cluster := include "lamina.clusterEnabled" . }}
+{{- $leases := include "lamina.kubernetesLeadership" . }}
+{{- if and .Values.rbac.create (or $cluster $leases) }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "lamina.fullname" . }}
+  labels:
+    {{- include "lamina.labels" . | nindent 4 }}
+rules:
+  {{- if $cluster }}
+  # Cluster discovery: the replicas of this release.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  {{- end }}
+  {{- if $leases }}
+  # One Lease per background task.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "lamina.fullname" . }}
+  labels:
+    {{- include "lamina.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "lamina.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "lamina.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

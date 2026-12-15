@@ -422,6 +422,13 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             foreach (var state in _states.Values.ToArray()) Remove(state, reason);
     }
 
+    /// <summary>Removes every scope of the buckets whose path matches.</summary>
+    internal void InvalidateBuckets(Func<string, bool> matches, ListingIndexRemovalReason reason)
+    {
+        lock (_sync)
+            foreach (var state in _states.Values.Where(x => matches(x.Key.Bucket)).ToArray()) Remove(state, reason);
+    }
+
     /// <summary>Explicitly reset one bucket, independent of its lifecycle.</summary>
     public void InvalidateBucket(string bucket) => InvalidateBucket(bucket, ListingIndexRemovalReason.ExplicitBucketReset);
 

@@ -516,178 +516,194 @@ public class S3ObjectsController : S3ControllerBase
     {
         _logger.LogInformation("Getting object {Key} from bucket {BucketName}", key, bucketName);
 
-        var metadata = await _objectStorage.GetObjectInfoAsync(bucketName, key, cancellationToken);
-        if (metadata == null)
+        // Headers and body come from one data version: the handle keeps that version open.
+        var handle = await _objectStorage.OpenObjectAsync(bucketName, key, cancellationToken);
+        if (handle == null)
         {
             _logger.LogWarning("Object not found: {Key} in bucket {BucketName}", key, bucketName);
             return S3Error("NoSuchKey", "The specified key does not exist.", $"{bucketName}/{key}", 404);
         }
 
-        var condStatus = ConditionalRequestEvaluator.EvaluateGet(
-            metadata.ETag,
-            metadata.LastModified,
-            Request.Headers["If-Match"],
-            Request.Headers["If-None-Match"],
-            Request.Headers["If-Modified-Since"],
-            Request.Headers["If-Unmodified-Since"]);
-        if (condStatus == 304) return StatusCode(304);
-        if (condStatus == 412) return S3Error("PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", $"/{bucketName}/{key}", 412);
-
-        // Parse Range header if present
-        long? byteRangeStart = null;
-        long? byteRangeEnd = null;
-        bool isRangeRequest = false;
-
-        if (Request.Headers.TryGetValue("Range", out var rangeHeader) && !string.IsNullOrEmpty(rangeHeader.ToString()))
+        var streaming = false;
+        try
         {
-            var rangeStr = rangeHeader.ToString();
-            if (rangeStr.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
+            var metadata = handle.Info;
+
+            var condStatus = ConditionalRequestEvaluator.EvaluateGet(
+                metadata.ETag,
+                metadata.LastModified,
+                Request.Headers["If-Match"],
+                Request.Headers["If-None-Match"],
+                Request.Headers["If-Modified-Since"],
+                Request.Headers["If-Unmodified-Since"]);
+            if (condStatus == 304) return StatusCode(304);
+            if (condStatus == 412) return S3Error("PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", $"/{bucketName}/{key}", 412);
+
+            // Parse Range header if present
+            long? byteRangeStart = null;
+            long? byteRangeEnd = null;
+            bool isRangeRequest = false;
+
+            if (Request.Headers.TryGetValue("Range", out var rangeHeader) && !string.IsNullOrEmpty(rangeHeader.ToString()))
             {
-                var bytesRange = rangeStr.Substring(6); // Remove "bytes=" prefix
-                var rangeParts = bytesRange.Split('-');
-
-                if (rangeParts.Length == 2)
+                var rangeStr = rangeHeader.ToString();
+                if (rangeStr.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
                 {
-                    // Parse start and end
-                    var startStr = rangeParts[0].Trim();
-                    var endStr = rangeParts[1].Trim();
+                    var bytesRange = rangeStr.Substring(6); // Remove "bytes=" prefix
+                    var rangeParts = bytesRange.Split('-');
 
-                    if (!string.IsNullOrEmpty(startStr) && long.TryParse(startStr, out var start))
+                    if (rangeParts.Length == 2)
                     {
-                        byteRangeStart = start;
-                    }
+                        // Parse start and end
+                        var startStr = rangeParts[0].Trim();
+                        var endStr = rangeParts[1].Trim();
 
-                    if (!string.IsNullOrEmpty(endStr) && long.TryParse(endStr, out var end))
-                    {
-                        byteRangeEnd = end;
-                    }
-                    else if (string.IsNullOrEmpty(endStr) && byteRangeStart.HasValue)
-                    {
-                        // Open-ended range: bytes=100-
-                        byteRangeEnd = metadata.Size - 1;
-                    }
+                        if (!string.IsNullOrEmpty(startStr) && long.TryParse(startStr, out var start))
+                        {
+                            byteRangeStart = start;
+                        }
 
-                    // Handle suffix-byte-range: bytes=-500 (last 500 bytes)
-                    if (string.IsNullOrEmpty(startStr) && byteRangeEnd.HasValue)
-                    {
-                        var suffixLength = byteRangeEnd.Value;
-                        byteRangeStart = Math.Max(0, metadata.Size - suffixLength);
-                        byteRangeEnd = metadata.Size - 1;
-                    }
+                        if (!string.IsNullOrEmpty(endStr) && long.TryParse(endStr, out var end))
+                        {
+                            byteRangeEnd = end;
+                        }
+                        else if (string.IsNullOrEmpty(endStr) && byteRangeStart.HasValue)
+                        {
+                            // Open-ended range: bytes=100-
+                            byteRangeEnd = metadata.Size - 1;
+                        }
 
-                    isRangeRequest = true;
+                        // Handle suffix-byte-range: bytes=-500 (last 500 bytes)
+                        if (string.IsNullOrEmpty(startStr) && byteRangeEnd.HasValue)
+                        {
+                            var suffixLength = byteRangeEnd.Value;
+                            byteRangeStart = Math.Max(0, metadata.Size - suffixLength);
+                            byteRangeEnd = metadata.Size - 1;
+                        }
+
+                        isRangeRequest = true;
+                    }
                 }
             }
-        }
 
-        // Validate range
-        if (isRangeRequest)
-        {
-            if (byteRangeStart.HasValue && byteRangeStart.Value >= metadata.Size)
+            // Validate range
+            if (isRangeRequest)
             {
-                _logger.LogWarning("Invalid range for object {Key} in bucket {BucketName}: start {Start} >= size {Size}",
-                    key, bucketName, byteRangeStart.Value, metadata.Size);
-                Response.Headers.Append("Content-Range", $"bytes */{metadata.Size}");
-                return S3Error("InvalidRange", "The requested range is not satisfiable", $"/{bucketName}/{key}", 416);
+                if (byteRangeStart.HasValue && byteRangeStart.Value >= metadata.Size)
+                {
+                    _logger.LogWarning("Invalid range for object {Key} in bucket {BucketName}: start {Start} >= size {Size}",
+                        key, bucketName, byteRangeStart.Value, metadata.Size);
+                    Response.Headers.Append("Content-Range", $"bytes */{metadata.Size}");
+                    return S3Error("InvalidRange", "The requested range is not satisfiable", $"/{bucketName}/{key}", 416);
+                }
+
+                if (byteRangeStart.HasValue && byteRangeEnd.HasValue && byteRangeStart.Value > byteRangeEnd.Value)
+                {
+                    _logger.LogWarning("Invalid range for object {Key} in bucket {BucketName}: start {Start} > end {End}",
+                        key, bucketName, byteRangeStart.Value, byteRangeEnd.Value);
+                    Response.Headers.Append("Content-Range", $"bytes */{metadata.Size}");
+                    return S3Error("InvalidRange", "The requested range is not satisfiable", $"/{bucketName}/{key}", 416);
+                }
+
+                // Clamp end to object size
+                if (byteRangeEnd.HasValue && byteRangeEnd.Value >= metadata.Size)
+                {
+                    byteRangeEnd = metadata.Size - 1;
+                }
             }
 
-            if (byteRangeStart.HasValue && byteRangeEnd.HasValue && byteRangeStart.Value > byteRangeEnd.Value)
+            // Set response headers
+            Response.Headers.Append("ETag", $"\"{metadata.ETag}\"");
+            Response.Headers.Append("Last-Modified", metadata.LastModified.ToString("R"));
+            Response.Headers.Append("Accept-Ranges", "bytes");
+
+            foreach (var metadataItem in metadata.Metadata)
             {
-                _logger.LogWarning("Invalid range for object {Key} in bucket {BucketName}: start {Start} > end {End}",
-                    key, bucketName, byteRangeStart.Value, byteRangeEnd.Value);
-                Response.Headers.Append("Content-Range", $"bytes */{metadata.Size}");
-                return S3Error("InvalidRange", "The requested range is not satisfiable", $"/{bucketName}/{key}", 416);
+                Response.Headers.Append($"x-amz-meta-{metadataItem.Key}", metadataItem.Value);
             }
 
-            // Clamp end to object size
-            if (byteRangeEnd.HasValue && byteRangeEnd.Value >= metadata.Size)
+            if (metadata.Tags.Count > 0)
             {
-                byteRangeEnd = metadata.Size - 1;
+                Response.Headers.Append("x-amz-tagging-count", metadata.Tags.Count.ToString());
             }
-        }
 
-        // Set response headers
-        Response.Headers.Append("ETag", $"\"{metadata.ETag}\"");
-        Response.Headers.Append("Last-Modified", metadata.LastModified.ToString("R"));
-        Response.Headers.Append("Accept-Ranges", "bytes");
-
-        foreach (var metadataItem in metadata.Metadata)
-        {
-            Response.Headers.Append($"x-amz-meta-{metadataItem.Key}", metadataItem.Value);
-        }
-
-        if (metadata.Tags.Count > 0)
-        {
-            Response.Headers.Append("x-amz-tagging-count", metadata.Tags.Count.ToString());
-        }
-
-        // AWS S3 spec: checksums are only returned when the client sends x-amz-checksum-mode: ENABLED.
-        // For ranged GET the checksum must cover only the returned range, which we don't compute,
-        // so checksums are always omitted for range requests regardless of checksum-mode.
-        // Multipart objects carry composite checksums; x-amz-checksum-type: COMPOSITE must
-        // accompany them so clients (boto3, AWS CRT) don't try to validate as full-object CRC.
-        var checksumModeEnabled = string.Equals(
-            Request.Headers["x-amz-checksum-mode"].ToString(), "ENABLED",
-            StringComparison.OrdinalIgnoreCase);
-        if (!isRangeRequest && checksumModeEnabled)
-        {
-            if (!string.IsNullOrEmpty(metadata.ChecksumCRC32))
-                Response.Headers.Append("x-amz-checksum-crc32", metadata.ChecksumCRC32);
-            if (!string.IsNullOrEmpty(metadata.ChecksumCRC32C))
-                Response.Headers.Append("x-amz-checksum-crc32c", metadata.ChecksumCRC32C);
-            if (!string.IsNullOrEmpty(metadata.ChecksumSHA1))
-                Response.Headers.Append("x-amz-checksum-sha1", metadata.ChecksumSHA1);
-            if (!string.IsNullOrEmpty(metadata.ChecksumSHA256))
-                Response.Headers.Append("x-amz-checksum-sha256", metadata.ChecksumSHA256);
-            if (!string.IsNullOrEmpty(metadata.ChecksumCRC64NVME))
-                Response.Headers.Append("x-amz-checksum-crc64nvme", metadata.ChecksumCRC64NVME);
-
-            var hasChecksum = !string.IsNullOrEmpty(metadata.ChecksumCRC32)
-                || !string.IsNullOrEmpty(metadata.ChecksumCRC32C)
-                || !string.IsNullOrEmpty(metadata.ChecksumSHA1)
-                || !string.IsNullOrEmpty(metadata.ChecksumSHA256)
-                || !string.IsNullOrEmpty(metadata.ChecksumCRC64NVME);
-            if (hasChecksum && ETagHelper.IsMultipartETag(metadata.ETag))
-                Response.Headers.Append("x-amz-checksum-type", "COMPOSITE");
-        }
-
-        // Calculate content length and set status code
-        long contentLength;
-        if (isRangeRequest && byteRangeStart.HasValue && byteRangeEnd.HasValue)
-        {
-            contentLength = byteRangeEnd.Value - byteRangeStart.Value + 1;
-            Response.Headers.Append("Content-Range", $"bytes {byteRangeStart.Value}-{byteRangeEnd.Value}/{metadata.Size}");
-            Response.Headers.Append("Content-Length", contentLength.ToString());
-            Response.StatusCode = 206; // Partial Content
-            _logger.LogInformation("Returning partial content for {Key} in bucket {BucketName}: bytes {Start}-{End}/{Total}",
-                key, bucketName, byteRangeStart.Value, byteRangeEnd.Value, metadata.Size);
-        }
-        else
-        {
-            contentLength = metadata.Size;
-            Response.Headers.Append("Content-Length", contentLength.ToString());
-        }
-
-        // Create a pipe to stream data back
-        var pipe = new Pipe();
-        var writer = pipe.Writer;
-
-        // Start writing to pipe in background
-        _ = Task.Run(async () =>
-        {
-            try
+            // AWS S3 spec: checksums are only returned when the client sends x-amz-checksum-mode: ENABLED.
+            // For ranged GET the checksum must cover only the returned range, which we don't compute,
+            // so checksums are always omitted for range requests regardless of checksum-mode.
+            // Multipart objects carry composite checksums; x-amz-checksum-type: COMPOSITE must
+            // accompany them so clients (boto3, AWS CRT) don't try to validate as full-object CRC.
+            var checksumModeEnabled = string.Equals(
+                Request.Headers["x-amz-checksum-mode"].ToString(), "ENABLED",
+                StringComparison.OrdinalIgnoreCase);
+            if (!isRangeRequest && checksumModeEnabled)
             {
-                await _objectStorage.WriteObjectToStreamAsync(bucketName, key, writer, byteRangeStart, byteRangeEnd, cancellationToken);
-                await writer.CompleteAsync();
-            }
-            catch (Exception ex)
-            {
-                await writer.CompleteAsync(ex);
-            }
-        });
+                if (!string.IsNullOrEmpty(metadata.ChecksumCRC32))
+                    Response.Headers.Append("x-amz-checksum-crc32", metadata.ChecksumCRC32);
+                if (!string.IsNullOrEmpty(metadata.ChecksumCRC32C))
+                    Response.Headers.Append("x-amz-checksum-crc32c", metadata.ChecksumCRC32C);
+                if (!string.IsNullOrEmpty(metadata.ChecksumSHA1))
+                    Response.Headers.Append("x-amz-checksum-sha1", metadata.ChecksumSHA1);
+                if (!string.IsNullOrEmpty(metadata.ChecksumSHA256))
+                    Response.Headers.Append("x-amz-checksum-sha256", metadata.ChecksumSHA256);
+                if (!string.IsNullOrEmpty(metadata.ChecksumCRC64NVME))
+                    Response.Headers.Append("x-amz-checksum-crc64nvme", metadata.ChecksumCRC64NVME);
 
-        var effectiveContentType = string.IsNullOrEmpty(metadata.ContentType) ? "application/octet-stream" : metadata.ContentType;
-        return new FileStreamResult(pipe.Reader.AsStream(), effectiveContentType);
+                var hasChecksum = !string.IsNullOrEmpty(metadata.ChecksumCRC32)
+                    || !string.IsNullOrEmpty(metadata.ChecksumCRC32C)
+                    || !string.IsNullOrEmpty(metadata.ChecksumSHA1)
+                    || !string.IsNullOrEmpty(metadata.ChecksumSHA256)
+                    || !string.IsNullOrEmpty(metadata.ChecksumCRC64NVME);
+                if (hasChecksum && ETagHelper.IsMultipartETag(metadata.ETag))
+                    Response.Headers.Append("x-amz-checksum-type", "COMPOSITE");
+            }
+
+            // Calculate content length and set status code
+            long contentLength;
+            if (isRangeRequest && byteRangeStart.HasValue && byteRangeEnd.HasValue)
+            {
+                contentLength = byteRangeEnd.Value - byteRangeStart.Value + 1;
+                Response.Headers.Append("Content-Range", $"bytes {byteRangeStart.Value}-{byteRangeEnd.Value}/{metadata.Size}");
+                Response.Headers.Append("Content-Length", contentLength.ToString());
+                Response.StatusCode = 206; // Partial Content
+                _logger.LogInformation("Returning partial content for {Key} in bucket {BucketName}: bytes {Start}-{End}/{Total}",
+                    key, bucketName, byteRangeStart.Value, byteRangeEnd.Value, metadata.Size);
+            }
+            else
+            {
+                contentLength = metadata.Size;
+                Response.Headers.Append("Content-Length", contentLength.ToString());
+            }
+
+            // Create a pipe to stream data back
+            var pipe = new Pipe();
+            var writer = pipe.Writer;
+
+            // Start writing to pipe in background; the task owns the handle from here.
+            streaming = true;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await StreamRangeCopy.CopyAsync(handle.Content, writer, byteRangeStart, byteRangeEnd, cancellationToken);
+                    await writer.CompleteAsync();
+                }
+                catch (Exception ex)
+                {
+                    await writer.CompleteAsync(ex);
+                }
+                finally
+                {
+                    await handle.DisposeAsync();
+                }
+            });
+
+            var effectiveContentType = string.IsNullOrEmpty(metadata.ContentType) ? "application/octet-stream" : metadata.ContentType;
+            return new FileStreamResult(pipe.Reader.AsStream(), effectiveContentType);
+        }
+        finally
+        {
+            if (!streaming) await handle.DisposeAsync();
+        }
     }
 
     [HttpDelete("{*key}")]

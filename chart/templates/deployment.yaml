@@ -42,13 +42,26 @@ spec:
               containerPort: {{ int .Values.metrics.port }}
               protocol: TCP
             {{- end }}
+            {{- if include "lamina.clusterEnabled" . }}
+            - name: remoting
+              containerPort: {{ int .Values.cluster.remotingPort }}
+              protocol: TCP
+            - name: management
+              containerPort: {{ int .Values.cluster.managementPort }}
+              protocol: TCP
+            {{- end }}
           {{- if .Values.livenessProbe.enabled }}
           livenessProbe:
             {{- omit .Values.livenessProbe "enabled" | toYaml | nindent 12 }}
           {{- end }}
           {{- if .Values.readinessProbe.enabled }}
+          {{- $readiness := omit .Values.readinessProbe "enabled" }}
+          {{- if and (include "lamina.clusterEnabled" .) $readiness.httpGet (eq (toString $readiness.httpGet.path) "/health") }}
+          {{- /* A replica only serves once it is an Up cluster member. */ -}}
+          {{- $readiness = mergeOverwrite (deepCopy $readiness) (dict "httpGet" (dict "path" "/health/ready")) }}
+          {{- end }}
           readinessProbe:
-            {{- omit .Values.readinessProbe "enabled" | toYaml | nindent 12 }}
+            {{- $readiness | toYaml | nindent 12 }}
           {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
@@ -95,6 +108,27 @@ spec:
                   {{- end }}
             {{- end }}
             {{- end }}
+            {{- end }}
+            {{- if include "lamina.clusterEnabled" . }}
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: StorageCoordinator__Drivers__Cluster__Discovery
+              value: "Kubernetes"
+            - name: StorageCoordinator__Drivers__Cluster__KubernetesPodLabelSelector
+              value: {{ include "lamina.podSelector" . | quote }}
+            - name: StorageCoordinator__Drivers__Cluster__Port
+              value: {{ int .Values.cluster.remotingPort | quote }}
+            - name: StorageCoordinator__Drivers__Cluster__ManagementPort
+              value: {{ int .Values.cluster.managementPort | quote }}
+            {{- $replicas := ternary (int .Values.autoscaling.minReplicas) (int .Values.replicaCount) .Values.autoscaling.enabled }}
+            - name: StorageCoordinator__Drivers__Cluster__RequiredContactPoints
+              value: {{ .Values.cluster.requiredContactPoints | default (min $replicas 2 | max 1) | toString | quote }}
+            {{- end }}
+            {{- if include "lamina.kubernetesLeadership" . }}
+            - name: BackgroundLeadership__Kubernetes__LeasePrefix
+              value: {{ include "lamina.fullname" . | quote }}
             {{- end }}
             {{- with include "lamina.redisSecretName" . }}
             - name: StorageCoordinator__Drivers__Redis__ConnectionString

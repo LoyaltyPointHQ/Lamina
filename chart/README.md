@@ -269,6 +269,30 @@ state, prevent writers from reaching Redis again until all previously admitted
 filesystem operations have finished. Automatic index recovery does not recover
 publication locks. See [shared index deployment and recovery](../README.md#shared-filesystem-list-index).
 
+### Storage Coordination without Redis (Cluster)
+
+```yaml
+replicaCount: 3
+config:
+  StorageCoordinator:
+    Driver: Cluster
+```
+
+The replicas of the release find each other through the Kubernetes API and form an in-memory
+cluster for locks and the LIST name index; no Redis and nothing persisted. The chart then sets
+the discovery environment (pod IP, this release's pod label selector, remoting port
+`cluster.remotingPort` 4053, management port `cluster.managementPort` 8558, and
+`RequiredContactPoints` = min(replicas, 2) unless `cluster.requiredContactPoints` is set),
+switches the readiness probe from `/health` to `/health/ready` (a replica is ready once it has
+joined and its lock shards have passed their startup grace period), and creates a Role/RoleBinding allowing the service account to list pods
+(`rbac.create`, default `true`). Network policies must allow pod-to-pod traffic on both ports.
+
+Background tasks run on one replica (`config.BackgroundLeadership.Driver`, default `Auto`). With
+`Kubernetes`, the chart grants `get/create/update` on Leases and names them after the release.
+
+With the chart dependencies present locally, `bash tests/chart/cluster-coordinator.sh` checks the
+rendered discovery settings and RBAC.
+
 ### Platform-Specific Configuration
 
 #### Force Kubernetes Mode

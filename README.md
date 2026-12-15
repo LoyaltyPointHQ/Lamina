@@ -407,7 +407,8 @@ For PostgreSQL metadata storage (recommended for multi-instance deployments):
 ### Storage Coordination
 
 The common storage coordinator owns file and publication locks, LIST coordination, and
-filesystem scan and listing-read admission. `StorageCoordinator:Driver` selects `InMemory` (default, local locks and local filesystem LIST index) or
+filesystem scan and listing-read admission. `StorageCoordinator:Driver` selects `InMemory` (default, local locks and local filesystem LIST index),
+`Cluster` (the replicas' own in-memory cluster, see below) or
 `Redis` (distributed locks and a shared filesystem LIST index). Replicas writing to the same
 filesystem must use the same Redis endpoint, database, key prefix, and listing-index
 configuration. If the replicas share filesystem metadata, keep its mount paths identical because
@@ -448,12 +449,54 @@ the lock namespace; quiesce all writers first.
 }
 ```
 
+#### Cluster driver (no external coordinator)
+
+With `StorageCoordinator:Driver=Cluster` the replicas join an Akka.NET cluster and coordinate
+among themselves: no Redis and no state outside the storage, so a Lamina used as a backup
+target can be rebuilt from its storage alone. Each lock is a sharded entity owned by one
+replica; leases (`LockLeaseSeconds`, default 15) are renewed five times per lease, and after a
+replica leaves or fails, the shards it owned grant nothing until the surviving holders have
+reclaimed their leases. The filesystem LIST index is sharded by bucket: the owning replica keeps
+the bucket's names in memory, writers register each object change with it before their disk
+work, and every replica's listings are served by the owner (read-after-write across replicas).
+A replica that loses its owner's answer scans locally. Losing a replica only discards the
+indexes it owned; they are rebuilt from the filesystem.
+
+```json
+{
+  "StorageCoordinator": {
+    "Driver": "Cluster",
+    "Drivers": {
+      "Cluster": {
+        "Discovery": "Kubernetes",
+        "KubernetesPodLabelSelector": "app.kubernetes.io/instance=lamina",
+        "Port": 4053,
+        "ManagementPort": 8558,
+        "RequiredContactPoints": 2
+      }
+    }
+  }
+}
+```
+
+`Discovery=Kubernetes` finds the pods matching the selector through the Kubernetes API (the
+service account must be allowed to list pods; the Helm chart creates the Role). `Discovery=Config`
+uses `SeedNodes` (`akka.tcp://lamina@host:4053`); without seeds a replica forms a cluster of its own.
+`/health/ready` reports ready only once the replica is an Up member and every lock shard has
+passed its startup grace period (shards are started together at startup and re-touched every lease,
+so a shard moved by a rebalance restarts before traffic reaches it). A replica downed by the split
+brain resolver (`SplitBrainStrategy`: `keep-majority` or `keep-oldest`) stops so the orchestrator
+restarts it. During a network partition or a pause longer than a lease, two holders of one lock
+remain possible; this is the residual risk of lease-based locks.
+
 Hosts can register another driver with
 `services.AddStorageCoordinatorDriver<MyDriver>("MyDriver")` from
 `Lamina.Storage.Filesystem.Coordination` and select it through
 `StorageCoordinator:Driver`. The driver implements
-`Lamina.Storage.Core.Coordination.IStorageCoordinationDriver`: file read/write
-leases and logical object-publication leases are required. Its optional
+`Lamina.Storage.Core.Coordination.IStorageCoordinationDriver.AcquireAsync(CoordinationLock, LockMode, …)`:
+shared leases coexist and an exclusive lease excludes every other one, for files, object
+publications, multipart uploads, bucket configuration and background tasks. **Breaking:** this
+single method replaces the former `AcquireFileAsync` and `AcquireObjectPublicationAsync`. Its optional
 `ListingStrategy` enables coordinated indexing; without one, LIST uses the
 bounded filesystem scanner. Register the driver during host composition;
 assemblies are not dynamically loaded from configuration.
@@ -694,6 +737,20 @@ volumes:
 ```
 
 ### Cleanup Services Configuration
+
+Multipart, metadata and temp file cleanup and lifecycle expiration run on one replica at a time,
+selected by `BackgroundLeadership:Driver`:
+
+| Driver | Leadership |
+|---|---|
+| `Auto` (default) | `Cluster` with the Cluster coordination driver, else `Storage` for filesystem data, else `None` |
+| `Cluster` | a lock in the replicas' cluster (requires `StorageCoordinator:Driver=Cluster`) |
+| `Storage` | a lease file in `<DataDirectory>/.lamina-coordination`, created exclusively and renewed by rewriting it; expiry uses the storage server's modification times. Needs no byte-range locks |
+| `Kubernetes` | one `coordination.k8s.io` Lease per task (`<LeasePrefix>-<task>`), needs `get/create/update` on leases |
+| `None` | every replica runs every task (the behaviour before this setting existed) |
+
+`BackgroundLeadership:LeaseSeconds` (default 60) is the lease duration; a cycle stops when its
+leadership is lost. A replica without leadership skips the cycle and tries again at the next one.
 
 ```json
 {

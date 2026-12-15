@@ -248,9 +248,7 @@ public class StorageCoordinatorConfigurationTests
 
     private sealed class StubDriver : IStorageCoordinationDriver
     {
-        public ValueTask<IAsyncDisposable> AcquireFileAsync(string path, FileLockOperation operation, CancellationToken cancellationToken) =>
-            ValueTask.FromResult<IAsyncDisposable>(NoopLease.Instance);
-        public ValueTask<IAsyncDisposable> AcquireObjectPublicationAsync(string bucket, string key, CancellationToken cancellationToken) =>
+        public ValueTask<IAsyncDisposable> AcquireAsync(CoordinationLock target, LockMode mode, CancellationToken cancellationToken) =>
             ValueTask.FromResult<IAsyncDisposable>(NoopLease.Instance);
     }
 

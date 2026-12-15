@@ -150,6 +150,7 @@ The solution is organized into multiple projects for better separation of concer
 - **Lamina.Storage.InMemory**: In-memory storage implementation
 - **Lamina.Storage.Sql**: SQL database storage implementation (SQLite/PostgreSQL)
 - **Lamina.WebApi**: ASP.NET Core Web API implementation and controllers
+- **Lamina.Coordination.Cluster**: `Cluster` coordination driver (Akka.NET: sharded locks and LIST index, background leadership)
 
 #### Test Projects
 
@@ -157,6 +158,7 @@ The solution is organized into multiple projects for better separation of concer
 - **Lamina.Storage.Filesystem.Tests**: Tests for filesystem storage implementation
 - **Lamina.Storage.Sql.Tests**: Tests for SQL storage implementation
 - **Lamina.WebApi.Tests**: Tests for controllers, services, authentication, and integration
+- **Lamina.Coordination.Cluster.Tests**: In-process multi-node cluster tests (driver contract, failover, listing, leadership)
 
 ### Core Components
 
@@ -288,10 +290,33 @@ Note: Authentication now uses the standard ASP.NET Core authentication framework
 
 The singleton `StorageCoordinator` implements `IStorageCoordinator` and is
 shared by filesystem storage, object publication and maintenance. It owns common
-file I/O, LIST routing and per-process admission. A driver provides file and
-object publication leases; its optional listing strategy implements index-specific
-coordination. A registered driver without an index uses bounded filesystem scans.
-Integrity hashing admission remains separate.
+file I/O, LIST routing and per-process admission. A driver provides one primitive,
+`AcquireAsync(CoordinationLock, LockMode)`: shared/exclusive leases on files, object
+publications, multipart uploads (`ForUpload`, replacing the former process-local semaphore),
+bucket configuration (tags/lifecycle read-modify-write) and background tasks. Its optional
+listing strategy implements index-specific coordination. A registered driver without an
+index uses bounded filesystem scans. Integrity hashing admission remains separate.
+
+GET opens the data and reads its metadata under a shared publication lease
+(`IObjectStorageFacade.OpenObjectAsync`), then streams from the open handle: headers and
+body come from one version. HEAD/`GetObjectInfoAsync` read under the same shared lease;
+metadata resolution (hashing, integrity queue) happens after it is released. Lifecycle
+expiration deletes through `DeleteObjectIfAsync`, re-evaluating the rule under the
+exclusive lease. On CIFS, `AtomicMoveAsync` is a single replacing rename (no backup file).
+
+Drivers: `InMemory` (default), `Redis` (unchanged lock keys for files/publications) and
+`Cluster` (project `Lamina.Coordination.Cluster`, `StorageCoordinator:Drivers:Cluster`):
+replicas form an Akka.NET cluster (discovery `Kubernetes` via pod label selector, or `Config`
+seeds; no seeds = single-node cluster). Lock entities are sharded (`lamina-lock`, ddata,
+nothing persisted); leases renew every TTL/5 and a new shard incarnation on a node (detected
+by the entity's parent Shard actor) grants nothing for a grace period while holders reclaim.
+The LIST index is sharded per bucket (`lamina-listing`): the owner serves listings from its
+local `FilesystemListingIndex`; writers register object changes (Begin before disk work,
+End after) so listings probe changes in progress; volume-wide invalidations use
+DistributedPubSub. `ClusterNodeHost` starts the node only for the Cluster driver; a downed
+node stops the application; `/health/ready` waits for Up membership plus one grace period after
+touching one entity of every lock shard (`TouchLock`, repeated every lease so rebalanced shards
+restart before traffic, instead of each shard's first lock waiting for its own grace period).
 
 ```json
 {
@@ -619,8 +644,8 @@ is independently opt-in. Example settings with both enabled:
   Disabling background persistence restores legacy synchronous refresh behavior.
 - Custom providers may opt into `IBatchObjectDataInfoStorage` and
   `IConditionalObjectIntegrityStorage`; providers without these capabilities retain
-  fallback behavior. Custom coordination drivers implement `IStorageCoordinationDriver` and receive
-  cancellation for file and publication leases. No database migration or new
+  fallback behavior. Custom coordination drivers implement `IStorageCoordinationDriver.AcquireAsync`
+  and receive cancellation for every lease. No database migration or new
   dependency is needed.
 - Metrics use meters `Lamina.Storage.Listing`, `Lamina.Storage.Cleanup`, `Lamina.Integrity`,
   `Lamina.Integrity.Hashing` and `Lamina.Integrity.Persistence`: index hits/builds/fallbacks/estimated bytes,
@@ -810,6 +835,9 @@ mkdir -p /tmp/laminas/data/test-bucket/new-folder
   mirrored ahead of time, including their layers. See the [chart guide](chart/README.md#versioned-imagestreams-on-openshift).
 - **Storage options**: In-memory or filesystem with PVs
 - **Redis integration**: Optional distributed locking
+- **Cluster coordination**: `config.StorageCoordinator.Driver: Cluster` sets discovery env, ports,
+  `/health/ready` readiness and a pods Role; Kubernetes background leadership adds a leases Role
+  (`rbac.create`, test `tests/chart/cluster-coordinator.sh`)
 - **Security**: Automatic secret management
 - **Auto-scaling**: HPA support
 
@@ -820,6 +848,15 @@ Three background services handle maintenance:
 - **Multipart Upload Cleanup**: Removes stale uploads
 - **Metadata Cleanup**: Removes orphaned metadata
 - **Temp File Cleanup**: Removes interrupted upload temp files
+
+They and lifecycle expiration run each cycle through `IBackgroundLeadership.RunIfLeaderAsync`:
+one replica per task. `BackgroundLeadership:Driver` = `Auto` (default: `Cluster` with the
+Cluster driver, `Storage` for filesystem data, `None` for in-memory data), `Cluster`,
+`Storage` (lease files in `<DataDirectory>/.lamina-coordination`, never listed as a bucket;
+expiry by storage-server mtimes; holder TTL recorded in the file), `Kubernetes` (one Lease per
+task, KubernetesClient 17: newer majors break Akka.Discovery.KubernetesApi's pod listing at run
+time, guarded by `KubernetesClientCompatibilityTests`) or `None`.
+`BackgroundLeadership:LeaseSeconds` defaults to 60; losing leadership cancels the cycle.
 
 Metadata enumeration excludes internal storage roots (including the configured
 inline metadata directory). Concurrently removed directories/files are skipped;

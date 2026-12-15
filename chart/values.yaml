@@ -211,6 +211,22 @@ volumeMounts: []
 # Extra volumes
 volumes: []
 
+# Replica coordination without Redis: with config.StorageCoordinator.Driver set to Cluster the
+# replicas form an in-memory Akka.NET cluster, found through the Kubernetes API (pods of this
+# release). Locks and the LIST name index live only in the replicas' memory; nothing is persisted.
+# Readiness switches to /health/ready, which waits until a replica has joined the cluster.
+cluster:
+  remotingPort: 4053
+  managementPort: 8558
+  # Contact points that must be discovered before a new cluster forms; empty means
+  # min(replicas, 2), so a single replica can start on its own.
+  requiredContactPoints: ""
+
+# Role and RoleBinding for the service account: listing pods (Cluster driver) and managing Leases
+# (config.BackgroundLeadership.Driver: Kubernetes). Created only when one of them is used.
+rbac:
+  create: true
+
 # Redis subchart configuration
 # When enabled, provides Redis for storage coordination (locks and optional shared LIST index)
 redis:

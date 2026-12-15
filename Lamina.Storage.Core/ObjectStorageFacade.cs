@@ -206,22 +206,95 @@ public class ObjectStorageFacade : IObjectStorageFacade
         return await _dataStorage.WriteDataToPipeAsync(bucketName, key, writer, byteRangeStart, byteRangeEnd, cancellationToken);
     }
 
+    public async Task<bool> DeleteObjectIfAsync(string bucketName, string key, Func<S3ObjectInfo, bool> condition,
+        CancellationToken cancellationToken = default)
+    {
+        await using var publication = await _coordinator.AcquireObjectPublicationAsync(bucketName, key, cancellationToken);
+        var data = await _dataStorage.GetDataInfoAsync(bucketName, key, cancellationToken);
+        if (data == null) return false;
+        var snapshot = await _metadataStorage.GetMetadataAsync(bucketName, key, cancellationToken);
+        // No integrity resolution here: it may hash or wait for the integrity queue, whose
+        // workers need this exclusive lease.
+        if (!condition(DescribeCurrentVersion(key, snapshot, data.Value))) return false;
+        return await DeleteUnderPublicationAsync(bucketName, key, cancellationToken);
+    }
+
     public async Task<bool> DeleteObjectAsync(string bucketName, string key, CancellationToken cancellationToken = default)
     {
         await using var publication = await _coordinator.AcquireObjectPublicationAsync(bucketName, key, cancellationToken);
+        return await DeleteUnderPublicationAsync(bucketName, key, cancellationToken);
+    }
+
+    private async Task<bool> DeleteUnderPublicationAsync(string bucketName, string key, CancellationToken cancellationToken)
+    {
         var dataDeleted = await _dataStorage.DeleteDataAsync(bucketName, key, cancellationToken);
         var metadataDeleted = await _metadataStorage.DeleteMetadataAsync(bucketName, key, cancellationToken);
 
         return dataDeleted || metadataDeleted; // Return true if at least one was deleted
     }
 
+    /// <summary>
+    /// The current version's user-visible fields without resolving integrity: persisted metadata when it
+    /// still describes the data (same freshness rule as reads), otherwise only what the data shows.
+    /// </summary>
+    private S3ObjectInfo DescribeCurrentVersion(string key, ObjectMetadataSnapshot? snapshot, (long size, DateTime lastModified) data)
+    {
+        if (snapshot is { DataLastModified: { } recorded } && snapshot.Metadata.Size == data.size && data.lastModified <= recorded)
+            return ObjectMetadataSnapshot.CloneMetadata(snapshot.Metadata);
+        return new S3ObjectInfo
+        {
+            Key = key,
+            Size = data.size,
+            LastModified = data.lastModified,
+            ContentType = GetContentTypeFromKey(key)
+        };
+    }
+
+    public async Task<ObjectReadHandle?> OpenObjectAsync(string bucketName, string key, CancellationToken cancellationToken = default)
+    {
+        Stream? content = null;
+        try
+        {
+            (long size, DateTime lastModified)? data;
+            ObjectMetadataSnapshot? snapshot;
+            // The open stream keeps reading this version after a later publication replaces it.
+            await using (await AcquireReadLeaseAsync(bucketName, key, cancellationToken))
+            {
+                content = await _dataStorage.OpenReadAsync(bucketName, key, cancellationToken);
+                if (content == null) return null;
+                data = await _dataStorage.GetDataInfoAsync(bucketName, key, cancellationToken);
+                if (data == null) { await content.DisposeAsync(); return null; }
+                snapshot = await _metadataStorage.GetMetadataAsync(bucketName, key, cancellationToken);
+            }
+            var info = await ResolveMetadataAsync(bucketName, key, snapshot, data.Value, cancellationToken);
+            if (info == null) { await content.DisposeAsync(); return null; }
+            return new ObjectReadHandle(info, content);
+        }
+        catch
+        {
+            if (content != null) await content.DisposeAsync();
+            throw;
+        }
+    }
+
     public async Task<S3ObjectInfo?> GetObjectInfoAsync(string bucketName, string key, CancellationToken cancellationToken = default)
     {
-        var data = await _dataStorage.GetDataInfoAsync(bucketName, key, cancellationToken);
-        if (data == null) return null;
-        var snapshot = await _metadataStorage.GetMetadataAsync(bucketName, key, cancellationToken);
+        (long size, DateTime lastModified)? data;
+        ObjectMetadataSnapshot? snapshot;
+        await using (await AcquireReadLeaseAsync(bucketName, key, cancellationToken))
+        {
+            data = await _dataStorage.GetDataInfoAsync(bucketName, key, cancellationToken);
+            if (data == null) return null;
+            snapshot = await _metadataStorage.GetMetadataAsync(bucketName, key, cancellationToken);
+        }
+        // Resolution may hash the data or wait for the integrity queue, whose workers need an
+        // exclusive publication lease: never hold the shared lease meanwhile.
         return await ResolveMetadataAsync(bucketName, key, snapshot, data.Value, cancellationToken);
     }
+
+    /// <summary>Data and metadata read together see one publication, never two halves of different ones.</summary>
+    private ValueTask<IAsyncDisposable> AcquireReadLeaseAsync(string bucketName, string key, CancellationToken cancellationToken) =>
+        _coordinator.AcquireAsync(CoordinationLock.ForObjectPublication(bucketName, key), LockMode.Shared, cancellationToken);
 
     private async Task<S3ObjectInfo?> ResolveMetadataAsync(string bucketName, string key, ObjectMetadataSnapshot? snapshot,
         (long size, DateTime lastModified) data, CancellationToken cancellationToken)

@@ -148,6 +148,8 @@ public class FilesystemBucketDataStorage : IBucketDataStorage
                 .Where(name => !string.IsNullOrEmpty(name))
                 // Filter out metadata directory in inline mode
                 .Where(name => _metadataMode != MetadataStorageMode.Inline || name != _inlineMetadataDirectoryName)
+                // Background task leases live beside the buckets
+                .Where(name => name != Coordination.StorageBackgroundLeadership.DirectoryName)
                 .Select(name => name!)
                 .OrderBy(name => name)
                 .ToList();

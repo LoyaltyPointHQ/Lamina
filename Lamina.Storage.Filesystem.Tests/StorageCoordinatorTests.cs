@@ -171,9 +171,7 @@ public sealed class StorageCoordinatorTests
 
     private sealed class RecordingDriver : IStorageCoordinationDriver
     {
-        public ValueTask<IAsyncDisposable> AcquireFileAsync(string path, FileLockOperation operation, CancellationToken ct) =>
-            throw new InvalidOperationException("Listing should not acquire a file lock.");
-        public ValueTask<IAsyncDisposable> AcquireObjectPublicationAsync(string bucket, string key, CancellationToken ct) =>
-            throw new InvalidOperationException("Listing should not acquire a publication lock.");
+        public ValueTask<IAsyncDisposable> AcquireAsync(CoordinationLock target, LockMode mode, CancellationToken ct) =>
+            throw new InvalidOperationException("Listing should not acquire a lock.");
     }
 }

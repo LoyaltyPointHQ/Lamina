@@ -8,19 +8,11 @@ public interface IStorageCoordinationDriver
     /// <summary>An instance owned by the driver or its container; null disables listing acceleration.</summary>
     IFilesystemListingStrategy? ListingStrategy => null;
 
-    /// <summary>Acquires a shared lease for reads and an exclusive lease for writes, updates and deletes.</summary>
-    ValueTask<IAsyncDisposable> AcquireFileAsync(string filePath, FileLockOperation operation, CancellationToken cancellationToken);
-
-    /// <summary>Acquires an exclusive lease for a case-sensitive logical object, independent of mount paths.</summary>
-    ValueTask<IAsyncDisposable> AcquireObjectPublicationAsync(string bucketName, string key, CancellationToken cancellationToken);
-}
-
-public enum FileLockOperation
-{
-    Read,
-    Write,
-    Update,
-    Delete
+    /// <summary>
+    /// Acquires a lease on a named lock: shared leases coexist, an exclusive lease excludes every other one.
+    /// Throws <c>LockAcquisitionException</c> when the lease is not obtained within the driver's acquisition timeout.
+    /// </summary>
+    ValueTask<IAsyncDisposable> AcquireAsync(CoordinationLock target, LockMode mode, CancellationToken cancellationToken);
 }
 
 public delegate (ListingCandidates Page, bool HasSymlinks) FilesystemListingScan(ListingQuery query,

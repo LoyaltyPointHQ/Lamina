@@ -36,6 +36,9 @@ uv run --project tests/e2e --locked pytest tests/e2e --storage-matrix all
 # Without a container engine: the in-process coordinator instead of Redis.
 uv run --project tests/e2e --locked pytest tests/e2e --storage-matrix local --coordinator InMemory
 
+# The Cluster coordinator: each Lamina forms a single-node Akka.NET cluster (no container).
+uv run --project tests/e2e --locked pytest tests/e2e --storage-matrix local --coordinator Cluster
+
 # Individual/repeated combinations.
 uv run --project tests/e2e --locked pytest tests/e2e --storage fs-inline --storage fs-xattr
 

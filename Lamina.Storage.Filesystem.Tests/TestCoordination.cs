@@ -25,10 +25,8 @@ internal static class TestCoordination
     {
         private readonly InMemoryStorageCoordinationDriver _inner = new();
         public IFilesystemListingStrategy ListingStrategy { get; } = new SharedListingStrategy(index);
-        public ValueTask<IAsyncDisposable> AcquireFileAsync(string path, FileLockOperation operation, CancellationToken ct) =>
-            _inner.AcquireFileAsync(path, operation, ct);
-        public ValueTask<IAsyncDisposable> AcquireObjectPublicationAsync(string bucket, string key, CancellationToken ct) =>
-            _inner.AcquireObjectPublicationAsync(bucket, key, ct);
+        public ValueTask<IAsyncDisposable> AcquireAsync(CoordinationLock target, LockMode mode, CancellationToken ct) =>
+            _inner.AcquireAsync(target, mode, ct);
     }
 }
 
@@ -39,6 +37,8 @@ internal abstract class TestCoordinator(FilesystemScanCoordinator? scans = null)
     public virtual ValueTask<IDisposable> AcquireScanAsync(CancellationToken ct = default, bool background = false) => Inner.AcquireScanAsync(ct, background);
     public ValueTask<IAsyncDisposable> AcquireObjectPublicationAsync(string bucket, string key, CancellationToken ct = default) =>
         Inner.AcquireObjectPublicationAsync(bucket, key, ct);
+    public virtual ValueTask<IAsyncDisposable> AcquireAsync(CoordinationLock target, LockMode mode, CancellationToken ct = default) =>
+        Inner.AcquireAsync(target, mode, ct);
     public ValueTask<IFilesystemMutationScope> BeginMutationAsync(FilesystemMutation mutation, CancellationToken ct = default,
         FilesystemMutationIntent intent = FilesystemMutationIntent.Ordinary) => Inner.BeginMutationAsync(mutation, ct, intent);
     public Task<Dictionary<string, T>> ReadBatchAsync<T>(IEnumerable<string> keys, Func<string, CancellationToken, Task<T>> read,

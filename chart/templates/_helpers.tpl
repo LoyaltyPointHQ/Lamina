@@ -217,3 +217,24 @@ bypass the existing-Secret wiring.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Whether the replicas coordinate through their own cluster (StorageCoordinator:Driver = Cluster).
+*/}}
+{{- define "lamina.clusterEnabled" -}}
+{{- if eq (lower (toString (dig "StorageCoordinator" "Driver" "" .Values.config))) "cluster" }}true{{- end }}
+{{- end }}
+
+{{/*
+Whether background task leadership uses Kubernetes Leases.
+*/}}
+{{- define "lamina.kubernetesLeadership" -}}
+{{- if eq (lower (toString (dig "BackgroundLeadership" "Driver" "" .Values.config))) "kubernetes" }}true{{- end }}
+{{- end }}
+
+{{/*
+Label selector of this release's pods, used for cluster discovery.
+*/}}
+{{- define "lamina.podSelector" -}}
+app.kubernetes.io/name={{ include "lamina.name" . }},app.kubernetes.io/instance={{ .Release.Name }}
+{{- end }}

@@ -11,6 +11,7 @@
 
     <ItemGroup>
       <ProjectReference Include="..\Lamina.WebApi\Lamina.WebApi.csproj" />
+      <ProjectReference Include="..\Lamina.Coordination.Cluster\Lamina.Coordination.Cluster.csproj" />
     </ItemGroup>
 
     <ItemGroup>

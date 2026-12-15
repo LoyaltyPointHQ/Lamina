@@ -250,6 +250,8 @@ public class FilesystemBucketMetadataStorage : IBucketMetadataStorage
 
     public async Task<Bucket?> UpdateBucketTagsAsync(string bucketName, Dictionary<string, string> tags, CancellationToken cancellationToken = default)
     {
+        // Tags and lifecycle share one file: serialize the read-modify-write across replicas.
+        await using var configuration = await AcquireConfigurationAsync(bucketName, cancellationToken);
         // Invalidate cache before updating
         InvalidateCache(bucketName);
 
@@ -359,6 +361,9 @@ public class FilesystemBucketMetadataStorage : IBucketMetadataStorage
         await Task.CompletedTask;
     }
 
+    private ValueTask<IAsyncDisposable> AcquireConfigurationAsync(string bucketName, CancellationToken cancellationToken) =>
+        _coordinator.AcquireAsync(CoordinationLock.ForBucketConfiguration(bucketName), LockMode.Exclusive, cancellationToken);
+
     private void InvalidateCache(string bucketName)
     {
         if (_cache == null)
@@ -377,6 +382,7 @@ public class FilesystemBucketMetadataStorage : IBucketMetadataStorage
 
     public async Task<bool> UpdateBucketLifecycleAsync(string bucketName, LifecycleConfiguration? lifecycle, CancellationToken cancellationToken = default)
     {
+        await using var configuration = await AcquireConfigurationAsync(bucketName, cancellationToken);
         InvalidateCache(bucketName);
 
         var bucket = await GetBucketMetadataAsync(bucketName, cancellationToken);

@@ -5,6 +5,7 @@ namespace Lamina.WebApi.Services;
 
 public class MetadataCleanupService : BackgroundService
 {
+    private readonly IBackgroundLeadership? _leadership;
     private readonly IServiceScopeFactory _serviceScopeFactory;
     private readonly ILogger<MetadataCleanupService> _logger;
     private readonly TimeSpan _cleanupInterval;
@@ -15,8 +16,10 @@ public class MetadataCleanupService : BackgroundService
         IServiceScopeFactory serviceScopeFactory,
         ILogger<MetadataCleanupService> logger,
         IConfiguration configuration,
-        IStorageCoordinator coordinator)
+        IStorageCoordinator coordinator,
+        IBackgroundLeadership? leadership = null)
     {
+        _leadership = leadership;
         _serviceScopeFactory = serviceScopeFactory;
         _logger = logger;
         _coordinator = coordinator;
@@ -40,7 +43,7 @@ public class MetadataCleanupService : BackgroundService
                 if (stoppingToken.IsCancellationRequested)
                     break;
 
-                await CleanupStaleMetadataAsync(stoppingToken);
+                await _leadership.RunIfLeaderAsync("metadata-cleanup", CleanupStaleMetadataAsync, _logger, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

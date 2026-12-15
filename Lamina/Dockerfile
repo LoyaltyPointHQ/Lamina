@@ -16,6 +16,7 @@ COPY ["Lamina.Storage.Core/Lamina.Storage.Core.csproj", "Lamina.Storage.Core/"]
 COPY ["Lamina.Storage.Filesystem/Lamina.Storage.Filesystem.csproj", "Lamina.Storage.Filesystem/"]
 COPY ["Lamina.Storage.InMemory/Lamina.Storage.InMemory.csproj", "Lamina.Storage.InMemory/"]
 COPY ["Lamina.Storage.Sql/Lamina.Storage.Sql.csproj", "Lamina.Storage.Sql/"]
+COPY ["Lamina.Coordination.Cluster/Lamina.Coordination.Cluster.csproj", "Lamina.Coordination.Cluster/"]
 
 # Restore dependencies
 RUN dotnet restore "Lamina/Lamina.csproj"
