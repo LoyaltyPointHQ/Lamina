@@ -1,5 +1,6 @@
 using Lamina.Core.Models;
 using Lamina.Coordination.Cluster.Listing;
+using Lamina.Storage.Core;
 using Lamina.Storage.Core.Coordination;
 using Lamina.Storage.Core.Listing;
 using Lamina.Storage.Filesystem;
@@ -125,6 +126,17 @@ public sealed class ClusterListingTests
         Assert.Contains(new ListingEntry("visible/", true), env.Truth("bucket", query));
     }
 
+    [Fact]
+    public async Task ListingWithoutAnOwnerIsRejectedInsteadOfScanned()
+    {
+        await using var cluster = await TestCluster.StartAsync(1); // No listing region on this node.
+        var strategy = new ClusterListingStrategy(cluster.Nodes[0]);
+        await Assert.ThrowsAsync<StorageOverloadedException>(() => strategy.ListAsync("bucket", "/nonexistent",
+            new ListingQuery(BucketType.GeneralPurpose),
+            (_, _, _, _) => throw new InvalidOperationException("A LIST must not be scanned without the index."),
+            _ => true, CancellationToken.None));
+    }
+
     private sealed class ListingCluster : IAsyncDisposable
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), $"lamina-cluster-list-{Guid.NewGuid():N}");
@@ -149,7 +161,7 @@ public sealed class ClusterListingTests
                 if (env.Nodes.Count > 0) settings.SeedNodes = [env.Nodes[0].SelfAddress.ToString()];
                 var node = await ClusterNode.StartAsync(settings, engine);
                 env.Nodes.Add(node);
-                var driver = new ClusterStorageCoordinationDriver(node, listingStrategy: new ClusterListingStrategy(node, scans));
+                var driver = new ClusterStorageCoordinationDriver(node, listingStrategy: new ClusterListingStrategy(node));
                 var coordinator = new StorageCoordinator(() => driver, scans, listingEnabled: true);
                 storage = new FilesystemObjectDataStorage(filesystem, network, new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance),
                     NullLogger<FilesystemObjectDataStorage>.Instance, coordinator);

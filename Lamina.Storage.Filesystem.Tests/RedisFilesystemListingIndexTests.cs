@@ -21,7 +21,7 @@ public sealed class RedisFilesystemListingIndexTests
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(15);
 
     [Fact]
-    public async Task UnavailableRedis_FallsBackForListAndRejectsVisibleMutation()
+    public async Task UnavailableRedis_RejectsListAndVisibleMutation()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -43,7 +43,8 @@ public sealed class RedisFilesystemListingIndexTests
             NullLogger<RedisFilesystemListingIndex>.Instance);
 
         var query = new ListingQuery(BucketType.GeneralPurpose);
-        Assert.Equal("disk-only", Assert.Single((await FallbackOnly(index, Bucket, query, ["disk-only"])).Entries).Name);
+        // A LIST is never served without the index: it is rejected rather than scanned.
+        await Assert.ThrowsAsync<StorageOverloadedException>(() => GetWithoutScan(index, Bucket, query, query));
         await Assert.ThrowsAsync<StorageOverloadedException>(() => index.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None).AsTask());
     }
 
@@ -363,6 +364,22 @@ public sealed class RedisFilesystemListingIndexTests
     }
 
     [RedisFact]
+    public async Task PrefixOrCursorWithNul_IsAnsweredWithoutScanning()
+    {
+        await using var redis = await Replicas.ConnectAsync();
+        // No filesystem name contains NUL: such a prefix matches nothing.
+        var page = await GetWithoutScan(redis.A, Bucket, new ListingQuery(BucketType.GeneralPurpose, "a\0"),
+            new ListingQuery(BucketType.GeneralPurpose));
+        Assert.Empty(page.Entries);
+
+        // A cursor containing NUL continues after its part before the NUL.
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        await Get(redis.A, Bucket, query, query, ["a", "a-b", "b"]);
+        var after = new ListingQuery(BucketType.GeneralPurpose, after: new ListingPosition(ListingOrder.Lexicographical, "a\0x"));
+        Assert.Equal(new[] { "a-b", "b" }, (await GetWithoutScan(redis.A, Bucket, after, query)).Entries.Select(x => x.Name));
+    }
+
+    [RedisFact]
     public async Task CommitPreparedData_WithoutPriorListCreatesEpochAndPublishesFile()
     {
         await using var redis = await Replicas.ConnectAsync();
@@ -388,7 +405,7 @@ public sealed class RedisFilesystemListingIndexTests
     }
 
     [RedisFact]
-    public async Task NestedListUnderSymlinkedBucket_IsNotPublishedForAnotherReplica()
+    public async Task NestedListUnderSymlinkedBucket_IsNotPublishedAndRejectedWhileMarkedUncacheable()
     {
         if (OperatingSystem.IsWindows()) return; // Windows test runs may lack symlink permission.
         await using var redis = await Replicas.ConnectAsync();
@@ -406,6 +423,9 @@ public sealed class RedisFilesystemListingIndexTests
             Assert.Equal("fallback_symlink", first.Statistics.IndexOutcome);
 
             File.Move(oldPath, Path.Combine(nested, "new"));
+            // While the scope is marked uncacheable it is rejected, never scanned without building.
+            await Assert.ThrowsAsync<StorageOverloadedException>(() => CreateStorage(root, redis.B).ListDataCandidatesAsync(Bucket, query));
+            await Task.Delay(TimeSpan.FromSeconds(5.5));
             var second = await CreateStorage(root, redis.B).ListDataCandidatesAsync(Bucket, query);
             Assert.Equal("nested/new", Assert.Single(second.Entries).Name);
             Assert.Equal("fallback_symlink", second.Statistics.IndexOutcome);
@@ -457,9 +477,11 @@ public sealed class RedisFilesystemListingIndexTests
             return Scan(query, names, observe);
         }
 
-        var other = await redis.A.GetAsync("other", query, query, MeasuredScan, MeasuredScan, CancellationToken.None);
-        Assert.Equal(names[0], Assert.Single(other.Entries).Name);
-        Assert.True(scans > 0);
+        // The scope that did not fit is marked uncacheable for every replica: it is rejected,
+        // never scanned without building, and the existing index is kept.
+        await Assert.ThrowsAsync<StorageOverloadedException>(() =>
+            redis.A.GetAsync("other", query, query, MeasuredScan, MeasuredScan, CancellationToken.None));
+        Assert.Equal(0, scans);
         await GetWithoutScan(redis.A, Bucket, query, query);
     }
 

@@ -57,16 +57,21 @@ public sealed class StorageCoordinator(
         cancellationToken.ThrowIfCancellationRequested();
         if (query.CandidateLimit == 0) return new ListingCandidates([], new ListingStatistics { IndexOutcome = "fallback_disabled" });
         // See IFilesystemListingStrategy: every LIST goes through the name index. The scan below
-        // runs only when the operator disabled the index (or for the internal metadata root,
-        // which is not object data); it must never become a fallback for an index failure.
+        // runs only when the operator disabled the index; it must never become a fallback for an
+        // index failure.
         var listing = Listing;
-        var bypassIndex = targetsInternalRoot && listing?.RequiresMutationFence == true;
-        if (listing != null && !bypassIndex)
+        if (listing != null)
+        {
+            // The shared index never caches the internal metadata root (not object data, renamed
+            // by multipart and bucket metadata outside mutation fences): it is not listable.
+            if (targetsInternalRoot && listing.RequiresMutationFence)
+                throw new InvalidOperationException("The internal metadata directory cannot be listed.");
             return await listing.ListAsync(bucket, bucketPath, query, scan, exists, cancellationToken);
+        }
 
         using var admission = await AcquireScanAsync(cancellationToken);
         var page = scan(query, null, null, cancellationToken).Page;
-        page.Statistics.IndexOutcome = bypassIndex ? ListingIndexRemovalReason.HiddenKey.FallbackPath : "fallback_disabled";
+        page.Statistics.IndexOutcome = "fallback_disabled";
         return page;
     }
 

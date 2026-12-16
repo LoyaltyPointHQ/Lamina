@@ -14,7 +14,7 @@ namespace Lamina.Coordination.Cluster.Listing;
 /// are registered with the owner before their filesystem work, so a listing anywhere reflects every
 /// completed write (read-after-write), also when its writer failed before completing the change.
 /// </summary>
-public sealed class ClusterListingStrategy(ClusterNode node, FilesystemScanCoordinator scans, ILogger? logger = null)
+public sealed class ClusterListingStrategy(ClusterNode node, ILogger? logger = null)
     : IFilesystemListingStrategy
 {
     private static readonly TimeSpan ChangeTimeout = TimeSpan.FromSeconds(10);
@@ -39,21 +39,19 @@ public sealed class ClusterListingStrategy(ClusterNode node, FilesystemScanCoord
                     case ListingFailed { Overloaded: true }:
                         throw new StorageOverloadedException("The bucket's listing owner is overloaded.");
                     case ListingFailed failed:
-                        _logger.LogWarning("The bucket's listing owner failed ({Reason}); scanning locally", failed.Reason);
+                        _logger.LogWarning("The bucket's listing owner failed ({Reason}); rejecting the listing", failed.Reason);
                         break;
                 }
             }
             catch (AskTimeoutException)
             {
-                _logger.LogWarning("The bucket's listing owner did not answer; scanning locally");
+                _logger.LogWarning("The bucket's listing owner did not answer; rejecting the listing");
             }
         }
-        // TODO(list-invariant): scanning locally when the owner cannot answer violates the invariant
-        // documented on IFilesystemListingStrategy; it should reject (SlowDown) instead.
-        using var admission = await scans.AcquireAsync(cancellationToken);
-        var fallback = scan(query, null, null, cancellationToken).Page;
-        fallback.Statistics.IndexOutcome = "fallback_cluster_unavailable";
-        return fallback;
+        // Without the bucket's owner there is no index to serve the LIST: reject it, never scan
+        // locally without building (see IFilesystemListingStrategy).
+        ListingMetrics.RecordRejection("cluster_unavailable");
+        throw new StorageOverloadedException("The bucket's listing owner is unavailable.");
     }
 
     public async ValueTask<IFilesystemMutationScope> BeginMutationAsync(FilesystemMutation mutation, CancellationToken cancellationToken)

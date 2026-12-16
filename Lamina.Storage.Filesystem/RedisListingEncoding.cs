@@ -50,9 +50,12 @@ internal static class RedisListingEncoding
             prefix[^1]++;
             upper = Bound((byte)'(', prefix);
         }
-        if (query.After is { } after && (query.Order == ListingOrder.DirectoryHashV1 ||
-            ListingNameComparer.Compare(after.Name, query.Prefix) >= 0))
+        if (query.After is { } position && (query.Order == ListingOrder.DirectoryHashV1 ||
+            ListingNameComparer.Compare(position.Name, query.Prefix) >= 0))
         {
+            // No filesystem name contains NUL: the names after "x\0..." are those after "x".
+            var nul = position.Name.IndexOf('\0');
+            var after = nul < 0 ? position : new ListingPosition(position.Order, position.Name[..nul]);
             if (RollUpDelimiter(query) is { } delimiter && after.Name.StartsWith(query.Prefix, StringComparison.Ordinal)
                 && after.Name.AsSpan(query.Prefix.Length).IndexOf(delimiter, StringComparison.Ordinal) >= 0)
             {

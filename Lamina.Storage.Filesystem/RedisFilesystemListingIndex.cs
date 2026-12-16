@@ -174,7 +174,10 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (query.CandidateLimit == 0) return WithOutcome(new ListingCandidates([], new()), "fallback_disabled");
-        if (!_settings.Enabled) return await ScanAsync(scan, "disabled", cancellationToken);
+        // The operator disabled the index: the only sanctioned scan without building.
+        if (!_settings.Enabled) return await ScanIndexDisabledAsync(scan, cancellationToken);
+        // No filesystem name contains NUL: such a prefix matches nothing.
+        if (query.Prefix.Contains('\0')) return WithOutcome(new ListingCandidates([], new()), "not_used");
 
         (RedisValue Lower, RedisValue Upper) bounds;
         (RedisValue Delimiter, int PrefixBytes) rollUp;
@@ -183,7 +186,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
             bounds = RedisListingEncoding.Bounds(query);
             rollUp = RedisListingEncoding.RollUp(query);
         }
-        catch (EncoderFallbackException) { return await ScanAsync(scan, "redis_unsupported_name", cancellationToken); }
+        catch (EncoderFallbackException) { throw Reject("redis_unsupported_name"); }
 
         if (probe != null) ScheduleRepair(bucket, probe);
         var id = NewId();
@@ -257,7 +260,9 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
                 }
                 finally { admission?.Dispose(); }
 
-                if (fallback != null) return await ScanAsync(scan, fallback, cancellationToken);
+                // The index cannot serve this request now (uncacheable scope, Redis failure):
+                // reject it, never scan without building (see IFilesystemListingStrategy).
+                if (fallback != null) throw Reject(fallback);
                 if (!waiting)
                 {
                     if (!_waitingBuilds.Wait(0))
@@ -384,23 +389,20 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
                 _logger.LogDebug(ex, "Could not validate the shared LIST build lease; using the filesystem scanner");
                 invalid = "redis_unavailable";
             }
+            // Before scanning, a build that can no longer publish (or has no workspace) is
+            // rejected: a scan that cannot build is never run to serve a LIST.
             if (invalid != null)
             {
                 stopRenewal.Cancel();
                 await ReleaseBuildAsync(keys, id);
-                ListingCandidates fallback;
-                try { fallback = scan(null, null, cancellationToken).Page; }
-                finally { admission.Dispose(); }
-                return Fallback(fallback, invalid);
+                admission.Dispose();
+                throw Reject(invalid);
             }
-            // The caller already owns local scan admission, including on fallback.
             if (!ReserveWorkspace(512, ref reserved))
             {
-                ListingCandidates fallback;
-                try { fallback = scan(null, null, cancellationToken).Page; }
-                finally { admission.Dispose(); }
+                admission.Dispose();
                 await MarkUncacheableAsync(keys, owner, "budget_exhausted");
-                return Fallback(fallback, "budget_exhausted");
+                throw Reject("budget_exhausted");
             }
             ListingMetrics.RecordIndexBuild();
             var started = Stopwatch.GetTimestamp();
@@ -633,14 +635,21 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         }
     }
 
-    // TODO(list-invariant): serving a LIST with a scan that does not build violates the invariant
-    // documented on IFilesystemListingStrategy. Remaining callers: index disabled, unsupported
-    // names, uncacheable markers and Redis failures; replace them with rejections.
-    private async Task<ListingCandidates> ScanAsync(IndexedFilesystemScan scan, string reason, CancellationToken cancellationToken)
+    /// <summary>
+    /// Scans without building only because the operator disabled the index. Never use it to serve
+    /// a LIST the index failed to serve: reject instead (see IFilesystemListingStrategy).
+    /// </summary>
+    private async Task<ListingCandidates> ScanIndexDisabledAsync(IndexedFilesystemScan scan, CancellationToken cancellationToken)
     {
         using var admission = await _scans.AcquireAsync(cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        return Fallback(scan(null, null, cancellationToken).Page, reason);
+        return WithOutcome(scan(null, null, cancellationToken).Page, "fallback_disabled");
+    }
+
+    private static StorageOverloadedException Reject(string reason)
+    {
+        ListingMetrics.RecordRejection(reason);
+        return new StorageOverloadedException($"The shared LIST index cannot serve this request now ({reason}).");
     }
 
     /// <summary>

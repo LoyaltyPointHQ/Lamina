@@ -535,8 +535,9 @@ build it joins, or a build of its own queued for scan admission. Serving a LIST 
 that does not build an index ("fallback scanning") is forbidden: it repeats a full enumeration
 of the scope for every page and concurrent client and is the shortest way to overload the
 storage and the server. When the index cannot serve a request, reject it
-(`StorageOverloadedException` → `503 SlowDown`). Never add a new scan-without-index path; the
-remaining ones are marked `TODO(list-invariant)` in code. The only sanctioned exception is
+(`StorageOverloadedException` → `503 SlowDown`; Redis unavailable, uncacheable Redis scopes,
+an unavailable Cluster listing owner and unbuildable local scopes are all rejected). Never
+add a scan-without-index path. The only sanctioned exception is
 `StorageCoordinator:ListingIndex:Enabled=false`, an explicit operator choice.
 
 The filesystem listing index is enabled by default; background integrity persistence

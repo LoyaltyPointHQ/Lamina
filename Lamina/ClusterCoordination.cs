@@ -100,8 +100,7 @@ public static class ClusterCoordinationRegistration
             var node = provider.GetRequiredService<ClusterNodeHost>().Node;
             return new ClusterStorageCoordinationDriver(node, provider.GetRequiredService<ILogger<ClusterStorageCoordinationDriver>>(),
                 listingStrategy: listingEnabled
-                    ? new ClusterListingStrategy(node, provider.GetRequiredService<FilesystemScanCoordinator>(),
-                        provider.GetRequiredService<ILogger<ClusterListingStrategy>>())
+                    ? new ClusterListingStrategy(node, provider.GetRequiredService<ILogger<ClusterListingStrategy>>())
                     : null);
         },
             validate: provider => provider.GetRequiredService<IOptions<ClusterCoordinationSettings>>().Value.Validate());

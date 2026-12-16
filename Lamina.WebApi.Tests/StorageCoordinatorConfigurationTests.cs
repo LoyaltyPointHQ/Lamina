@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using Lamina.Storage.Core;
 using Lamina.Core.Models;
 using Lamina.Storage.Core.Abstract;
 using Lamina.Storage.Core.Coordination;
@@ -228,6 +229,14 @@ public class StorageCoordinatorConfigurationTests
             Directory.CreateDirectory(bucket);
             await File.WriteAllTextAsync(Path.Combine(bucket, "recent"), "payload");
             var data = factory.Services.GetRequiredService<IObjectDataStorage>();
+            if (indexEnabled)
+            {
+                // Redis is unreachable: the shared index cannot serve the LIST, which is rejected
+                // rather than scanned without building.
+                await Assert.ThrowsAsync<StorageOverloadedException>(() =>
+                    data.ListDataCandidatesAsync("reports", new ListingQuery(BucketType.GeneralPurpose)));
+                return;
+            }
             var page = await data.ListDataCandidatesAsync("reports", new ListingQuery(BucketType.GeneralPurpose));
             Assert.Equal(new ListingEntry("recent", false), Assert.Single(page.Entries));
         }

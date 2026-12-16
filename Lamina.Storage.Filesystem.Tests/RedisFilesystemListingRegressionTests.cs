@@ -318,14 +318,14 @@ public sealed class RedisFilesystemListingRegressionTests
     }
 
     [RedisFact]
-    public Task SymlinkScopeLetsWaitingPagesUseBoundedFallbackWithoutRebuilding() =>
-        AssertUncacheableScopeLetsWaitingPagesUseBoundedFallback(hasSymlinks: true);
+    public Task SymlinkScopeRejectsWaitingPagesWithoutScanningOrRebuilding() =>
+        AssertUncacheableScopeRejectsWaitingPages(hasSymlinks: true);
 
     [RedisFact]
-    public Task OverBudgetScopeLetsWaitingPagesUseBoundedFallbackWithoutRebuilding() =>
-        AssertUncacheableScopeLetsWaitingPagesUseBoundedFallback(hasSymlinks: false);
+    public Task OverBudgetScopeRejectsWaitingPagesWithoutScanningOrRebuilding() =>
+        AssertUncacheableScopeRejectsWaitingPages(hasSymlinks: false);
 
-    private static async Task AssertUncacheableScopeLetsWaitingPagesUseBoundedFallback(bool hasSymlinks)
+    private static async Task AssertUncacheableScopeRejectsWaitingPages(bool hasSymlinks)
     {
         await using var redis = await Replicas.ConnectAsync(indexSizeLimit: hasSymlinks ? 1_000_000 : 512);
         using var testDeadline = new CancellationTokenSource(TestTimeout);
@@ -344,20 +344,9 @@ public sealed class RedisFilesystemListingRegressionTests
         {
             await entered.Task.WaitAsync(testDeadline.Token);
             var bounded = new ListingQuery(BucketType.GeneralPurpose, "dir/b", maxKeys: 1);
-            (ListingCandidates, bool) BoundedScan(ListingEntryObserver? observe, Func<bool>? abandoned, CancellationToken token)
-            {
-                Assert.True(release.Task.IsCompletedSuccessfully, "The waiter scanned before the canonical build returned.");
-                Assert.Null(observe);
-                token.ThrowIfCancellationRequested();
-                var selector = new ListingPageSelector(bounded);
-                selector.ConsiderKey("dir/a");
-                selector.ConsiderKey("dir/b");
-                selector.ConsiderKey("dir/c");
-                return (selector.Finish(), false);
-            }
             followers = [
-                redis.B.GetAsync(Bucket, bounded, Scope, BoundedScan, UnexpectedScan, testDeadline.Token),
-                redis.B.GetAsync(Bucket, bounded, Scope, BoundedScan, UnexpectedScan, testDeadline.Token)
+                redis.B.GetAsync(Bucket, bounded, Scope, UnexpectedScan, UnexpectedScan, testDeadline.Token),
+                redis.B.GetAsync(Bucket, bounded, Scope, UnexpectedScan, UnexpectedScan, testDeadline.Token)
             ];
             await redis.OtherDatabase.PingAsync().WaitAsync(testDeadline.Token);
             Assert.All(followers, follower => Assert.False(follower.IsCompleted));
@@ -365,8 +354,9 @@ public sealed class RedisFilesystemListingRegressionTests
 
             var built = await owner.WaitAsync(testDeadline.Token);
             Assert.Equal(hasSymlinks ? "fallback_symlink" : "fallback_budget_exhausted", built.Statistics.IndexOutcome);
-            var pages = await Task.WhenAll(followers).WaitAsync(testDeadline.Token);
-            Assert.All(pages, page => Assert.Equal("dir/b", Assert.Single(page.Entries).Name));
+            // The scope cannot be indexed: its waiters are rejected, never scanned without building.
+            foreach (var follower in followers)
+                await Assert.ThrowsAsync<StorageOverloadedException>(() => follower.WaitAsync(testDeadline.Token));
             Assert.Empty(await redis.KeysAsync("index:*:manifest"));
         }
         finally

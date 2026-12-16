@@ -33,6 +33,7 @@ internal static class ListingMetrics
     internal static void RecordIndexHit() => Hits.Add(1);
     internal static void RecordIndexBuild() => Builds.Add(1);
     internal static void RecordIndexFallback(string reason) => Fallbacks.Add(1, new KeyValuePair<string, object?>("reason", reason));
+    internal static void RecordRejection(string reason) => Rejections.Add(1, new KeyValuePair<string, object?>("reason", reason));
     internal static void RecordSharedWaiter(long change) => SharedWaiters.Add(change);
     internal static void RecordSharedWaitRejected() => SharedWaitRejected.Add(1);
     internal static void RecordUnconfirmedMutation(string phase) => UnconfirmedMutations.Add(1, new KeyValuePair<string, object?>("phase", phase));

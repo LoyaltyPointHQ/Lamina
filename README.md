@@ -301,7 +301,7 @@ that filter on the old reasons `invalidated`, `expired`, `unretained_build`,
 | `budget_eviction`, `budget_exhausted` | Another index needed room, or this index itself could not fit. These refer to Lamina's index budget, not the pod memory limit. |
 | `symlink`, `directory_alias` | Filesystem layout prevented safe use of the index. |
 | `unprojectable_key` | A key the filesystem resolves to another path (`.`/`..` segments, `//`) was written; the in-memory index of its bucket is rebuilt. Hidden keys and internal directories no longer invalidate: they update their visible parent. |
-| `hidden_key` | Redis only: the request lists the internal metadata root itself and bypasses the shared index. |
+| `hidden_key` | Unused since the internal metadata root is no longer listable through the shared index (such a LIST is refused). |
 | `unusual_delimiter` | Only for callers of the index API that do not canonicalize the scope. A delimiter other than `/` is served from the full-key index of its prefix directory and rolled up when a page is read. |
 | `bucket_created`, `bucket_deleted`, `explicit_bucket_reset`, `explicit_global_reset` | A bucket was created or deleted, or the caller explicitly invalidated one bucket or the entire index. |
 | `scan_admission_rejected` | A build was created but the filesystem scan queue was already full; the scan never started. |
@@ -560,8 +560,11 @@ hold filesystem scan slots; their queue is bounded per replica by
 A builder first obtains filesystem scan admission and then acquires its Redis lease.
 The two-minute lease is renewed during scanning and publication, but never beyond the
 absolute index lifetime counted from lease acquisition. If a build cannot safely be indexed,
-for example because of a symlink or budget limit, the scope is marked briefly and waiting
-requests use their own bounded filesystem scans instead of repeatedly rebuilding it. A
+for example because of a symlink or budget limit, the scope is marked briefly (5 seconds) and
+the requests that wait for it or arrive meanwhile are rejected with `503 SlowDown` instead of
+repeatedly rebuilding it; a LIST is never served by a scan that does not build. Requests are
+likewise rejected while Redis is unavailable, and in the Cluster driver while a bucket's
+listing owner does not answer. A
 request can cancel its own wait without canceling the other waiters. If the initiating
 request disconnects, cancellation of its build is scheduled after the shorter of the
 index's absolute lifetime and 30 minutes, measured from disconnection. The lease still
@@ -598,8 +601,8 @@ waits while a marker is active (in the shared wait queue, like waiting for anoth
 build) and then builds the current generation. A marker of a writer that never completes stops
 fencing after 10 minutes, so a LIST can wait that long unless the client gives up first. Scopes containing any symbolic link, including a dangling link to a file, are
 never indexed, because Lamina creating a directory elsewhere can change what the link shows.
-New visible mutations cannot start without Redis coordination; LIST fallback does not bypass
-Redis locks.
+New visible mutations cannot start without Redis coordination, and LIST is rejected while
+the shared index cannot be used.
 
 Changes made outside Lamina become visible when the index expires
 (`StorageCoordinator:ListingIndex:SlidingExpirationSeconds` / `AbsoluteExpirationSeconds`)
@@ -612,8 +615,8 @@ have stopped and all admitted filesystem operations have finished. A lost pod he
 expired Redis lock is not sufficient. In particular, automatic restart of memory-only Redis
 with active writers on a shared volume is not supported.
 
-Monitor `lamina_listing_index_fallbacks_total` (notably `redis_unavailable`),
-`lamina_listing_index_shared_waiters`,
+Monitor `lamina_listing_index_rejections_total` (notably `redis_unavailable`),
+`lamina_listing_index_fallbacks_total`, `lamina_listing_index_shared_waiters`,
 `lamina_listing_index_shared_wait_rejected_total`, and
 `lamina_listing_index_redis_mutation_unconfirmed_total` (by `phase`).
 

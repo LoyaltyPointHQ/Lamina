@@ -313,7 +313,7 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
     }
 
     [Fact]
-    public async Task DirectListingOfInternalDirectoryDoesNotCacheMultipartNames()
+    public async Task DirectListingOfInternalDirectoryIsRejectedWithoutScanning()
     {
         var index = new TestSharedIndex();
         var settings = Options.Create(new FilesystemStorageSettings { DataDirectory = _root, MetadataMode = MetadataStorageMode.Xattr });
@@ -324,11 +324,10 @@ public sealed class SharedFilesystemListingMutationTests : IDisposable
         Directory.CreateDirectory(hidden);
         await File.WriteAllTextAsync(Path.Combine(hidden, "part"), "");
 
-        var page = await storage.ListDataCandidatesAsync(".lamina-meta", new ListingQuery(BucketType.GeneralPurpose));
-
+        // Not object data and never cached: a LIST of it is refused rather than scanned.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            storage.ListDataCandidatesAsync(".lamina-meta", new ListingQuery(BucketType.GeneralPurpose)));
         Assert.Equal(default, index.LastScope);
-        Assert.Equal("_multipart_uploads/part", Assert.Single(page.Entries).Name);
-        Assert.Equal("fallback_hidden_key", page.Statistics.IndexOutcome);
     }
 
     [Theory]
