@@ -123,7 +123,7 @@ builder.Services.AddStorageCoordinatorDriver<InMemoryStorageCoordinationDriver>(
     ? InMemoryStorageCoordinationDriver.CreateIndexed(provider.GetRequiredService<IOptions<FilesystemListingIndexSettings>>(),
         provider.GetRequiredService<FilesystemScanCoordinator>(), provider.GetRequiredService<ILoggerFactory>(),
         provider.GetService<IOptions<FilesystemStorageSettings>>()?.Value)
-    : new InMemoryStorageCoordinationDriver());
+    : new InMemoryStorageCoordinationDriver(), providesListingIndex: true);
 builder.Services.AddStorageCoordinatorDriver<RedisStorageCoordinationDriver>("Redis", provider =>
 {
     var connection = provider.GetRequiredService<ConnectionMultiplexer>();
@@ -134,7 +134,7 @@ builder.Services.AddStorageCoordinatorDriver<RedisStorageCoordinationDriver>("Re
             provider.GetRequiredService<IOptions<FilesystemListingIndexSettings>>(), provider.GetRequiredService<FilesystemScanCoordinator>(),
             provider.GetService<IOptions<FilesystemStorageSettings>>()?.Value)
         : new RedisStorageCoordinationDriver(connection, options, loggerFactory);
-}, requiresSharedListingValidation: true, validate: provider =>
+}, requiresSharedListingValidation: true, providesListingIndex: true, validate: provider =>
 {
     var redisSettings = provider.GetRequiredService<IOptions<RedisSettings>>().Value;
     try
@@ -156,7 +156,9 @@ builder.Services.AddSingleton<IStorageCoordinator>(provider => new StorageCoordi
     () => provider.GetRequiredKeyedService<IStorageCoordinationDriver>(
         builder.Services.ResolveStorageCoordinatorDriver(driverName).Key),
     provider.GetService<FilesystemScanCoordinator>(), provider.GetService<FilesystemListingReadLimiter>(),
-    listingEnabled));
+    // The bound options are authoritative (configuration sources added late, e.g. by hosts or
+    // test factories, are visible there but not in the value read above).
+    listingEnabled && provider.GetRequiredService<IOptions<FilesystemListingIndexSettings>>().Value.Enabled));
 
 builder.Services.AddOptions<IntegrityPersistenceSettings>()
     .Bind(builder.Configuration.GetSection("IntegrityPersistence"))
@@ -369,6 +371,13 @@ var app = builder.Build();
 // Validate the selected registration and its options without constructing a driver
 // or connecting to Redis. Third-party registrations can opt into the same hook.
 var selectedDriver = builder.Services.ResolveStorageCoordinatorDriver(driverName);
+// A LIST is never served without the index (see IFilesystemListingStrategy): a driver that does
+// not provide one cannot be selected while the index is enabled.
+if (listingEnabled && !selectedDriver.ProvidesListingIndex)
+    throw new InvalidOperationException(
+        $"Configuration error: StorageCoordinator:Driver '{driverName}' does not provide a LIST index, but " +
+        "StorageCoordinator:ListingIndex:Enabled is true. Select a driver with a listing index, or set " +
+        "StorageCoordinator:ListingIndex:Enabled=false to list by scanning the filesystem.");
 ConfigurationValidator.ValidateConfiguration(builder.Configuration, selectedDriver.RequiresSharedListingValidation);
 selectedDriver.Validate?.Invoke(app.Services);
 

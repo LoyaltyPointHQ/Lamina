@@ -294,8 +294,9 @@ file I/O, LIST routing and per-process admission. A driver provides one primitiv
 `AcquireAsync(CoordinationLock, LockMode)`: shared/exclusive leases on files, object
 publications, multipart uploads (`ForUpload`, replacing the former process-local semaphore),
 bucket configuration (tags/lifecycle read-modify-write) and background tasks. Its optional
-listing strategy implements index-specific coordination. A registered driver without an
-index uses bounded filesystem scans. Integrity hashing admission remains separate.
+listing strategy implements index-specific coordination. A driver registered without
+`providesListingIndex: true` cannot be selected while the listing index is enabled (startup
+error; a LIST is never served without the index). Integrity hashing admission remains separate.
 
 GET opens the data and reads its metadata under a shared publication lease
 (`IObjectStorageFacade.OpenObjectAsync`), then streams from the open handle: headers and

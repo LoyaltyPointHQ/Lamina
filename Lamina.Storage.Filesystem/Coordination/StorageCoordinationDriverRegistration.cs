@@ -3,12 +3,18 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace Lamina.Storage.Filesystem.Coordination;
 
-public sealed record StorageCoordinationDriverRegistration(string Key, bool RequiresSharedListingValidation, Action<IServiceProvider>? Validate);
+/// <param name="ProvidesListingIndex">
+/// The driver supplies an <see cref="IFilesystemListingStrategy"/> whenever the listing index is enabled.
+/// A driver that does not cannot be selected with the index enabled: a LIST is never served without it.
+/// </param>
+public sealed record StorageCoordinationDriverRegistration(string Key, bool RequiresSharedListingValidation,
+    Action<IServiceProvider>? Validate, bool ProvidesListingIndex = false);
 
 public static class StorageCoordinationDriverExtensions
 {
     public static IServiceCollection AddStorageCoordinatorDriver<TDriver>(this IServiceCollection services, string name,
-        Func<IServiceProvider, TDriver>? factory = null, bool requiresSharedListingValidation = false, Action<IServiceProvider>? validate = null)
+        Func<IServiceProvider, TDriver>? factory = null, bool requiresSharedListingValidation = false, Action<IServiceProvider>? validate = null,
+        bool providesListingIndex = false)
         where TDriver : class, IStorageCoordinationDriver
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
@@ -21,7 +27,7 @@ public static class StorageCoordinationDriverExtensions
             services.AddKeyedSingleton<IStorageCoordinationDriver, TDriver>(key);
         else
             services.AddKeyedSingleton<IStorageCoordinationDriver>(key, (provider, _) => factory(provider));
-        services.AddSingleton(new StorageCoordinationDriverRegistration(key, requiresSharedListingValidation, validate));
+        services.AddSingleton(new StorageCoordinationDriverRegistration(key, requiresSharedListingValidation, validate, providesListingIndex));
         return services;
     }
 

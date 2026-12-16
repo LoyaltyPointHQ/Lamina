@@ -103,7 +103,8 @@ public static class ClusterCoordinationRegistration
                     ? new ClusterListingStrategy(node, provider.GetRequiredService<ILogger<ClusterListingStrategy>>())
                     : null);
         },
-            validate: provider => provider.GetRequiredService<IOptions<ClusterCoordinationSettings>>().Value.Validate());
+            validate: provider => provider.GetRequiredService<IOptions<ClusterCoordinationSettings>>().Value.Validate(),
+            providesListingIndex: true);
         return services;
     }
 }

@@ -13,7 +13,7 @@ internal static class TestCoordination
 {
     internal static StorageCoordinator Local(FilesystemListingIndex? index = null, FilesystemScanCoordinator? scans = null) =>
         new(() => new InMemoryStorageCoordinationDriver(index),
-            scans ?? new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings())), listingEnabled: index != null);
+            scans ?? new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings())), listingEnabled: index is { Enabled: true });
 
     internal static StorageCoordinator Redis(ConnectionMultiplexer redis, IOptions<RedisSettings> settings) =>
         new(() => new RedisStorageCoordinationDriver(redis, settings, NullLoggerFactory.Instance));

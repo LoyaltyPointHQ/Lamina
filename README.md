@@ -525,9 +525,11 @@ Hosts can register another driver with
 `Lamina.Storage.Core.Coordination.IStorageCoordinationDriver.AcquireAsync(CoordinationLock, LockMode, …)`:
 shared leases coexist and an exclusive lease excludes every other one, for files, object
 publications, multipart uploads, bucket configuration and background tasks. **Breaking:** this
-single method replaces the former `AcquireFileAsync` and `AcquireObjectPublicationAsync`. Its optional
-`ListingStrategy` enables coordinated indexing; without one, LIST uses the
-bounded filesystem scanner. Register the driver during host composition;
+single method replaces the former `AcquireFileAsync` and `AcquireObjectPublicationAsync`. Its
+`ListingStrategy` provides the LIST index; register a driver that supplies one with
+`providesListingIndex: true`. A LIST is never served without the index: selecting a driver
+that does not provide one while `StorageCoordinator:ListingIndex:Enabled` is `true` fails at
+startup (set it to `false` to list by scanning). Register the driver during host composition;
 assemblies are not dynamically loaded from configuration.
 
 #### Shared filesystem LIST index

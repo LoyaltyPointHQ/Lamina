@@ -26,7 +26,26 @@ public sealed class StorageCoordinatorTests
     }
 
     [Fact]
-    public async Task RegisteredDriverWithoutIndexUsesOnlyOneScanSlot()
+    public async Task DriverWithoutIndexRejectsListWhileTheIndexIsEnabled()
+    {
+        var services = new ServiceCollection().AddStorageCoordinatorDriver<RecordingDriver>("Testing");
+        await using var container = services.BuildServiceProvider();
+        var key = services.ResolveStorageCoordinatorDriver("testing").Key;
+        Assert.False(services.ResolveStorageCoordinatorDriver("testing").ProvidesListingIndex);
+        var coordinator = new StorageCoordinator(() => container.GetRequiredKeyedService<IStorageCoordinationDriver>(key),
+            new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings())), listingEnabled: true);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => coordinator.ListAsync("bucket", "bucket",
+            new ListingQuery(BucketType.GeneralPurpose),
+            (_, _, _, _) =>
+            {
+                Assert.Fail("A LIST must not be scanned without the index.");
+                return default;
+            },
+            _ => true));
+    }
+
+    [Fact]
+    public async Task DisabledIndexScansWithOnlyOneScanSlot()
     {
         var services = new ServiceCollection().AddStorageCoordinatorDriver<RecordingDriver>("Testing");
         Assert.Throws<InvalidOperationException>(() => services.AddStorageCoordinatorDriver<RecordingDriver>("TESTING"));
@@ -39,7 +58,7 @@ public sealed class StorageCoordinatorTests
         {
             resolves++;
             return container.GetRequiredKeyedService<IStorageCoordinationDriver>(key);
-        }, scans, listingEnabled: true);
+        }, scans, listingEnabled: false);
 
         Assert.False(coordinator.IsScanSaturated);
         Assert.Equal(0, resolves);
@@ -53,7 +72,7 @@ public sealed class StorageCoordinatorTests
         Assert.Equal("key", Assert.Single(result.Entries).Name);
         Assert.Equal("fallback_disabled", result.Statistics.IndexOutcome);
         Assert.Equal(0, scans.ActiveScans);
-        Assert.Equal(1, resolves);
+        Assert.Equal(0, resolves); // The disabled index never needs the driver for LIST.
     }
 
     [Fact]

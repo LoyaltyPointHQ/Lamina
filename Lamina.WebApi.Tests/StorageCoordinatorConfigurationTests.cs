@@ -74,6 +74,47 @@ public class StorageCoordinatorConfigurationTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DriverWithoutListingIndexFailsStartupUnlessTheIndexIsDisabled(bool indexEnabled)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "lamina-coordination-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var settings = new Dictionary<string, string?>
+            {
+                ["StorageCoordinator:Driver"] = "Custom",
+                ["StorageCoordinator:ListingIndex:Enabled"] = indexEnabled.ToString(),
+                ["StorageType"] = "Filesystem",
+                ["FilesystemStorage:DataDirectory"] = Path.Combine(root, "data"),
+                ["FilesystemStorage:MetadataDirectory"] = Path.Combine(root, "meta"),
+                ["AutoBucketCreation:Enabled"] = "false",
+                ["MultipartUploadCleanup:Enabled"] = "false",
+                ["MetadataCleanup:Enabled"] = "false",
+                ["TempFileCleanup:Enabled"] = "false",
+                ["LifecycleExpiration:Enabled"] = "false"
+            };
+            var creations = 0;
+            await using var factory = new ConfiguredLaminaFactory(settings);
+            await using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+                services.AddStorageCoordinatorDriver<StubDriver>("Custom", _ => { creations++; return new StubDriver(); })));
+            if (indexEnabled)
+            {
+                // A LIST is never served without the index: refuse the configuration at startup.
+                var error = Assert.Throws<InvalidOperationException>(() => host.CreateClient());
+                Assert.Contains("StorageCoordinator:ListingIndex:Enabled", error.Message);
+            }
+            else
+            {
+                using var client = host.CreateClient();
+                Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+            }
+            Assert.Equal(0, creations); // Validation does not construct the driver.
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Theory]
     [InlineData("localhost:6379,ssl=not-a-boolean")]
     [InlineData("ssl=true")]
     public async Task InvalidRedisConnectionStringFailsAtStartupWithoutEchoingItsValue(string invalid)

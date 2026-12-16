@@ -16,7 +16,12 @@ public sealed class StorageCoordinator(
     private readonly object _driverGate = new();
     private readonly FilesystemScanCoordinator _scans = scans ?? new(Options.Create(new FilesystemScanSettings()));
     private IStorageCoordinationDriver? _driver;
-    private IFilesystemListingStrategy? Listing => listingEnabled ? GetDriver().ListingStrategy : null;
+    // With the index enabled the driver must provide it: a LIST is never served without the index
+    // (see IFilesystemListingStrategy), so a missing strategy is an error rather than a scan.
+    private IFilesystemListingStrategy? Listing => listingEnabled
+        ? GetDriver().ListingStrategy ?? throw new InvalidOperationException(
+            "The storage coordination driver does not provide a LIST index while StorageCoordinator:ListingIndex:Enabled is true.")
+        : null;
 
     private IStorageCoordinationDriver GetDriver()
     {
