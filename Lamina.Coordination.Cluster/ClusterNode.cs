@@ -169,10 +169,19 @@ public sealed class ClusterNode : IAsyncDisposable
                   port = {{settings.ManagementPort}}
                   bind-hostname = {{Quote(settings.BindHostname)}}
                 }
-                cluster.bootstrap.contact-point-discovery {
-                  service-name = {{Quote(settings.SystemName)}}
-                  discovery-method = kubernetes-api
-                  required-contact-point-nr = {{settings.RequiredContactPoints}}
+                cluster.bootstrap {
+                  contact-point-discovery {
+                    service-name = {{Quote(settings.SystemName)}}
+                    discovery-method = kubernetes-api
+                    # Do not select by name: Kubernetes discovery uses substring matching, so
+                    # "management-ui" could be chosen before "management". All replicas use
+                    # the same ManagementPort via the fallback below, even without declared ports.
+                    port-name = ""
+                    required-contact-point-nr = {{settings.RequiredContactPoints}}
+                  }
+                  # Probing uses this setting itself (not akka.management.http.port) when discovery
+                  # returns no port; left unset, contact points are probed on port 80.
+                  contact-point.fallback-port = {{settings.ManagementPort}}
                 }
               }
               """

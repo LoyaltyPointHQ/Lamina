@@ -480,7 +480,9 @@ indexes it owned; they are rebuilt from the filesystem.
 ```
 
 `Discovery=Kubernetes` finds the pods matching the selector through the Kubernetes API (the
-service account must be allowed to list pods; the Helm chart creates the Role). `Discovery=Config`
+service account must be allowed to list pods; the Helm chart creates the Role). All matching
+replicas must use the same `ManagementPort` for bootstrap probes. The discovery does not depend
+on container port names or require the management port to be declared. `Discovery=Config`
 uses `SeedNodes` (`akka.tcp://lamina@host:4053`); without seeds a replica forms a cluster of its own.
 `/health/ready` reports ready only once the replica is an Up member and every lock shard has
 passed its startup grace period (shards are started together at startup and re-touched every lease,
