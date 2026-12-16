@@ -34,7 +34,7 @@ public sealed class ClusterCoordinationSettings
     public int LockLeaseSeconds { get; set; } = 15;
     public int AcquisitionTimeoutMs { get; set; } = 30_000;
     public int ShardCount { get; set; } = 100;
-    /// <summary>Longest wait for a listing served by the bucket's owner before scanning locally.</summary>
+    /// <summary>Longest wait for a listing served by the bucket's owner before the listing is rejected (SlowDown).</summary>
     public int ListingTimeoutSeconds { get; set; } = 300;
     /// <summary><c>keep-majority</c> (default) or <c>keep-oldest</c>.</summary>
     public string SplitBrainStrategy { get; set; } = "keep-majority";
