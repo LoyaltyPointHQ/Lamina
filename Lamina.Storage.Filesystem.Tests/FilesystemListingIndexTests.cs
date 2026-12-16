@@ -155,20 +155,19 @@ public sealed class FilesystemListingIndexTests : IDisposable
         Assert.Equal("fallback_budget_exhausted", (await owner).Statistics.IndexOutcome);
         await Assert.ThrowsAsync<StorageOverloadedException>(() => waiter);
 
-        // Within the index lifetime the scope is scanned without another attempt to build it.
+        // Meanwhile the scope is rejected: never listed without an index. Rejections do not
+        // extend the marker, so clients retrying cannot keep the scope unbuildable.
         for (var i = 0; i < 3; i++)
         {
-            time.Advance(20); // Each read extends the sliding lifetime of the marker.
-            var page = await index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), (observer, _) =>
-            {
-                Assert.Null(observer);
-                return (new ListingCandidates([new("x", false)], new()), false);
-            }, _ => true, CancellationToken.None);
-            Assert.Equal("fallback_budget_exhausted", page.Statistics.IndexOutcome);
+            time.Advance(9);
+            await Assert.ThrowsAsync<StorageOverloadedException>(() => index.GetAsync("bucket",
+                new ListingQuery(BucketType.GeneralPurpose),
+                (_, _) => throw new InvalidOperationException("An unbuildable scope must not be scanned."), _ => true, CancellationToken.None));
         }
         Assert.Equal(1, builds);
+        Assert.Equal(4, measurements.Rejections.Count(x => x.Reason == "budget_exhausted"));
 
-        time.Advance(31); // Idle past the sliding lifetime: building is attempted again.
+        time.Advance(4); // 31 seconds after the build failed: building is attempted again.
         var retried = await index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), (observer, _) =>
         {
             Assert.NotNull(observer);
@@ -500,23 +499,23 @@ public sealed class FilesystemListingIndexTests : IDisposable
     }
 
     [Fact]
-    public async Task OverBudget_FallsBackToBoundedPageFromSameScan()
+    public async Task OverBudget_OwnerGetsBoundedPageFromSameScanThenScopeIsRejected()
     {
         var index = NewIndex(sizeLimit: 600);
         var scans = 0;
         var query = new ListingQuery(BucketType.GeneralPurpose, maxKeys: 1);
-        for (var i = 0; i < 2; i++)
+        (ListingCandidates, bool) Scan(ListingEntryObserver? observer, CancellationToken token)
         {
-            var result = await index.GetAsync("bucket", query, (observer, _) =>
-            {
-                scans++;
-                var selector = new ListingPageSelector(query, observer: observer);
-                foreach (var key in new[] { "c", "a", "b" }) selector.ConsiderKey(key);
-                return (selector.Finish(), false);
-            }, _ => true, CancellationToken.None);
-            Assert.Equal(new[] { "a", "b" }, result.Entries.Select(x => x.Name));
+            scans++;
+            var selector = new ListingPageSelector(query, observer: observer);
+            foreach (var key in new[] { "c", "a", "b" }) selector.ConsiderKey(key);
+            return (selector.Finish(), false);
         }
-        Assert.Equal(2, scans);
+        var result = await index.GetAsync("bucket", query, Scan, _ => true, CancellationToken.None);
+        Assert.Equal(new[] { "a", "b" }, result.Entries.Select(x => x.Name));
+        // A LIST is never served without the index: the unbuildable scope is rejected.
+        await Assert.ThrowsAsync<StorageOverloadedException>(() => index.GetAsync("bucket", query, Scan, _ => true, CancellationToken.None));
+        Assert.Equal(1, scans);
     }
 
     [Fact]
@@ -1490,13 +1489,14 @@ public sealed class FilesystemListingIndexTests : IDisposable
         await using var index = NewIndex(sizeLimit: 1024);
         var query = new ListingQuery(BucketType.GeneralPurpose, delimiter: new string('x', 5000));
         var scans = 0;
-        for (var n = 0; n < 2; n++)
-            await index.GetAsync("bucket", query, (_, _) =>
-            {
-                scans++;
-                return (new ListingCandidates([], new()), false);
-            }, _ => true, CancellationToken.None);
-        Assert.Equal(2, scans);
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", query, (_, _) =>
+        {
+            scans++;
+            return (new ListingCandidates([], new()), false);
+        }, _ => true, CancellationToken.None);
+        Assert.Equal("fallback_budget_exhausted", (await Read()).Statistics.IndexOutcome);
+        await Assert.ThrowsAsync<StorageOverloadedException>(Read);
+        Assert.Equal(1, scans);
     }
 
     private sealed class ListingMeasurements : IDisposable
@@ -1506,13 +1506,14 @@ public sealed class FilesystemListingIndexTests : IDisposable
 
         public ConcurrentQueue<(long Value, string? Reason, string? State)> Removals { get; } = new();
         public ConcurrentQueue<(long Value, string? Reason)> Fallbacks { get; } = new();
+        public ConcurrentQueue<(long Value, string? Reason)> Rejections { get; } = new();
 
         public ListingMeasurements()
         {
             _listener.InstrumentPublished = (instrument, listener) =>
             {
                 if (instrument.Meter.Name == "Lamina.Storage.Listing" &&
-                    instrument.Name is "listing.index.removals" or "listing.index.fallbacks")
+                    instrument.Name is "listing.index.removals" or "listing.index.fallbacks" or "listing.index.rejections")
                     listener.EnableMeasurementEvents(instrument);
             };
             _listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
@@ -1521,6 +1522,8 @@ public sealed class FilesystemListingIndexTests : IDisposable
                 var labels = tags.ToArray().ToDictionary(x => x.Key, x => x.Value as string);
                 if (instrument.Name == "listing.index.removals")
                     Removals.Enqueue((value, labels.GetValueOrDefault("reason"), labels.GetValueOrDefault("state")));
+                else if (instrument.Name == "listing.index.rejections")
+                    Rejections.Enqueue((value, labels.GetValueOrDefault("reason")));
                 else
                     Fallbacks.Enqueue((value, labels.GetValueOrDefault("reason")));
             });

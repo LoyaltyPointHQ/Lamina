@@ -48,6 +48,8 @@ public sealed class ClusterListingStrategy(ClusterNode node, FilesystemScanCoord
                 _logger.LogWarning("The bucket's listing owner did not answer; scanning locally");
             }
         }
+        // TODO(list-invariant): scanning locally when the owner cannot answer violates the invariant
+        // documented on IFilesystemListingStrategy; it should reject (SlowDown) instead.
         using var admission = await scans.AcquireAsync(cancellationToken);
         var fallback = scan(query, null, null, cancellationToken).Page;
         fallback.Statistics.IndexOutcome = "fallback_cluster_unavailable";

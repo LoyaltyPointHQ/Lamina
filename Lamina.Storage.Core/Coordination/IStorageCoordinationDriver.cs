@@ -61,7 +61,17 @@ public interface IFilesystemMutationScope : IAsyncDisposable
     void MarkChanged();
 }
 
-/// <summary>Optional disposable name index. A driver without this capability uses bounded scans.</summary>
+/// <summary>
+/// Optional disposable name index. A driver without this capability uses bounded scans.
+/// </summary>
+/// <remarks>
+/// INVARIANT: a LIST always goes through the name index. It is served by a ready index, by a
+/// build it joins, or by a build of its own (queued for scan admission). A scan that does not
+/// build an index is forbidden as a way to serve a LIST: it repeats a full enumeration of the
+/// scope for every page and every concurrent client, and under load that is the shortest way to
+/// take the storage (and the server) down. When the index cannot serve a request, reject it
+/// (StorageOverloadedException, i.e. 503 SlowDown); never "fall back" to scanning.
+/// </remarks>
 public interface IFilesystemListingStrategy
 {
     bool RequiresMutationFence { get; }

@@ -530,6 +530,15 @@ migration or configuration change is required.
 
 ### Listing Index and Background Integrity Persistence
 
+**INVARIANT — a LIST always goes through the name index.** It is served by a ready index, a
+build it joins, or a build of its own queued for scan admission. Serving a LIST with a scan
+that does not build an index ("fallback scanning") is forbidden: it repeats a full enumeration
+of the scope for every page and concurrent client and is the shortest way to overload the
+storage and the server. When the index cannot serve a request, reject it
+(`StorageOverloadedException` → `503 SlowDown`). Never add a new scan-without-index path; the
+remaining ones are marked `TODO(list-invariant)` in code. The only sanctioned exception is
+`StorageCoordinator:ListingIndex:Enabled=false`, an explicit operator choice.
+
 The filesystem listing index is enabled by default; background integrity persistence
 is independently opt-in. Example settings with both enabled:
 
@@ -570,13 +579,13 @@ is independently opt-in. Example settings with both enabled:
   indexes are rebuilt before serving; no stale-while-revalidate. A pause of at least
   30 seconds or a traversal of at least 30 minutes can cause additional scans.
 - Every LIST either hits an index, joins the build of its scope or queues its own build;
-  there is no scan that does not build (except `ListingIndex:Enabled=false`, and scopes
-  marked unbuildable). When a build is discarded, its owner and waiters of the same page get
+  there is no scan that does not build (except `ListingIndex:Enabled=false`). When a build is discarded, its owner and waiters of the same page get
   the page its scan selected; other waiters get the complete journaled snapshot if the scan
   only could not be kept (`symlink`, `absolute_ttl`; outcome `snapshot`), otherwise
   `StorageOverloadedException` (503 SlowDown), never another scan. `budget_exhausted` marks
-  the scope unbuildable for an index lifetime (sliding/absolute TTL settings; cleared by
-  bucket/global invalidation): its LISTs use the bounded scanner. A replayed journal
+  the scope unbuildable (expires after the sliding TTL counted from the failed build, at most
+  the absolute TTL; rejections do not extend it; cleared by bucket/global invalidation): its
+  LISTs are rejected with 503 SlowDown (`listing.index.rejections`). A replayed journal
   releases its budget.
   In memory mode builds are bounded only by `FilesystemScanCoordinator` admission
   (`Scans:MaxConcurrency`, FIFO, `503 SlowDown` beyond `QueueCapacity`);

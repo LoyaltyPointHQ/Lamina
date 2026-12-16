@@ -633,6 +633,9 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         }
     }
 
+    // TODO(list-invariant): serving a LIST with a scan that does not build violates the invariant
+    // documented on IFilesystemListingStrategy. Remaining callers: index disabled, unsupported
+    // names, uncacheable markers and Redis failures; replace them with rejections.
     private async Task<ListingCandidates> ScanAsync(IndexedFilesystemScan scan, string reason, CancellationToken cancellationToken)
     {
         using var admission = await _scans.AcquireAsync(cancellationToken);

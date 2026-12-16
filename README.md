@@ -278,9 +278,11 @@ page receive the page its scan selected. Other waiters of the in-memory index ar
 served from the complete scan when it only could not be kept (`symlink`,
 `absolute_ttl`: page path `index_snapshot`, current with the writes made during the
 scan) and otherwise receive `503 SlowDown`, without another scan. A scope whose index
-did not fit (`budget_exhausted`) is remembered for an index lifetime (the sliding and
-absolute expiration settings): its listings scan the filesystem without attempting to
-build (`fallback_budget_exhausted`) until it expires or the bucket is invalidated.
+did not fit (`budget_exhausted`) is remembered as unbuildable for the sliding expiration
+time counted from the failed build (rejected requests do not extend it): its listings are
+rejected with `503 SlowDown` until it expires or the bucket is invalidated. Rejections are
+counted by `lamina_listing_index_rejections_total` (by `reason`). A LIST is never served by
+a scan that does not build the index.
 Evicting a ready index can cause no immediate fallback.
 
 The **first cause wins**: when a removed index makes a request fall back, the

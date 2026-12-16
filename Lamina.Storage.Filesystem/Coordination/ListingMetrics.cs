@@ -10,6 +10,7 @@ internal static class ListingMetrics
     internal static readonly Counter<long> Hits = Meter.CreateCounter<long>("listing.index.hits");
     internal static readonly Counter<long> Builds = Meter.CreateCounter<long>("listing.index.builds");
     internal static readonly Counter<long> Fallbacks = Meter.CreateCounter<long>("listing.index.fallbacks");
+    internal static readonly Counter<long> Rejections = Meter.CreateCounter<long>("listing.index.rejections");
     private static readonly UpDownCounter<long> SharedWaiters = Meter.CreateUpDownCounter<long>("listing.index.shared_waiters");
     private static readonly Counter<long> SharedWaitRejected = Meter.CreateCounter<long>("listing.index.shared_wait_rejected");
     internal static readonly Counter<long> Removals = Meter.CreateCounter<long>("listing.index.removals");

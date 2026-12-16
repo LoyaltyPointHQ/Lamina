@@ -56,6 +56,9 @@ public sealed class StorageCoordinator(
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (query.CandidateLimit == 0) return new ListingCandidates([], new ListingStatistics { IndexOutcome = "fallback_disabled" });
+        // See IFilesystemListingStrategy: every LIST goes through the name index. The scan below
+        // runs only when the operator disabled the index (or for the internal metadata root,
+        // which is not object data); it must never become a fallback for an index failure.
         var listing = Listing;
         var bypassIndex = targetsInternalRoot && listing?.RequiresMutationFence == true;
         if (listing != null && !bypassIndex)

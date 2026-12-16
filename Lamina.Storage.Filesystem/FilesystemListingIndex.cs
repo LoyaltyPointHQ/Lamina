@@ -11,6 +11,14 @@ namespace Lamina.Storage.Filesystem;
 /// Bounded, disposable acceleration of name selection, never a source of object metadata.
 /// All retained state (including in-flight scans and mutation journals) shares one budget.
 /// </summary>
+/// <remarks>
+/// INVARIANT: a LIST always goes through the name index. It is served by a ready index, by a
+/// build it joins, or by a build of its own (queued for scan admission). A scan that does not
+/// build an index is forbidden as a way to serve a LIST: it repeats a full enumeration of the
+/// scope for every page and every concurrent client, and under load that is the shortest way to
+/// take the storage (and the server) down. When the index cannot serve a request, reject it
+/// (StorageOverloadedException, i.e. 503 SlowDown); never "fall back" to scanning.
+/// </remarks>
 internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
 {
     internal delegate (ListingCandidates Page, bool HasSymlinks) CandidateScan(
@@ -118,10 +126,10 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             return WithOutcome(await ScanFallbackAsync(scan, cancellationToken), "fallback_disabled");
         var cachedQuery = indexQuery ?? query;
         var key = new QueryKey(bucket, cachedQuery.Prefix, cachedQuery.Delimiter, cachedQuery.Order);
-        // Every request is served by an index, a build it joined or a build of its own. Builds
-        // queue for scan admission (bounded by the scan coordinator, which rejects with SlowDown
-        // when its queue is full). Only a scope known not to fit the budget is scanned without
-        // building, for an index lifetime.
+        // Every request is served by an index, a build it joined or a build of its own; a LIST is
+        // never served by a scan that does not build. Builds queue for scan admission (bounded by
+        // the scan coordinator, which rejects with SlowDown when its queue is full). A scope known
+        // not to fit the budget is rejected until its marker expires.
         State state;
         bool owner = false, unbuildable = false;
         lock (_sync)
@@ -160,11 +168,7 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             }
             if (!unbuildable) state.Waiters++;
         }
-        if (unbuildable)
-        {
-            Fallbacks.Add(1, new KeyValuePair<string, object?>("reason", ListingIndexRemovalReason.BudgetExhausted.Label));
-            return WithOutcome(await ScanFallbackAsync(scan, cancellationToken), ListingIndexRemovalReason.BudgetExhausted.FallbackPath);
-        }
+        if (unbuildable) throw Reject(ListingIndexRemovalReason.BudgetExhausted);
         BuildResult result;
         try { result = await state.Task!.WaitAsync(cancellationToken); }
         finally
@@ -207,11 +211,19 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             return Page(snapshot, query, state.Key.Delimiter, new ListingStatistics { IndexOutcome = "snapshot" });
         // The names the request waited for are incomplete or may be stale; a retry is the
         // caller's (SlowDown), not another scan here.
-        throw new StorageOverloadedException(cause == ListingIndexRemovalReason.BudgetExhausted
+        throw Reject(cause);
+    }
+
+    private static StorageOverloadedException Reject(ListingIndexRemovalReason cause)
+    {
+        Rejections.Add(1, new KeyValuePair<string, object?>("reason", cause.Label));
+        return new StorageOverloadedException(cause == ListingIndexRemovalReason.BudgetExhausted
             ? "The listing index of this scope does not fit its memory budget."
             : $"The listing index was discarded while the request waited for it ({cause.Label}).");
     }
 
+    // Rejected requests do not extend the marker: clients that keep retrying must not keep
+    // the scope unbuildable. It expires an idle lifetime after the failed build.
     private bool IsUnbuildable(QueryKey key)
     {
         if (!_unbuildable.TryGetValue(key, out var marker)) return false;
@@ -220,7 +232,6 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             _unbuildable.Remove(key);
             return false;
         }
-        _unbuildable[key] = (marker.Started, _clock.GetTimestamp());
         return true;
     }
 
@@ -259,6 +270,10 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         return candidates;
     }
 
+    /// <summary>
+    /// Scans without building, only when the operator disabled the index (or for an empty page).
+    /// Never call it to serve a LIST the index failed to serve: reject instead (see the class remarks).
+    /// </summary>
     private async Task<ListingCandidates> ScanFallbackAsync(CandidateScan scan, CancellationToken cancellationToken)
     {
         using var admission = await _scans.AcquireAsync(cancellationToken);
