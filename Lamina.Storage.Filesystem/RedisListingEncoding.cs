@@ -53,11 +53,36 @@ internal static class RedisListingEncoding
         if (query.After is { } after && (query.Order == ListingOrder.DirectoryHashV1 ||
             ListingNameComparer.Compare(after.Name, query.Prefix) >= 0))
         {
-            // Exclude the cursor name in either entry kind, but retain longer names.
-            lower = Bound((byte)'(', Member(after.Name, byte.MaxValue, query.Order, MemberLength(after.Name, query.Order)));
+            if (RollUpDelimiter(query) is { } delimiter && after.Name.StartsWith(query.Prefix, StringComparison.Ordinal)
+                && after.Name.AsSpan(query.Prefix.Length).IndexOf(delimiter, StringComparison.Ordinal) >= 0)
+            {
+                // A rolled-up cursor is a common prefix: continue after all of its keys.
+                var bytes = Utf8.GetBytes(after.Name);
+                bytes[^1]++;
+                lower = Bound((byte)'[', bytes);
+            }
+            else
+            {
+                // Exclude the cursor name in either entry kind, but retain longer names.
+                lower = Bound((byte)'(', Member(after.Name, byte.MaxValue, query.Order, MemberLength(after.Name, query.Order)));
+            }
         }
         return (lower, upper);
     }
+
+    /// <summary>
+    /// A delimiter that the shared full-key scope does not group by, applied when a page is
+    /// read; null for '/' and no delimiter. A NUL delimiter never matches a filesystem name.
+    /// </summary>
+    internal static string? RollUpDelimiter(ListingQuery query) =>
+        query.Order == ListingOrder.Lexicographical && query.Delimiter is { } delimiter && delimiter != "/"
+            && !delimiter.Contains('\0') ? delimiter : null;
+
+    /// <summary>The roll-up delimiter and query prefix length in UTF-8, as the lookup script expects them.</summary>
+    internal static (RedisValue Delimiter, int PrefixBytes) RollUp(ListingQuery query) =>
+        RollUpDelimiter(query) is { } delimiter
+            ? (Utf8.GetBytes(delimiter), Utf8.GetByteCount(query.Prefix))
+            : (RedisValue.EmptyString, 0);
 
     private static byte[] Bound(byte kind, ReadOnlySpan<byte> bytes)
     {

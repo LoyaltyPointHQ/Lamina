@@ -155,9 +155,41 @@ internal static class RedisListingScripts
 
     // ARGV: payload key prefix, lower/upper lex bounds, candidate limit, idle TTL,
     // build ID, absolute TTL, build lease TTL, concurrent build limit,
-    // whether this call is allowed to acquire a build lease, scope base name, registry record.
+    // whether this call is allowed to acquire a build lease, scope base name, registry record,
+    // roll-up delimiter (UTF-8, empty for none) and the byte length of the query prefix.
     // KEYS[15] is a short-lived, generation-fenced uncacheable marker.
     internal const string ReadOrAcquire = Scope + """
+        -- A delimiter the scope does not group by is applied to its full keys (lexicographical
+        -- members: UTF-8 name, NUL, kind). The keys of one common prefix are contiguous; the
+        -- range continues after them: the prefix with its last byte incremented.
+        local function read_page(payload)
+            local limit = tonumber(ARGV[4])
+            local delimiter = ARGV[13]
+            if delimiter == '' then
+                return redis.call('ZRANGE', payload, ARGV[2], ARGV[3], 'BYLEX', 'LIMIT', 0, limit)
+            end
+            local skip = tonumber(ARGV[14])
+            local lower = ARGV[2]
+            local out = {}
+            while #out < limit do
+                local batch = redis.call('ZRANGE', payload, lower, ARGV[3], 'BYLEX', 'LIMIT', 0, limit - #out)
+                local jumped = false
+                for _, member in ipairs(batch) do
+                    local at = string.find(member, delimiter, skip + 1, true)
+                    if at and at + #delimiter - 1 <= #member - 2 then
+                        local prefix = string.sub(member, 1, at + #delimiter - 1)
+                        out[#out + 1] = prefix .. '\0\1'
+                        lower = '[' .. string.sub(prefix, 1, -2) .. string.char(string.byte(prefix, -1) + 1)
+                        jumped = true
+                        break
+                    end
+                    out[#out + 1] = member
+                end
+                if not jumped then break end
+            end
+            return out
+        end
+
         local epoch = ensure_epoch(ARGV[6])
         local volume, volume_dirty = generation(KEYS[2], epoch)
         local bucket, bucket_dirty = generation(KEYS[3], epoch)
@@ -179,7 +211,7 @@ internal static class RedisListingScripts
                 expires_at(payload .. ':folded', expires)
                 redis.call('ZADD', KEYS[8], expires, m[4])
                 register(ARGV[11], ARGV[12], expires)
-                return { 'hit', redis.call('ZRANGE', payload, ARGV[2], ARGV[3], 'BYLEX', 'LIMIT', 0, ARGV[4]) }
+                return { 'hit', read_page(payload) }
             end
         end
 

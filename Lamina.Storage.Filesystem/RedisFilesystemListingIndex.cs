@@ -174,11 +174,15 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (query.CandidateLimit == 0) return WithOutcome(new ListingCandidates([], new()), "fallback_disabled");
-        if (!_settings.Enabled || query.Delimiter is not null and not "/")
-            return await ScanAsync(scan, _settings.Enabled ? "unusual_delimiter" : "disabled", cancellationToken);
+        if (!_settings.Enabled) return await ScanAsync(scan, "disabled", cancellationToken);
 
         (RedisValue Lower, RedisValue Upper) bounds;
-        try { bounds = RedisListingEncoding.Bounds(query); }
+        (RedisValue Delimiter, int PrefixBytes) rollUp;
+        try
+        {
+            bounds = RedisListingEncoding.Bounds(query);
+            rollUp = RedisListingEncoding.RollUp(query);
+        }
         catch (EncoderFallbackException) { return await ScanAsync(scan, "redis_unsupported_name", cancellationToken); }
 
         if (probe != null) ScheduleRepair(bucket, probe);
@@ -197,13 +201,13 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
                 {
                     // Probe without consuming a scan slot or acquiring a build
                     // lease while another replica owns this scope.
-                    var reply = await LookupAsync(scope, bounds, query.CandidateLimit, id, acquire: false, cancellationToken);
+                    var reply = await LookupAsync(scope, bounds, rollUp, query.CandidateLimit, id, acquire: false, cancellationToken);
                     if ((string?)reply?[0] == "miss")
                     {
                         // Acquire locally first, then repeat the atomic lookup:
                         // another replica may have completed or started a build.
                         admission = await _scans.AcquireAsync(cancellationToken);
-                        reply = await LookupAsync(scope, bounds, query.CandidateLimit, id, acquire: true, cancellationToken);
+                        reply = await LookupAsync(scope, bounds, rollUp, query.CandidateLimit, id, acquire: true, cancellationToken);
                     }
 
                     var status = (string?)reply?[0];
@@ -282,7 +286,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
     }
 
     private async Task<RedisResult[]?> LookupAsync(IndexScope scope, (RedisValue Lower, RedisValue Upper) bounds,
-        int limit, string id, bool acquire, CancellationToken cancellationToken)
+        (RedisValue Delimiter, int PrefixBytes) rollUp, int limit, string id, bool acquire, CancellationToken cancellationToken)
     {
         try
         {
@@ -291,7 +295,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
             var lookup = EvaluateAsync(RedisListingScripts.ReadOrAcquire, [.. scope.Keys, scope.UncacheableKey],
                 [scope.PayloadPrefix, bounds.Lower, bounds.Upper, limit, _idleMilliseconds,
                     id, _absoluteMilliseconds, Math.Min(_absoluteMilliseconds, _leaseMilliseconds), _settings.MaxConcurrentBuilds,
-                    acquire ? "1" : "0", scope.Base, scope.Record]);
+                    acquire ? "1" : "0", scope.Base, scope.Record, rollUp.Delimiter, rollUp.PrefixBytes]);
             // An acquiring script may still execute after a canceled await. Await
             // its reply so an acquired lease is always handed to a build/cleanup.
             return (RedisResult[])(acquire ? await lookup : await lookup.WaitAsync(cancellationToken))!;

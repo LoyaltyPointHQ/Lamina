@@ -288,6 +288,69 @@ public sealed class RedisFilesystemListingIndexTests
     }
 
     [RedisFact]
+    public async Task UnusualDelimiter_IsRolledUpFromSharedFullKeyIndexOnEveryReplica()
+    {
+        await using var redis = await Replicas.ConnectAsync();
+        var root = Path.Combine(Path.GetTempPath(), $"lamina-shared-list-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(root, Bucket));
+        try
+        {
+            foreach (var key in new[] { "a-1", "a-2", "a--3", "b", "b-x", "dir/a-1", "dir/a-2/x", "dir/ab", "dir/a--b", "dir/sub/a-1", "z-" })
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(root, Bucket, key))!);
+                await File.WriteAllTextAsync(Path.Combine(root, Bucket, key), "x");
+            }
+            var a = CreateStorage(root, redis.A);
+            var b = CreateStorage(root, redis.B);
+            var settings = Options.Create(new FilesystemStorageSettings { DataDirectory = root });
+            var scanner = new FilesystemObjectDataStorage(settings,
+                new NetworkFileSystemHelper(settings, NullLogger<NetworkFileSystemHelper>.Instance),
+                new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance), NullLogger<FilesystemObjectDataStorage>.Instance,
+                TestCoordination.Local(new FilesystemListingIndex(Options.Create(new FilesystemListingIndexSettings { Enabled = false }))));
+
+            async Task<(List<ListingEntry> Entries, List<string> Outcomes)> ListAll(FilesystemObjectDataStorage storage,
+                string prefix, string delimiter, int maxKeys)
+            {
+                var entries = new List<ListingEntry>();
+                var outcomes = new List<string>();
+                ListingPosition? after = null;
+                while (true)
+                {
+                    var page = await storage.ListDataCandidatesAsync(Bucket,
+                        new ListingQuery(BucketType.GeneralPurpose, prefix, delimiter, after, maxKeys));
+                    outcomes.Add(page.Statistics.IndexOutcome!);
+                    entries.AddRange(page.Entries.Take(maxKeys));
+                    if (page.Entries.Count <= maxKeys) return (entries, outcomes);
+                    after = new ListingPosition(ListingOrder.Lexicographical, page.Entries[maxKeys - 1].Name);
+                }
+            }
+
+            foreach (var (prefix, delimiter, maxKeys) in new[] { ("", "-", 1), ("", "-", 1000), ("dir/a", "-", 2), ("dir/", "--", 1), ("", "r/", 3) })
+            {
+                var expected = (await ListAll(scanner, prefix, delimiter, maxKeys)).Entries;
+                var built = await ListAll(a, prefix, delimiter, maxKeys);
+                Assert.Equal(expected, built.Entries);
+                Assert.DoesNotContain(built.Outcomes, outcome => outcome.StartsWith("fallback_", StringComparison.Ordinal));
+                var shared = await ListAll(b, prefix, delimiter, maxKeys);
+                Assert.Equal(expected, shared.Entries);
+                Assert.All(shared.Outcomes, outcome => Assert.Equal("hit", outcome));
+            }
+
+            await using (var write = await a.BeginWriteAsync(Bucket, "c-new"))
+            {
+                await write.Stream.WriteAsync("x"u8.ToArray());
+                using var ready = await write.SealAsync();
+                await a.CommitPreparedDataAsync(ready);
+            }
+            var afterWrite = await ListAll(b, "", "-", 2);
+            Assert.Equal((await ListAll(scanner, "", "-", 2)).Entries, afterWrite.Entries);
+            Assert.Contains(new ListingEntry("c-", true), afterWrite.Entries);
+            Assert.All(afterWrite.Outcomes, outcome => Assert.Equal("hit", outcome));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [RedisFact]
     public async Task CommitPreparedData_WithoutPriorListCreatesEpochAndPublishesFile()
     {
         await using var redis = await Replicas.ConnectAsync();
