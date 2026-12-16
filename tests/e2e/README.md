@@ -13,8 +13,7 @@ validation or automatic compatibility fallback.
 
 From the repository root. Requirements: .NET 10 SDK, Python >=3.12 managed by
 [uv](https://docs.astral.sh/uv/), and the three client executables on `PATH`.
-The provided installer additionally needs Bash, curl, unzip, sha256sum and Go
-(verified with Go 1.25.7). It supports Linux x86_64, requires no sudo, pins the
+The provided installer additionally needs Bash, curl, unzip and sha256sum. It supports Linux x86_64, requires no sudo, pins the
 clients and verifies archive SHA256 hashes. Other platforms can install the same
 client versions independently.
 
@@ -56,7 +55,7 @@ uv run --project tests/e2e --locked python tests/e2e/render_report.py \
 ```
 
 Lamina runs with the **Redis storage coordinator** by default: the session
-starts one ephemeral, loopback-only Redis container (`redis:7.4.12-alpine`, no
+starts one ephemeral, loopback-only Redis container (`redis:8.12.2-alpine`, no
 persistence, tmpfs) shared by all profiles, each with its own
 `StorageCoordinator:Drivers:Redis:KeyPrefix` that survives process restarts. On
 filesystem data this also puts the LIST name index in Redis.
@@ -215,12 +214,12 @@ Protocol reference: [AWS SigV4 streaming and transfer length](https://docs.aws.a
 
 ## Versions and CI
 
-Pins: boto3 1.42.68 (full transitive versions/hashes in `uv.lock`), AWS CLI 2.34.7,
-rclone 1.73.1, MinIO mc release `RELEASE.2025-08-13T08-35-41Z` / source commit
-`7394ce0dd2a8`, PostgreSQL image `postgres:17.6`, Redis image `redis:7.4.12-alpine`. The mc binary archive currently
-returns HTTP 410; the installer builds that pinned Go module, verified by Go's
-checksum database. Its `--version` reports `DEVELOPMENT.GOGET`; `go version -m`
-records the exact source revision (also included in CI artifacts).
+Pins: boto3 1.45.1 (full transitive versions/hashes in `uv.lock`), AWS CLI 2.44.1,
+rclone 1.76.1, MinIO mc release `RELEASE.2025-08-13T08-35-41Z` / source commit
+`7394ce0dd2a8` (the latest open-source mc release), PostgreSQL image `postgres:19.0`,
+Redis image `redis:8.12.2-alpine`. Every client is a prebuilt binary pinned by SHA256:
+`dl.min.io` returns HTTP 410 for open-source mc, so the installer downloads the same release
+binary from its GitHub release; its `--version` reports the release and source commit.
 
 `.github/workflows/e2e.yml` provides a **manual `workflow_dispatch`** workflow with
 11 independent jobs, fail-fast disabled and per-profile HTML/JUnit/client-version
@@ -249,5 +248,5 @@ is enabled; the zero-copy multipart option uses its normal default.
   no `WHEN_REQUIRED` workaround; AWS CLI and boto3 keep normal checksum behavior.
 - [AWS CLI S3 configuration](https://docs.aws.amazon.com/cli/latest/topic/s3-config.html)
 - [boto3 configuration](https://docs.aws.amazon.com/boto3/latest/guide/configuration.html)
-- [rclone S3](https://rclone.org/s3/) and [mc source](https://github.com/minio/mc/tree/RELEASE.2025-08-13T08-35-41Z)
+- [rclone S3](https://rclone.org/s3/) and [mc release](https://github.com/minio/mc/releases/tag/RELEASE.2025-08-13T08-35-41Z)
 - [Linux tmpfs xattrs](https://docs.kernel.org/filesystems/tmpfs.html)

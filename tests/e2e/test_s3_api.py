@@ -5,15 +5,15 @@ https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
 """
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 import hashlib
-from urllib.request import Request, urlopen
 import uuid
 import zlib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from urllib.request import Request, urlopen
 
-from botocore.exceptions import ClientError
 import pytest
+from botocore.exceptions import ClientError
 
 pytestmark = pytest.mark.boto3
 

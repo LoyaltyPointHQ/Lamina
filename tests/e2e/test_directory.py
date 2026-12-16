@@ -4,11 +4,11 @@ Lamina selects Directory buckets through signed creation headers and uses stable
 opaque d1: continuation tokens, including its ListObjects V1 marker extension.
 """
 
-from contextlib import closing
 import uuid
+from contextlib import closing
 
-from botocore.exceptions import ClientError
 import pytest
+from botocore.exceptions import ClientError
 
 pytestmark = pytest.mark.boto3
 

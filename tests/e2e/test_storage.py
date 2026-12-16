@@ -4,15 +4,15 @@ Filesystem cases deliberately use Lamina's documented data-first extension, not
 an AWS feature. Persistence cases exclude volatile data/metadata combinations.
 """
 
-from contextlib import closing
 import base64
 import hashlib
 import os
 import time
 import uuid
+from contextlib import closing
 
-from botocore.exceptions import ClientError
 import pytest
+from botocore.exceptions import ClientError
 
 
 def require_filesystem(server):

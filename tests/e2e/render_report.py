@@ -5,13 +5,12 @@ are the source of displayed results; suite counters are checked independently.
 """
 
 import argparse
-from collections import Counter
-from datetime import datetime, timezone
-from html import escape
-from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
-
+from collections import Counter
+from datetime import UTC, datetime
+from html import escape
+from pathlib import Path
 
 PROFILES = {
     "fs-inline": ("Filesystem", "Filesystem / Inline"),
@@ -247,10 +246,12 @@ def render_case_matrix(cases):
         indexed.setdefault((case["profile"], case_column(case)), []).append((index, case))
     parts = [
         '<section id="case-matrix"><h2>Przypadki × profile</h2>',
-        "<p>Wiersze: testy pogrupowane w kategorie, wraz z wariantami parametrów. "
-        "Kolumny: profile storage. "
-        "Komórka: status i czas. Kliknij status niepowodzenia lub pominięcia, aby zobaczyć szczegóły. "
-        "Tabela jest przewijana; nagłówki profili i nazwy testów pozostają widoczne.</p>",
+        (
+            "<p>Wiersze: testy pogrupowane w kategorie, wraz z wariantami parametrów. "
+            "Kolumny: profile storage. "
+            "Komórka: status i czas. Kliknij status niepowodzenia lub pominięcia, aby zobaczyć szczegóły. "
+            "Tabela jest przewijana; nagłówki profili i nazwy testów pozostają widoczne.</p>"
+        ),
         '<div class="filters"><label>Szukaj testu <input id="query" type="search"></label>',
         '<label>Kategoria <select id="category"><option value="">Wszystkie</option>',
     ]
@@ -267,13 +268,17 @@ def render_case_matrix(cases):
     )
     parts += [f'<option value="{s}">{label}</option>' for s, label in STATUS.items()]
     parts += [
-        "</select></label><p>Filtr statusu wybiera wiersze z pasującym wynikiem; "
-        "pozostałe wyniki pozostają widoczne, przygaszone, do porównania.</p>",
+        (
+            "</select></label><p>Filtr statusu wybiera wiersze z pasującym wynikiem; "
+            "pozostałe wyniki pozostają widoczne, przygaszone, do porównania.</p>"
+        ),
         '<p id="visible" role="status" aria-live="polite"></p></div>',
-        '<div class="scroll matrix-scroll" tabindex="0" role="region" '
-        'aria-label="Macierz wyników testów"><table id="cases">'
-        "<caption>Status i czas dla każdego testu oraz profilu "
-        '(bez JavaScript widoczne są wszystkie)</caption><thead><tr><th scope="col">Test</th>',
+        (
+            '<div class="scroll matrix-scroll" tabindex="0" role="region" '
+            'aria-label="Macierz wyników testów"><table id="cases">'
+            "<caption>Status i czas dla każdego testu oraz profilu "
+            '(bez JavaScript widoczne są wszystkie)</caption><thead><tr><th scope="col">Test</th>'
+        ),
     ]
     for index, profile in enumerate(profiles):
         parts.append(
@@ -333,12 +338,12 @@ def render(source, command=""):
         key: sum(int(s.get(key, "0")) for s in suites)
         for key in ("tests", "failures", "errors", "skipped")
     }
-    observed = dict(
-        tests=len(cases),
-        failures=totals["failed"],
-        errors=totals["error"],
-        skipped=totals["skipped"],
-    )
+    observed = {
+        "tests": len(cases),
+        "failures": totals["failed"],
+        "errors": totals["error"],
+        "skipped": totals["skipped"],
+    }
     complete_counters = bool(suites) and all(
         all(key in suite.attrib for key in declared) for suite in suites
     )
@@ -356,12 +361,14 @@ def render(source, command=""):
         '<!doctype html><html lang="pl"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
         f"<title>Lamina — raport E2E</title><style>{CSS}</style></head><body>",
-        "<header><h1>Lamina — raport E2E</h1><p>Rzeczywisty proces aplikacji, HTTP i klienci "
-        "boto3 / AWS CLI / rclone / MinIO mc.</p></header>",
+        (
+            "<header><h1>Lamina — raport E2E</h1><p>Rzeczywisty proces aplikacji, HTTP i klienci "
+            "boto3 / AWS CLI / rclone / MinIO mc.</p></header>"
+        ),
         f'<p class="warning">{result}</p>',
         f"<p>Źródło: <code>{escape(str(source))}</code><br>",
         f"Znacznik czasu suite z XML: {escape(', '.join(timestamps) or 'brak')}<br>",
-        f"Wygenerowano: {datetime.now(timezone.utc).isoformat()} (UTC)</p>",
+        f"Wygenerowano: {datetime.now(UTC).isoformat()} (UTC)</p>",
         f"<p>Polecenie uruchomienia (przekazane do raportu): <code>{escape(command or 'nie podano')}</code></p>",
         '<section><h2>Wyniki zapisane w JUnit</h2><div class="cards">',
         f"<div>Wpisy testcase: <strong>{len(cases)}</strong></div>",
@@ -373,16 +380,24 @@ def render(source, command=""):
     parts += [
         f"<div>Łączny czas suite: <strong>{duration:.2f} s</strong></div></div>",
         "<p>Dla wielu przebiegów jest to suma ich czasów, nie czas ścienny pracy równoległej.</p>",
-        f"<p>Suma czasów testcase: {sum(c['time'] for c in cases):.2f} s. "
-        "Czas suite obejmuje też narzut uruchomienia.</p>",
-        f"<p>Liczniki suite: {escape(str(declared))}; przeliczone testcase: {escape(str(observed))}. "
-        f"<strong>{'Zgodne.' if consistent else 'Niezgodne lub brak kompletnych liczników suite.'}</strong></p>",
-        "<p>Liczymy wpisy XML, nie unikalne funkcje: pytest może zapisać osobny wpis błędu "
-        "teardown. Wpis z error ma pierwszeństwo nad failure i skipped. XML nie dowodzi "
-        "kompletności planowanego uruchomienia; brak profilu oznacza brak wyników, nie sukces.</p></section>",
+        (
+            f"<p>Suma czasów testcase: {sum(c['time'] for c in cases):.2f} s. "
+            "Czas suite obejmuje też narzut uruchomienia.</p>"
+        ),
+        (
+            f"<p>Liczniki suite: {escape(str(declared))}; przeliczone testcase: {escape(str(observed))}. "
+            f"<strong>{'Zgodne.' if consistent else 'Niezgodne lub brak kompletnych liczników suite.'}</strong></p>"
+        ),
+        (
+            "<p>Liczymy wpisy XML, nie unikalne funkcje: pytest może zapisać osobny wpis błędu "
+            "teardown. Wpis z error ma pierwszeństwo nad failure i skipped. XML nie dowodzi "
+            "kompletności planowanego uruchomienia; brak profilu oznacza brak wyników, nie sukces.</p></section>"
+        ),
         '<section><h2>Macierz storage</h2><div class="scroll"><table><caption>Konfiguracje i wyniki</caption>',
-        "<thead><tr><th>Profil</th><th>Dane</th><th>Metadane</th><th>Wpisy</th>"
-        "<th>OK</th><th>FAIL</th><th>ERROR</th><th>Pominięte</th></tr></thead><tbody>",
+        (
+            "<thead><tr><th>Profil</th><th>Dane</th><th>Metadane</th><th>Wpisy</th>"
+            "<th>OK</th><th>FAIL</th><th>ERROR</th><th>Pominięte</th></tr></thead><tbody>"
+        ),
     ]
     for profile, (data, metadata) in {
         **PROFILES,
@@ -394,11 +409,15 @@ def render(source, command=""):
             f"<td>{data}</td><td>{metadata}</td>{count_cells(selected)}</tr>"
         )
     parts += [
-        "</tbody></table></div><p>SQL przechowuje metadane, nie dane obiektów. "
-        "InMemory + Xattr nie jest prawidłową kombinacją: Xattr wymaga fizycznych plików. "
-        "Profil fs-xattr wymaga rzeczywistej próby zapisu/odczytu user.* w /tmp.</p></section>",
-        "<section><h2>Co jest testowane</h2><p>Opis zakresu zestawu; wyniki poniżej określają, "
-        "które przypadki faktycznie zapisano i z jakim rezultatem.</p><dl>",
+        (
+            "</tbody></table></div><p>SQL przechowuje metadane, nie dane obiektów. "
+            "InMemory + Xattr nie jest prawidłową kombinacją: Xattr wymaga fizycznych plików. "
+            "Profil fs-xattr wymaga rzeczywistej próby zapisu/odczytu user.* w /tmp.</p></section>"
+        ),
+        (
+            "<section><h2>Co jest testowane</h2><p>Opis zakresu zestawu; wyniki poniżej określają, "
+            "które przypadki faktycznie zapisano i z jakim rezultatem.</p><dl>"
+        ),
     ]
     for module, description in SCOPE.items():
         selected = [c for c in cases if c["module"].split(".")[-1] == module]
@@ -406,22 +425,24 @@ def render(source, command=""):
             f"<dt><strong>{module}.py</strong> — {len(selected)} wpisów</dt><dd>{description}</dd>"
         )
     parts += [
-        "</dl><h3>Koordynacja</h3><p>Domyślnie wszystkie profile działają z koordynatorem "
-        "Redis: jeden jednorazowy kontener na całą sesję, osobny prefiks kluczy per profil "
-        "(<code>--coordinator InMemory</code> wyłącza Redisa).</p>"
-        "<h3>Poza zakresem</h3><p>Wiele replik, awarie Redisa, NFS/CIFS, "
-        "TLS/HTTP2, wdrożenie i Helm, awarie sieci oraz długotrwałe duże obciążenie. "
-        "Zadania tła cleanup i lifecycle expiration są wyłączone: badamy konfigurację "
-        "lifecycle, nie czasowe wygasanie. Directory oznacza rozszerzenie Laminy, "
-        "nie pełny AWS S3 Express / CreateSession. Nie jest to certyfikacja całego S3.</p>"
-        "<h3>Izolacja</h3><p>Harness tworzy własny storage i pliki klientów pod "
-        "/tmp/lamina-e2e-* i sprząta je w finalizerach; PostgreSQL i Redis są jednorazowymi "
-        "kontenerami. Sam XML nie stanowi niezależnego dowodu posprzątania hosta.</p>"
-        "<h3>Wersje i odtwarzalność</h3><p>Wersje zależności są przypięte w "
-        "<code>tests/e2e/pyproject.toml</code>, <code>tests/e2e/uv.lock</code> oraz "
-        "<code>tests/e2e/install-clients.sh</code>. XML nie potwierdza wersji "
-        "faktycznie zainstalowanych programów; instrukcje i granice zestawu opisuje "
-        "<code>tests/e2e/README.md</code>.</p></section>",
+        (
+            "</dl><h3>Koordynacja</h3><p>Domyślnie wszystkie profile działają z koordynatorem "
+            "Redis: jeden jednorazowy kontener na całą sesję, osobny prefiks kluczy per profil "
+            "(<code>--coordinator InMemory</code> wyłącza Redisa).</p>"
+            "<h3>Poza zakresem</h3><p>Wiele replik, awarie Redisa, NFS/CIFS, "
+            "TLS/HTTP2, wdrożenie i Helm, awarie sieci oraz długotrwałe duże obciążenie. "
+            "Zadania tła cleanup i lifecycle expiration są wyłączone: badamy konfigurację "
+            "lifecycle, nie czasowe wygasanie. Directory oznacza rozszerzenie Laminy, "
+            "nie pełny AWS S3 Express / CreateSession. Nie jest to certyfikacja całego S3.</p>"
+            "<h3>Izolacja</h3><p>Harness tworzy własny storage i pliki klientów pod "
+            "/tmp/lamina-e2e-* i sprząta je w finalizerach; PostgreSQL i Redis są jednorazowymi "
+            "kontenerami. Sam XML nie stanowi niezależnego dowodu posprzątania hosta.</p>"
+            "<h3>Wersje i odtwarzalność</h3><p>Wersje zależności są przypięte w "
+            "<code>tests/e2e/pyproject.toml</code>, <code>tests/e2e/uv.lock</code> oraz "
+            "<code>tests/e2e/install-clients.sh</code>. XML nie potwierdza wersji "
+            "faktycznie zainstalowanych programów; instrukcje i granice zestawu opisuje "
+            "<code>tests/e2e/README.md</code>.</p></section>"
+        ),
         "<section><h2>Niepowodzenia i powody pominięć</h2>",
     ]
     for status in ("failed", "error", "skipped"):

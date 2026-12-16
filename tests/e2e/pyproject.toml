@@ -2,10 +2,10 @@
 name = "lamina-e2e"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["boto3==1.42.68", "pytest==9.0.2"]
+dependencies = ["boto3==1.45.1", "pytest==9.2.0"]
 
 [dependency-groups]
-dev = ["ruff==0.15.6"]
+dev = ["ruff==0.17.7"]
 
 [tool.pytest.ini_options]
 testpaths = ["."]

@@ -3,8 +3,8 @@
 from contextlib import closing
 from urllib.request import urlopen
 
-from botocore.exceptions import ClientError
 import pytest
+from botocore.exceptions import ClientError
 
 pytestmark = pytest.mark.boto3
 

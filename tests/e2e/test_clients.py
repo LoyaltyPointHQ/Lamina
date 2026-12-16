@@ -10,8 +10,8 @@ import hashlib
 import json
 import uuid
 
-from botocore.exceptions import ClientError
 import pytest
+from botocore.exceptions import ClientError
 
 pytestmark = pytest.mark.cli
 

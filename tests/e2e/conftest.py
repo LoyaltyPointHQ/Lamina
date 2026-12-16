@@ -6,29 +6,29 @@ By default one ephemeral Redis container serves the whole session as the storage
 coordinator; each profile gets its own key prefix.
 """
 
-from contextlib import closing, contextmanager
-from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import shutil
 import subprocess
 import tempfile
 import time
+import uuid
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
-import uuid
 
 import boto3
+import pytest
 from botocore import UNSIGNED
 from botocore.config import Config
-import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-REDIS_IMAGE = "docker.io/library/redis:7.4.12-alpine"
-POSTGRES_IMAGE = "docker.io/library/postgres:17.6"
+REDIS_IMAGE = "docker.io/library/redis:8.12.2-alpine"
+POSTGRES_IMAGE = "docker.io/library/postgres:19.0"
 
 
 @dataclass(frozen=True)
@@ -175,6 +175,7 @@ def lamina_dll(request):
     else:
         result = subprocess.run(
             ["dotnet", "build", str(REPO / "Lamina/Lamina.csproj"), "-c", "Release", "--nologo"],
+            check=False,
             cwd=REPO,
             capture_output=True,
             text=True,
@@ -191,7 +192,7 @@ def lamina_dll(request):
 def remove_container(engine, name):
     # Exact UUID-owned name only; never prune volumes or stop unrelated containers.
     result = subprocess.run(
-        [engine, "rm", "--force", name], capture_output=True, text=True, timeout=30
+        [engine, "rm", "--force", name], check=False, capture_output=True, text=True, timeout=30
     )
     if result.returncode and "no such" not in result.stderr.lower():
         pytest.fail(f"Could not remove E2E container {name}: {result.stderr}")
@@ -250,6 +251,7 @@ def redis(request):
         while time.monotonic() < deadline:
             ready = subprocess.run(
                 [engine, "exec", name, "redis-cli", "ping"],
+                check=False,
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -310,6 +312,7 @@ def postgres(storage, root, engine):
         while time.monotonic() < deadline:
             ready = subprocess.run(
                 [engine, "exec", name, "pg_isready", "-U", "postgres", "-d", "lamina"],
+                check=False,
                 capture_output=True,
                 timeout=10,
             )
@@ -618,6 +621,7 @@ class Cli:
         try:
             result = subprocess.run(
                 [executable, *flags[client], *map(str, args)],
+                check=False,
                 cwd=self.root,
                 env=self.env,
                 capture_output=True,
