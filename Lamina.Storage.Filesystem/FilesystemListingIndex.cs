@@ -76,7 +76,7 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             || _settings.SizeLimit <= 0 || _settings.MaxConcurrentBuilds <= 0)
             throw new ArgumentException("Listing index expiration, size and concurrency limits must be positive.", nameof(settings));
         _clock = clock ?? TimeProvider.System;
-        _scans = scans ?? new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings { MaxConcurrency = _settings.MaxConcurrentBuilds }));
+        _scans = scans ?? new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings()));
     }
 
     public bool Enabled => _settings.Enabled;
@@ -101,88 +101,88 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             return WithOutcome(await ScanFallbackAsync(scan, cancellationToken), "fallback_disabled");
         var cachedQuery = indexQuery ?? query;
         var key = new QueryKey(bucket, cachedQuery.Prefix, cachedQuery.Delimiter, cachedQuery.Order);
-        State state;
-        bool owner = false;
-        lock (_sync)
+        // Every request is served by an index, a build it joined or a build of its own; there is
+        // no scan that does not build. Builds queue for scan admission (bounded by the scan
+        // coordinator, which rejects with SlowDown when its queue is full). A request whose
+        // joined build was discarded, and whose page the owner's scan did not compute, retries:
+        // it joins the next build or owns it. Every round completes at least the owner.
+        while (true)
         {
-            if (_states.TryGetValue(key, out var cached))
+            _shutdown.Token.ThrowIfCancellationRequested();
+            State state;
+            bool owner = false;
+            lock (_sync)
             {
-                if (GetExpirationReason(cached) is { } expiration) Remove(cached, expiration);
-                else if (cached.Entries != null)
+                if (_states.TryGetValue(key, out var cached))
                 {
-                    Hits.Add(1);
-                    cached.Used = _clock.GetTimestamp();
-                    return Page(cached.Entries, query, new ListingStatistics { IndexOutcome = "hit" });
+                    if (GetExpirationReason(cached) is { } expiration) Remove(cached, expiration);
+                    else if (cached.Entries != null)
+                    {
+                        Hits.Add(1);
+                        cached.Used = _clock.GetTimestamp();
+                        return Page(cached.Entries, query, new ListingStatistics { IndexOutcome = "hit" });
+                    }
                 }
-            }
-            if (!_states.TryGetValue(key, out state!))
-            {
-                if (_pending.Count >= _settings.MaxConcurrentBuilds)
-                {
-                    state = null!; // Saturated: use bounded scanner, do not queue another cache build.
-                }
-                else
+                if (!_states.TryGetValue(key, out state!))
                 {
                     state = new State { Key = key, OwnerQuery = query, Exists = exists, Started = _clock.GetTimestamp(), Used = _clock.GetTimestamp(), Cancellation = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token) };
                     _states.Add(key, state);
                     if (!Reserve(state, 512 + bucket.Length * 2L + query.Prefix.Length * 2L + (query.Delimiter?.Length ?? 0) * 2L + (query.After?.Name.Length ?? 0) * 2L))
                         Remove(state, ListingIndexRemovalReason.BudgetExhausted);
                     owner = true;
-                    state.Task = Task.Run(() => BuildAsync(state, indexScan ?? scan));
-                    _pending.Add(state.Task);
-                    _ = state.Task.ContinueWith(task =>
+                    var build = state;
+                    build.Task = Task.Run(() => BuildAsync(build, indexScan ?? scan));
+                    _pending.Add(build.Task);
+                    _ = build.Task.ContinueWith(task =>
                     {
                         lock (_sync)
                         {
                             _pending.Remove(task);
-                            state.Cancellation.Dispose();
+                            build.Cancellation.Dispose();
                         }
                         _ = task.Exception; // Observe faults even if every waiter disconnected.
                     }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 }
+                state.Waiters++;
             }
-            if (state != null) state.Waiters++;
-        }
-        if (state == null)
-        {
-            Fallbacks.Add(1, new KeyValuePair<string, object?>("reason", "build_saturation"));
-            return WithOutcome(await ScanFallbackAsync(scan, cancellationToken), "fallback_build_saturation");
-        }
-        BuildResult result;
-        try { result = await state.Task!.WaitAsync(cancellationToken); }
-        finally
-        {
-            lock (_sync)
+            BuildResult result;
+            try { result = await state.Task!.WaitAsync(cancellationToken); }
+            finally
             {
-                state.Waiters--;
-                if (state.Waiters == 0 && !state.Task!.IsCompleted)
+                lock (_sync)
                 {
-                    Remove(state, _shutdown.IsCancellationRequested ? ListingIndexRemovalReason.Shutdown : ListingIndexRemovalReason.NoWaiters);
-                    state.Cancellation.Cancel();
+                    state.Waiters--;
+                    if (state.Waiters == 0 && !state.Task!.IsCompleted)
+                    {
+                        Remove(state, _shutdown.IsCancellationRequested ? ListingIndexRemovalReason.Shutdown : ListingIndexRemovalReason.NoWaiters);
+                        state.Cancellation.Cancel();
+                    }
                 }
             }
-        }
-        ListingIndexRemovalReason cause;
-        lock (_sync)
-        {
-            if (state.RemovedFor is { } removed) cause = removed;
-            else if (GetExpirationReason(state) is { } expired)
+            ListingIndexRemovalReason cause;
+            lock (_sync)
             {
-                // A build can expire between publication and the waiter reacquiring the lock.
-                Remove(state, expired);
-                cause = expired;
+                if (state.RemovedFor is { } removed) cause = removed;
+                else if (GetExpirationReason(state) is { } expired)
+                {
+                    // A build can expire between publication and the waiter reacquiring the lock.
+                    Remove(state, expired);
+                    cause = expired;
+                }
+                else
+                {
+                    state.Used = _clock.GetTimestamp();
+                    return WithOutcome(Page(state.Entries!, query, owner ? DetachStatistics(result.Fallback.Statistics) : new ListingStatistics()), owner ? "build" : "shared_build");
+                }
             }
-            else
+            // The owner's scan computed its own bounded page; identical waiters reuse it.
+            if (owner || SamePage(state.OwnerQuery, query))
             {
-                state.Used = _clock.GetTimestamp();
-                return WithOutcome(Page(state.Entries!, query, owner ? DetachStatistics(result.Fallback.Statistics) : new ListingStatistics()), owner ? "build" : "shared_build");
+                Fallbacks.Add(1, new KeyValuePair<string, object?>("reason", cause.Label));
+                return WithOutcome(Detach(result.Fallback, owner), cause.FallbackPath);
             }
+            cancellationToken.ThrowIfCancellationRequested();
         }
-        // Identical waiters reuse the one bounded page without duplicating the owner's scan work.
-        Fallbacks.Add(1, new KeyValuePair<string, object?>("reason", cause.Label));
-        return WithOutcome(SamePage(state.OwnerQuery, query)
-            ? Detach(result.Fallback, owner)
-            : await ScanFallbackAsync(scan, cancellationToken), cause.FallbackPath);
     }
 
     private static bool SamePage(ListingQuery left, ListingQuery right) =>

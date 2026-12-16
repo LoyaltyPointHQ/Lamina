@@ -71,7 +71,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
     }
 
     [Fact]
-    public async Task DiscardedBuild_DifferentPageDoesNotReuseOwnerFallback()
+    public async Task DiscardedBuild_DifferentPageRetriesAsItsOwnBuild()
     {
         await using var index = NewIndex();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -87,8 +87,9 @@ public sealed class FilesystemListingIndexTests : IDisposable
         var first = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), Scan, _ => true, CancellationToken.None);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var next = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose,
-            after: new ListingPosition(ListingOrder.Lexicographical, "a")), (_, _) =>
+            after: new ListingPosition(ListingOrder.Lexicographical, "a")), (observer, _) =>
         {
+            Assert.NotNull(observer); // The retry builds; it is not a scan without an index.
             Interlocked.Increment(ref scans);
             return (new ListingCandidates([new("b", false)], new() { ScannedEntries = 3 }), true);
         }, _ => true, CancellationToken.None);
@@ -97,6 +98,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
         Assert.Equal("b", Assert.Single((await next).Entries).Name);
         Assert.Equal(7, (await first).Statistics.ScannedEntries);
         Assert.Equal(3, (await next).Statistics.ScannedEntries);
+        Assert.Equal("fallback_symlink", (await next).Statistics.IndexOutcome);
         Assert.Equal(2, scans);
     }
 
@@ -539,7 +541,7 @@ public sealed class FilesystemListingIndexTests : IDisposable
     }
 
     [Fact]
-    public async Task SaturatedBuilders_QueueFallbackUntilScanCapacityAvailable()
+    public async Task SaturatedScans_QueueBuildInsteadOfScanningWithoutIndex()
     {
         using var measurements = new ListingMeasurements();
         await using var index = NewIndex();
@@ -556,20 +558,29 @@ public sealed class FilesystemListingIndexTests : IDisposable
         var second = index.GetAsync("b", new ListingQuery(BucketType.GeneralPurpose), Block, _ => true, CancellationToken.None);
         await entered.WaitAsync(TimeSpan.FromSeconds(5));
         await entered.WaitAsync(TimeSpan.FromSeconds(5));
-        Task<ListingCandidates>? third = null;
+        var scans = 0;
+        Task<ListingCandidates>? third = null, fourth = null;
         try
         {
-            third = index.GetAsync("c", new ListingQuery(BucketType.GeneralPurpose), (observer, _) =>
+            (ListingCandidates, bool) Build(ListingEntryObserver? observer, CancellationToken _)
             {
-                Assert.Null(observer);
+                Assert.NotNull(observer);
+                Interlocked.Increment(ref scans);
+                observer!("c/x".AsSpan(), false);
                 return (new ListingCandidates([], new()), false);
-            }, _ => true, CancellationToken.None);
+            }
+            third = index.GetAsync("c", new ListingQuery(BucketType.GeneralPurpose), Build, _ => true, CancellationToken.None);
+            fourth = index.GetAsync("c", new ListingQuery(BucketType.GeneralPurpose, maxKeys: 1), Build, _ => true, CancellationToken.None);
             Assert.False(third.IsCompleted);
+            Assert.False(fourth.IsCompleted);
         }
         finally { release.SetResult(); }
         await Task.WhenAll(first, second);
-        Assert.Equal("fallback_build_saturation", (await third!).Statistics.IndexOutcome);
-        Assert.Equal((1L, "build_saturation"), Assert.Single(measurements.Fallbacks));
+        Assert.Equal("build", (await third!).Statistics.IndexOutcome);
+        Assert.Equal("shared_build", (await fourth!).Statistics.IndexOutcome);
+        Assert.Equal(1, scans);
+        Assert.Equal("c/x", Assert.Single((await fourth).Entries).Name);
+        Assert.Empty(measurements.Fallbacks);
         Assert.Empty(measurements.Removals);
     }
 

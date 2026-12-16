@@ -57,7 +57,7 @@ internal static class MetricCatalog
         Add("listing.index.builds", "Index builds admitted.");
         Add("listing.index.shared_waiters", "Requests waiting for a shared Redis LIST index build.");
         Add("listing.index.shared_wait_rejected", "Requests rejected because the shared Redis LIST wait queue is full.");
-        Add("listing.index.fallbacks", "Requests taking the index fallback path, by cause (including build saturation without a removal).", "reason");
+        Add("listing.index.fallbacks", "Requests served without an index after their build was discarded or bypassed, by cause.", "reason");
         Add("listing.index.removals", "In-memory listing index generations discarded, counted once regardless of the number of waiting requests.", "reason", "state");
         Add("listing.index.redis_mutation_unconfirmed", "Shared LIST mutation markers whose creation or completion was not confirmed.", "phase");
         Add("listing.index.estimated_bytes", "Estimated memory retained by the listing index.");
