@@ -2,8 +2,8 @@ apiVersion: v2
 name: lamina-chart
 description: S3-compatible storage API service with support for Kubernetes and OpenShift
 type: application
-version: 1.13.1
-appVersion: "1.13.1"
+version: 1.14.0
+appVersion: "1.14.0"
 keywords:
   - s3
   - storage
