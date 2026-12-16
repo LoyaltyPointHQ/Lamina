@@ -1332,6 +1332,61 @@ public sealed class FilesystemListingIndexTests : IDisposable
         Assert.Equal("hit", actual.Statistics.IndexOutcome);
     }
 
+    [Theory]
+    [InlineData("", "-", 1)]
+    [InlineData("", "-", 1000)]
+    [InlineData("dir/a", "-", 2)]
+    [InlineData("dir/", "--", 1)]
+    [InlineData("", "r/", 3)]
+    public async Task UnusualDelimiter_RollsUpSharedFullKeyIndexLikeColdScanner(string prefix, string delimiter, int maxKeys)
+    {
+        using var measurements = new ListingMeasurements();
+        foreach (var key in new[] { "a-1", "a-2", "a--3", "b", "b-x", "dir/a-1", "dir/a-2/x", "dir/ab", "dir/a--b", "dir/a--c-d", "dir/sub/a-1", "z-" })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(_root, "bucket", key))!);
+            File.WriteAllText(Path.Combine(_root, "bucket", key), "x");
+        }
+        var indexed = CreateStorage(metadataMode: MetadataStorageMode.SeparateDirectory);
+        var scanner = CreateStorage(enabled: false, metadataMode: MetadataStorageMode.SeparateDirectory);
+
+        async Task<(List<ListingEntry> Entries, List<string> Outcomes)> ListAll(FilesystemObjectDataStorage storage)
+        {
+            var entries = new List<ListingEntry>();
+            var outcomes = new List<string>();
+            ListingPosition? after = null;
+            while (true)
+            {
+                var page = await storage.ListDataCandidatesAsync("bucket",
+                    new ListingQuery(BucketType.GeneralPurpose, prefix, delimiter, after, maxKeys));
+                outcomes.Add(page.Statistics.IndexOutcome!);
+                entries.AddRange(page.Entries.Take(maxKeys));
+                if (page.Entries.Count <= maxKeys) return (entries, outcomes);
+                after = new ListingPosition(ListingOrder.Lexicographical, page.Entries[maxKeys - 1].Name);
+            }
+        }
+
+        var expected = (await ListAll(scanner)).Entries;
+        var first = await ListAll(indexed);
+        Assert.Equal(expected, first.Entries);
+        Assert.Equal("build", first.Outcomes[0]);
+        Assert.All(first.Outcomes.Skip(1), outcome => Assert.Equal("hit", outcome));
+
+        await using (var write = await indexed.BeginWriteAsync("bucket", prefix + "new" + delimiter + "x"))
+        {
+            await write.Stream.WriteAsync(new byte[] { 1 });
+            using var prepared = await write.SealAsync();
+            await indexed.CommitPreparedDataAsync(prepared);
+        }
+        var afterWrite = await ListAll(indexed);
+        Assert.Equal((await ListAll(scanner)).Entries, afterWrite.Entries);
+        Assert.All(afterWrite.Outcomes, outcome => Assert.Equal("hit", outcome));
+        Assert.Empty(measurements.Removals);
+
+        // The rolled-up scope shares the full-key index of listings without a delimiter.
+        var plain = await indexed.ListDataCandidatesAsync("bucket", new ListingQuery(BucketType.GeneralPurpose, prefix));
+        Assert.Equal("hit", plain.Statistics.IndexOutcome);
+    }
+
     [Fact]
     public async Task OversizedDelimiter_IsChargedEvenForEmptyIndex()
     {

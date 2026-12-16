@@ -129,7 +129,7 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
                     {
                         Hits.Add(1);
                         cached.Used = _clock.GetTimestamp();
-                        return Page(cached.Entries, query, new ListingStatistics { IndexOutcome = "hit" });
+                        return Page(cached.Entries, query, cached.Key.Delimiter, new ListingStatistics { IndexOutcome = "hit" });
                     }
                 }
                 if (!_states.TryGetValue(key, out state!))
@@ -181,7 +181,7 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
                 else
                 {
                     state.Used = _clock.GetTimestamp();
-                    return WithOutcome(Page(state.Entries!, query, owner ? DetachStatistics(result.Fallback.Statistics) : new ListingStatistics()), owner ? "build" : "shared_build");
+                    return WithOutcome(Page(state.Entries!, query, state.Key.Delimiter, owner ? DetachStatistics(result.Fallback.Statistics) : new ListingStatistics()), owner ? "build" : "shared_build");
                 }
             }
             // The owner's scan computed its own bounded page; identical waiters reuse it.
@@ -562,28 +562,61 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             return compared != 0 ? compared : ListingNameComparer.Compare(a.Name, b.Name);
         });
 
-    private static ListingCandidates Page(List<ListingEntry> entries, ListingQuery query, ListingStatistics statistics)
+    private static ListingCandidates Page(List<ListingEntry> entries, ListingQuery query, string? scopeDelimiter, ListingStatistics statistics)
     {
+        var comparer = Comparer(query.Order);
         var start = 0;
         if (query.After != null)
         {
-            var found = entries.BinarySearch(new ListingEntry(query.After.Name, false), Comparer(query.Order));
+            var found = entries.BinarySearch(new ListingEntry(query.After.Name, false), comparer);
             start = found < 0 ? ~found : found + 1;
         }
         // Lexicographical prefixes form a contiguous range. Directory hash ordering
         // requires filtering the sorted sequence without changing its order.
         if (query.Order == ListingOrder.Lexicographical && query.Prefix.Length > 0)
         {
-            var found = entries.BinarySearch(new ListingEntry(query.Prefix, false), Comparer(query.Order));
+            var found = entries.BinarySearch(new ListingEntry(query.Prefix, false), comparer);
             start = Math.Max(start, found < 0 ? ~found : found);
         }
+        // A delimiter the scope does not group by is applied here to the full keys. Such
+        // scopes are lexicographical, where the keys of one common prefix are contiguous.
+        var rollUp = query.Delimiter != null && query.Delimiter != scopeDelimiter
+            ? query.Delimiter : null;
         var selected = new List<ListingEntry>();
         for (var i = start; i < entries.Count && selected.Count < query.CandidateLimit; i++)
         {
-            if (entries[i].Name.StartsWith(query.Prefix, StringComparison.Ordinal)) selected.Add(entries[i]);
-            else if (query.Order == ListingOrder.Lexicographical && query.Prefix.Length > 0) break;
+            var name = entries[i].Name;
+            if (!name.StartsWith(query.Prefix, StringComparison.Ordinal))
+            {
+                if (query.Order == ListingOrder.Lexicographical && query.Prefix.Length > 0) break;
+                continue;
+            }
+            var offset = rollUp == null ? -1 : name.AsSpan(query.Prefix.Length).IndexOf(rollUp, StringComparison.Ordinal);
+            if (offset < 0)
+            {
+                selected.Add(entries[i]);
+                continue;
+            }
+            var commonPrefix = name[..(query.Prefix.Length + offset + rollUp!.Length)];
+            i = EndOfPrefixRange(entries, i, commonPrefix) - 1;
+            // The cursor may be this common prefix itself: its keys follow it.
+            if (query.After == null || ListingNameComparer.Compare(commonPrefix, query.After.Name) > 0)
+                selected.Add(new ListingEntry(commonPrefix, true));
         }
         statistics.PeakCandidates = selected.Count;
         return new ListingCandidates(selected, statistics);
+    }
+
+    /// <summary>The first index at or after <paramref name="from"/> whose name does not start with the prefix.</summary>
+    private static int EndOfPrefixRange(List<ListingEntry> entries, int from, string prefix)
+    {
+        int low = from, high = entries.Count;
+        while (low < high)
+        {
+            var middle = low + (high - low) / 2;
+            if (entries[middle].Name.StartsWith(prefix, StringComparison.Ordinal)) low = middle + 1;
+            else high = middle;
+        }
+        return low;
     }
 }

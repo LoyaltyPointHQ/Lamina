@@ -570,7 +570,9 @@ public class FilesystemObjectDataStorage : IObjectDataStorage, IFileBackedObject
             Func<bool>? isAbandoned, CancellationToken token)
         {
             var started = Stopwatch.GetTimestamp();
-            var sharedPrefixScan = scanQuery.Prefix != query.Prefix;
+            // A canonical scope scan (another prefix, or no delimiter for a rolled-up delimiter)
+            // feeds the index its raw names while selecting the owner's page.
+            var sharedPrefixScan = scanQuery.Prefix != query.Prefix || scanQuery.Delimiter != query.Delimiter;
             var selector = new ListingPageSelector(query, observer: sharedPrefixScan ? null : observer);
             try
             {

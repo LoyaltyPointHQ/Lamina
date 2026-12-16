@@ -15,7 +15,8 @@ internal sealed class LocalListingStrategy(FilesystemListingIndex index, ILogger
         var scope = ListingScope.Create(query, exactDirectoryPrefix: false);
         return index.GetAsync(bucketPath, query, (observer, abandon, token) => scan(query, observer, abandon, token),
             exists, cancellationToken, scope,
-            scope.Prefix == query.Prefix ? null : (observer, abandon, token) => scan(scope, observer, abandon, token));
+            scope.Prefix == query.Prefix && scope.Delimiter == query.Delimiter ? null
+                : (observer, abandon, token) => scan(scope, observer, abandon, token));
     }
 
     public ValueTask<IFilesystemMutationScope> BeginMutationAsync(FilesystemMutation mutation, CancellationToken cancellationToken) =>
@@ -125,9 +126,16 @@ internal sealed class SharedListingStrategy(ISharedFilesystemListingIndex index)
 
 internal static class ListingScope
 {
+    /// <summary>
+    /// The canonical scope whose index serves <paramref name="query"/>. A delimiter other than '/'
+    /// (general purpose buckets only) is served from the full-key index of the prefix directory
+    /// and rolled up when a page is read, so that writes update it like any other scope.
+    /// </summary>
     internal static ListingQuery Create(ListingQuery query, bool exactDirectoryPrefix)
     {
         var directory = query.Order == ListingOrder.DirectoryHashV1;
+        if (!directory && query.Delimiter is not (null or "/"))
+            return new ListingQuery(BucketType.GeneralPurpose, query.Prefix[..(query.Prefix.LastIndexOf('/') + 1)]);
         var prefix = query.Delimiter is null or "/" && !(directory && exactDirectoryPrefix)
             ? query.Prefix[..(query.Prefix.LastIndexOf('/') + 1)]
             : query.Prefix;
