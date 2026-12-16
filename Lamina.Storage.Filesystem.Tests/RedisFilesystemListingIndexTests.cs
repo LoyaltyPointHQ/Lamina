@@ -175,16 +175,20 @@ public sealed class RedisFilesystemListingIndexTests
         var query = new ListingQuery(BucketType.GeneralPurpose);
         await Get(redis.A, Bucket, query, query, ["old"]);
         var first = await redis.A.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None);
+        Task<ListingCandidates> during;
         try
         {
             await using (await redis.B.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None)) { }
-            var during = await FallbackOnly(redis.B, Bucket, query, ["new"]);
-            Assert.Equal("new", Assert.Single(during.Entries).Name);
+            // The first writer's marker remains: the listing waits for it.
+            during = Get(redis.B, Bucket, query, query, ["new"]);
+            await Task.Delay(300);
+            Assert.False(during.IsCompleted);
         }
         finally { await first.DisposeAsync(); }
-
-        await Get(redis.B, Bucket, query, query, ["final"]);
-        Assert.Equal("final", Assert.Single((await GetWithoutScan(redis.A, Bucket, query, query)).Entries).Name);
+        var built = await during.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("new", Assert.Single(built.Entries).Name);
+        Assert.Equal("build", built.Statistics.IndexOutcome);
+        Assert.Equal("new", Assert.Single((await GetWithoutScan(redis.A, Bucket, query, query)).Entries).Name);
     }
 
     [RedisFact]
@@ -195,10 +199,15 @@ public sealed class RedisFilesystemListingIndexTests
         var query = new ListingQuery(BucketType.GeneralPurpose);
         await Get(redis.A, target, query, query, ["old"]);
 
+        Task<ListingCandidates> during;
         await using (await redis.B.BeginMutationAsync("alias", volumeWide: true, CancellationToken.None))
-            Assert.Equal("now", Assert.Single((await FallbackOnly(redis.A, target, query, ["now"])).Entries).Name);
+        {
+            during = Get(redis.A, target, query, query, ["now"]);
+            await Task.Delay(300);
+            Assert.False(during.IsCompleted);
+        }
 
-        Assert.Equal("now", Assert.Single((await Get(redis.A, target, query, query, ["now"])).Entries).Name);
+        Assert.Equal("now", Assert.Single((await during.WaitAsync(TimeSpan.FromSeconds(10))).Entries).Name);
         Assert.Equal("now", Assert.Single((await GetWithoutScan(redis.B, target, query, query)).Entries).Name);
     }
 
@@ -231,14 +240,17 @@ public sealed class RedisFilesystemListingIndexTests
         var query = new ListingQuery(BucketType.GeneralPurpose);
         await using var oldMutation = await redis.A.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None);
         Assert.True(await redis.Database.KeyDeleteAsync(redis.ActiveKey));
+        Task<ListingCandidates> during;
         await using (await redis.B.BeginMutationAsync(Bucket, volumeWide: false, CancellationToken.None))
         {
             await oldMutation.DisposeAsync();
-            var during = await FallbackOnly(redis.A, Bucket, query, ["still-writing"]);
-            Assert.Equal("fallback_redis_mutation_in_progress", during.Statistics.IndexOutcome);
+            // The other writer's marker remains: the listing waits for it instead of scanning.
+            during = Get(redis.A, Bucket, query, query, ["finished"]);
+            await Task.Delay(300);
+            Assert.False(during.IsCompleted);
         }
 
-        Assert.Equal("build", (await Get(redis.A, Bucket, query, query, ["finished"])).Statistics.IndexOutcome);
+        Assert.Equal("build", (await during.WaitAsync(TimeSpan.FromSeconds(10))).Statistics.IndexOutcome);
     }
 
     [RedisFact]

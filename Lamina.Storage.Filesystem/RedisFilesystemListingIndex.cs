@@ -245,14 +245,15 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
                             fallback = "redis_unavailable";
                         }
                     }
-                    else if (status == "dirty") fallback = "redis_mutation_in_progress";
                     else if (status == "uncacheable")
                     {
                         var reason = (string?)reply![1];
                         fallback = reason is "symlink" or "budget_exhausted" or "redis_unsupported_name"
                             ? reason : "redis_unavailable";
                     }
-                    else if (status != "busy") fallback = "redis_unavailable";
+                    // A coarse mutation in progress ("dirty") is waited for like a build of another
+                    // replica ("busy"): the listing then builds or reads the current generation.
+                    else if (status is not ("busy" or "dirty")) fallback = "redis_unavailable";
                 }
                 finally { admission?.Dispose(); }
 

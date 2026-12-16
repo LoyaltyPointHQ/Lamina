@@ -538,7 +538,7 @@ public sealed class RedisFilesystemListingRegressionTests
     }
 
     [RedisFact]
-    public async Task DirtyScopeListsCurrentDataWithoutWaitingForStaleBuild()
+    public async Task DirtyScopeWaitsForTheMutationAndBuildsCurrentData()
     {
         await using var redis = await Replicas.ConnectAsync();
         using var testDeadline = new CancellationTokenSource(TestTimeout);
@@ -557,17 +557,19 @@ public sealed class RedisFilesystemListingRegressionTests
         try
         {
             await entered.Task.WaitAsync(testDeadline.Token);
+            Task<ListingCandidates> current;
             await using (await redis.B.BeginMutationAsync(Bucket, volumeWide: false, testDeadline.Token))
             {
-                var current = await redis.B.GetAsync(Bucket, Scope, Scope, ScanPage, UnexpectedScan, testDeadline.Token);
-                Assert.Equal("fallback_redis_mutation_in_progress", current.Statistics.IndexOutcome);
-                Assert.Equal(new[] { "dir/a", "dir/b", "dir/c" }, current.Entries.Select(entry => entry.Name));
+                // No scan without an index while the coarse mutation runs: the listing waits.
+                current = redis.B.GetAsync(Bucket, Scope, Scope, UnexpectedScan, ScanPage, testDeadline.Token);
+                await Task.Delay(300, testDeadline.Token);
+                Assert.False(current.IsCompleted);
                 Assert.False(stale.IsCompleted);
             }
 
             release.TrySetResult();
             await stale.WaitAsync(testDeadline.Token);
-            var rebuilt = await redis.B.GetAsync(Bucket, Scope, Scope, UnexpectedScan, ScanPage, testDeadline.Token);
+            var rebuilt = await current.WaitAsync(testDeadline.Token);
             Assert.Equal("build", rebuilt.Statistics.IndexOutcome);
             Assert.Equal(new[] { "dir/a", "dir/b", "dir/c" }, rebuilt.Entries.Select(entry => entry.Name));
         }
