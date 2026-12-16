@@ -8,6 +8,11 @@
       "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/chrome-devtools-mcp@sha256:bb8c8ed6f6fe1dba5f9cfc1d0a430024e597cd06f029b8954219bb572fa5f542",
       "version": "1.0.7"
     },
+    "registry.kolosowscy.pl/tomek/sandboxkit/claude:1": {
+      "integrity": "sha256:b3fe6c525861a9d6d5d3d6242176960f1c13390ec7d00e54b552dd32165edf35",
+      "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/claude@sha256:51bdb5ecfa345d764379e56718676ff5d96842329b34c51889e6d16eff0ba2d1",
+      "version": "1.4.0"
+    },
     "registry.kolosowscy.pl/tomek/sandboxkit/codex:1": {
       "integrity": "sha256:a5afd1583611e0f98d34a046aec43e6b75062622655ed1db4b507e66e8237760",
       "resolved": "registry.kolosowscy.pl/tomek/sandboxkit/codex@sha256:32e9437f1e3be44d23ae7ced27353c156ea4ed2d795fafe0f08ad06b6f7acfd1",
