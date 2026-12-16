@@ -61,10 +61,13 @@ public sealed class ClusterListingStrategy(ClusterNode node, FilesystemScanCoord
         var entity = BucketMessageExtractor.For(mutation.Bucket);
         switch (mutation.Kind)
         {
-            // A hidden key is registered like an object: the owner probes the visible parent it projects to.
-            case FilesystemMutationKind.Object or FilesystemMutationKind.HiddenObject
-                when mutation.Key != null && SharedListingStrategy.ChangedPath(mutation) is { } change:
-                var key = change.RelativePath;
+            // Hidden keys and internal paths (staging and metadata directories) are registered like
+            // objects: the owner probes the visible names they project to. A directory is sent with
+            // a trailing '/', which the projection reads as a directory.
+            case FilesystemMutationKind.Object or FilesystemMutationKind.HiddenObject or FilesystemMutationKind.Other
+                when (mutation.Key != null || mutation.Kind == FilesystemMutationKind.Other)
+                    && SharedListingStrategy.ChangedPath(mutation) is { RelativePath.Length: > 0 } change:
+                var key = change.IsDirectory && !change.RelativePath.EndsWith('/') ? change.RelativePath + "/" : change.RelativePath;
                 var id = Guid.NewGuid().ToString("N");
                 try
                 {

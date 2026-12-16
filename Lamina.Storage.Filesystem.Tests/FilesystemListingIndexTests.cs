@@ -1316,16 +1316,18 @@ public sealed class FilesystemListingIndexTests : IDisposable
     }
 
     [Theory]
-    [InlineData(MetadataStorageMode.SeparateDirectory)]
-    [InlineData(MetadataStorageMode.Inline)]
-    public async Task AbandonedUploadDirectories_MatchColdScanner(MetadataStorageMode mode)
+    [InlineData(MetadataStorageMode.SeparateDirectory, "staged/deeper/file")]
+    [InlineData(MetadataStorageMode.Inline, "staged/deeper/file")]
+    [InlineData(MetadataStorageMode.SeparateDirectory, "staged/file")]
+    [InlineData(MetadataStorageMode.Inline, "staged/file")]
+    public async Task AbandonedUploadDirectories_MatchColdScanner(MetadataStorageMode mode, string key)
     {
         Directory.CreateDirectory(Path.Combine(_root, "bucket"));
         var indexed = CreateStorage(metadataMode: mode);
         var scanner = CreateStorage(enabled: false, metadataMode: mode);
         var query = new ListingQuery(BucketType.GeneralPurpose, delimiter: "/");
         await indexed.ListDataCandidatesAsync("bucket", query);
-        await using (var write = await indexed.BeginWriteAsync("bucket", "staged/deeper/file"))
+        await using (var write = await indexed.BeginWriteAsync("bucket", key))
             await write.Stream.WriteAsync(new byte[] { 1 });
         var actual = await indexed.ListDataCandidatesAsync("bucket", query);
         Assert.Equal((await scanner.ListDataCandidatesAsync("bucket", query)).Entries, actual.Entries);

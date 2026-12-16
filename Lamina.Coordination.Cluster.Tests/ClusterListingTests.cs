@@ -100,6 +100,31 @@ public sealed class ClusterListingTests
         }
     }
 
+    [Fact]
+    public async Task HiddenKeysAndAbandonedUploadDirectoriesKeepTheOwnersIndexCurrent()
+    {
+        // Hidden keys can be written only when metadata is kept in a separate directory.
+        await using var env = await ListingCluster.StartAsync(2, MetadataStorageMode.SeparateDirectory);
+        var query = new ListingQuery(BucketType.GeneralPurpose, delimiter: "/");
+        await env.PutAsync(0, "bucket", "existing");
+        Assert.Equal(env.Truth("bucket", query), (await env.ListAsync(0, "bucket", query)).Entries);
+
+        // An upload that never commits leaves its staging directory visible as a common prefix.
+        await using (var write = await env.Storage(1).BeginWriteAsync("bucket", "staged/file"))
+            await write.Stream.WriteAsync("payload"u8.ToArray());
+        // A hidden key creates its visible parent directory.
+        await env.PutAsync(1, "bucket", "visible/.lamina-meta/file");
+
+        foreach (var node in new[] { 0, 1 })
+        {
+            var page = await env.ListAsync(node, "bucket", query);
+            Assert.Equal(env.Truth("bucket", query), page.Entries);
+            Assert.Equal("hit", page.Statistics.IndexOutcome);
+        }
+        Assert.Contains(new ListingEntry("staged/", true), env.Truth("bucket", query));
+        Assert.Contains(new ListingEntry("visible/", true), env.Truth("bucket", query));
+    }
+
     private sealed class ListingCluster : IAsyncDisposable
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), $"lamina-cluster-list-{Guid.NewGuid():N}");
@@ -108,12 +133,12 @@ public sealed class ClusterListingTests
 
         public List<ClusterNode> Nodes { get; } = [];
 
-        public static async Task<ListingCluster> StartAsync(int count)
+        public static async Task<ListingCluster> StartAsync(int count, MetadataStorageMode mode = MetadataStorageMode.Inline)
         {
             var env = new ListingCluster();
             Directory.CreateDirectory(env.BucketPath("bucket"));
             var name = $"lamina-list-{Guid.NewGuid():N}"[..24];
-            var filesystem = Options.Create(new FilesystemStorageSettings { DataDirectory = env._root });
+            var filesystem = Options.Create(new FilesystemStorageSettings { DataDirectory = env._root, MetadataMode = mode });
             var network = new NetworkFileSystemHelper(filesystem, NullLogger<NetworkFileSystemHelper>.Instance);
             for (var i = 0; i < count; i++)
             {

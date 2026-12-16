@@ -108,6 +108,9 @@ public sealed class StorageCoordinator(
                     break;
             }
         }
+        // Local and cluster strategies project the path too: a directory to create must project as one.
+        if (!shared && intent == FilesystemMutationIntent.EnsureDirectory)
+            mutation = mutation with { PathIsDirectory = true };
         if (mutation.Path is { } path && (shared ? !mutation.VolumeWide : objectMutation && !mutation.InvalidateAllLocal))
         {
             var alias = FilesystemStorageHelper.HasDirectoryAlias(
