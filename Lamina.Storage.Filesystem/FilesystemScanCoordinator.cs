@@ -30,6 +30,7 @@ public sealed class FilesystemScanCoordinator
     public int ActiveScans { get { lock (_sync) return _active; } }
     public int WaitingScans { get { lock (_sync) return _foreground.Count + _background.Count; } }
     internal int QueueCapacity => _settings.QueueCapacity;
+    internal int MaxConcurrency => _settings.MaxConcurrency;
     /// <summary>All waiting slots are occupied; this is queue saturation, not a storage latency probe.</summary>
     public bool IsSaturated => WaitingScans >= _settings.QueueCapacity;
     public ValueTask<IDisposable> AcquireBackgroundAsync(CancellationToken cancellationToken = default) => AcquireAsync(cancellationToken, true);

@@ -551,8 +551,7 @@ is independently opt-in. Example settings with both enabled:
       "Enabled": true,
       "AbsoluteExpirationSeconds": 1800,
       "SlidingExpirationSeconds": 30,
-      "SizeLimit": 134217728,
-      "MaxConcurrentBuilds": 2
+      "SizeLimit": 134217728
     },
     "ListingReads": { "MaxConcurrency": 8 },
     "Scans": { "MaxConcurrency": 2, "QueueCapacity": 64, "MaxBackgroundConcurrency": 1 }
@@ -606,7 +605,8 @@ is independently opt-in. Example settings with both enabled:
   releases its budget.
   In memory mode builds are bounded only by `FilesystemScanCoordinator` admission
   (`Scans:MaxConcurrency`, FIFO, `503 SlowDown` beyond `QueueCapacity`);
-  `ListingIndex:MaxConcurrentBuilds` limits Redis builds only.
+  Redis builds additionally share a cluster-wide limit equal to `Scans:MaxConcurrency`
+  (the former `ListingIndex:MaxConcurrentBuilds` was removed and is ignored).
 - In memory mode publish/delete operations update cached names. Mutations are bucket-relative
   paths projected per scope with `ListingPathProjection` (hidden files and internal
   directories update their visible parent; keys that are not canonical paths invalidate the

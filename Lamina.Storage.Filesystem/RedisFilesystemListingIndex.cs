@@ -60,6 +60,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
     private readonly string _metadataDirectoryName;
     private readonly string _tempPrefix;
     private readonly ConcurrentDictionary<string, long> _nextRepair = new(StringComparer.Ordinal);
+    private readonly int _maxConcurrentBuilds;
     private long _workspaceBytes;
     private long _verifiedUntil;
 
@@ -79,9 +80,9 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         var options = redisSettings.Value;
         options.Validate();
         _settings = settings.Value;
-        if (_settings.SizeLimit is <= 0 or > FilesystemListingIndexSettings.MaxSizeLimit || _settings.MaxConcurrentBuilds <= 0 ||
+        if (_settings.SizeLimit is <= 0 or > FilesystemListingIndexSettings.MaxSizeLimit ||
             _settings.AbsoluteExpirationSeconds <= 0 || _settings.SlidingExpirationSeconds <= 0)
-            throw new ArgumentException("Listing index expiration, size and concurrency limits must be valid.", nameof(settings));
+            throw new ArgumentException("Listing index expiration and size limits must be valid.", nameof(settings));
         if (leaseDuration.TotalMilliseconds is < 3 or > int.MaxValue || renewInterval <= TimeSpan.Zero ||
             renewInterval >= leaseDuration || busyPollInterval <= TimeSpan.Zero)
             throw new ArgumentException("Listing index lease and polling intervals must be positive and renewal must precede expiry.");
@@ -99,6 +100,8 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         _renewInterval = renewInterval;
         _busyPollInterval = busyPollInterval;
         _waitingBuilds = new SemaphoreSlim(scans.QueueCapacity, scans.QueueCapacity);
+        // Builds across all replicas are capped by this replica's scan concurrency.
+        _maxConcurrentBuilds = scans.MaxConcurrency;
         _logger = logger;
         _builds = new ListingBuildCoordinator(_settings, scans, logger);
         _lru = _root + ":lru";
@@ -321,7 +324,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
             cancellationToken.ThrowIfCancellationRequested();
             var lookup = EvaluateAsync(RedisListingScripts.ReadOrAcquire, [.. scope.Keys, scope.UncacheableKey, _lru, _lruScopes],
                 [scope.PayloadPrefix, bounds.Lower, bounds.Upper, limit, _idleMilliseconds,
-                    id, _absoluteMilliseconds, Math.Min(_absoluteMilliseconds, _leaseMilliseconds), _settings.MaxConcurrentBuilds,
+                    id, _absoluteMilliseconds, Math.Min(_absoluteMilliseconds, _leaseMilliseconds), _maxConcurrentBuilds,
                     mode, scope.Base, scope.Record, rollUp.Delimiter, rollUp.PrefixBytes,
                     _builds.ServeStale ? "1" : "0", StaleRetentionMilliseconds, _waiterMilliseconds]);
             // An acquiring script may still execute after a canceled await. Await

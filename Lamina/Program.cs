@@ -265,8 +265,8 @@ if (usesFilesystemData)
     builder.Services.AddOptions<FilesystemListingIndexSettings>()
         .Bind(builder.Configuration.GetSection("StorageCoordinator:ListingIndex"))
         .Validate(settings => settings.AbsoluteExpirationSeconds > 0 && settings.SlidingExpirationSeconds > 0
-            && settings.SizeLimit is > 0 and <= FilesystemListingIndexSettings.MaxSizeLimit && settings.MaxConcurrentBuilds > 0,
-            "StorageCoordinator:ListingIndex expiration, size and concurrency limits must be positive; SizeLimit is at most 1 TiB.")
+            && settings.SizeLimit is > 0 and <= FilesystemListingIndexSettings.MaxSizeLimit,
+            "StorageCoordinator:ListingIndex expiration and size limits must be positive; SizeLimit is at most 1 TiB.")
         .ValidateOnStart();
     // LinuxZeroCopyHelper is only needed by the data side (copy_file_range multipart fast path)
     builder.Services.AddSingleton<LinuxZeroCopyHelper>();

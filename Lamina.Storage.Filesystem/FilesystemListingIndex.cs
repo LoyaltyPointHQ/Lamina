@@ -99,8 +99,8 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         _tempPrefix = storage.TempFilePrefix;
         _settings = settings.Value;
         if (_settings.AbsoluteExpirationSeconds <= 0 || _settings.SlidingExpirationSeconds <= 0
-            || _settings.SizeLimit <= 0 || _settings.MaxConcurrentBuilds <= 0)
-            throw new ArgumentException("Listing index expiration, size and concurrency limits must be positive.", nameof(settings));
+            || _settings.SizeLimit <= 0)
+            throw new ArgumentException("Listing index expiration and size limits must be positive.", nameof(settings));
         _clock = clock ?? TimeProvider.System;
         _builds = new ListingBuildCoordinator(_settings, scans ?? new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings())));
     }

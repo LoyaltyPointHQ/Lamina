@@ -582,9 +582,10 @@ namespace; invalidating an index cannot override filesystem client caching.
 `StorageCoordinator:ListingIndex:SizeLimit` sets the estimated byte budget of the index (default 128 MiB, at most 1 TiB).
 With the Redis driver it is the aggregate budget per storage namespace, including builds, and also
 bounds each replica's local build workspace. There is no separate Redis-specific size limit. Concurrent LIST requests for the same index scope wait
-for one build across replicas, then read their own page from Redis. The configured
-`StorageCoordinator:ListingIndex:MaxConcurrentBuilds` limits Redis builds across different scopes and replicas
-(it no longer applies to the in-memory index, whose builds are bounded by scan admission). Waiters do not
+for one build across replicas, then read their own page from Redis. Every replica bounds its builds
+by `StorageCoordinator:Scans:MaxConcurrency`, and the same value also limits Redis builds across different
+scopes and all replicas together (set it to the same value on every replica). The former
+`StorageCoordinator:ListingIndex:MaxConcurrentBuilds` setting was removed and is ignored. Waiters do not
 hold filesystem scan slots; their queue is bounded per replica by
 `StorageCoordinator:Scans:QueueCapacity` and exceeding it returns `503 SlowDown`.
 

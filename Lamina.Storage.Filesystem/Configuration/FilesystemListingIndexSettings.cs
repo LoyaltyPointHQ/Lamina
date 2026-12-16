@@ -13,11 +13,6 @@ public sealed class FilesystemListingIndexSettings
     /// </summary>
     public long SizeLimit { get; set; } = 128 * 1024 * 1024;
     /// <summary>
-    /// Concurrent Redis index builds across scopes and replicas. In-memory index builds are
-    /// bounded by filesystem scan admission (StorageCoordinator:Scans) instead.
-    /// </summary>
-    public int MaxConcurrentBuilds { get; set; } = 2;
-    /// <summary>
     /// When true, a started build is completed (and its index retained) even after every request
     /// waiting for it has left. When false (default), every driver cancels a build nobody waits for.
     /// </summary>

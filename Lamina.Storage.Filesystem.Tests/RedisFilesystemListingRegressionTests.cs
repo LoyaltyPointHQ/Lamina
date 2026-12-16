@@ -175,6 +175,49 @@ public sealed class RedisFilesystemListingRegressionTests
     }
 
     [RedisFact]
+    public async Task GlobalBuildCapacityFollowsScanConcurrency()
+    {
+        await using var redis = await Replicas.ConnectAsync(scanConcurrency: 1);
+        using var testDeadline = new CancellationTokenSource(TestTimeout);
+
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = Task.Run(() => redis.A.GetAsync("first", Scope, Scope, UnexpectedScan,
+            (observe, abandoned, token) =>
+            {
+                firstEntered.TrySetResult();
+                firstRelease.Task.WaitAsync(token).GetAwaiter().GetResult();
+                return ScanPage(observe, abandoned, token);
+            }, testDeadline.Token));
+        Task<ListingCandidates>? second = null;
+        try
+        {
+            await firstEntered.Task.WaitAsync(testDeadline.Token);
+            // Replica B has a free local scan slot: only the cluster-wide build limit,
+            // equal to StorageCoordinator:Scans:MaxConcurrency (1), keeps it from building.
+            second = redis.B.GetAsync("second", Scope, Scope, UnexpectedScan,
+                (observe, abandoned, token) =>
+                {
+                    secondEntered.TrySetResult();
+                    return ScanPage(observe, abandoned, token);
+                }, testDeadline.Token);
+            var observation = Task.Delay(TimeSpan.FromMilliseconds(500), testDeadline.Token);
+            Assert.Same(observation, await Task.WhenAny(second, secondEntered.Task, observation));
+
+            firstRelease.TrySetResult();
+            await first.WaitAsync(testDeadline.Token);
+            Assert.Equal("build", (await second.WaitAsync(testDeadline.Token)).Statistics.IndexOutcome);
+        }
+        finally
+        {
+            firstRelease.TrySetResult();
+            await testDeadline.CancelAsync();
+            await DrainAsync(second is null ? [first] : [first, second]);
+        }
+    }
+
+    [RedisFact]
     public async Task ActiveBuildRenewsItsLeaseAndPublishesAfterOriginalExpiry()
     {
         var leaseDuration = TimeSpan.FromSeconds(1.2);
