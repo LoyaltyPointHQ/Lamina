@@ -247,11 +247,15 @@ sum by (path) (rate(lamina_listing_page_entries_scanned_sum{operation="ListObjec
 
 `path` is a fixed classification, **not** an object path. An `index_hit` can
 still spend time reading metadata; a `shared_build` page can wait a long time
-with zero filesystem entries charged to it. `fallback_budget_exhausted` and
-`fallback_build_saturation` distinguish memory pressure on the index from too
-many concurrent builds in the in-memory index. Redis-backed requests wait for
-shared builds instead; monitor `lamina_listing_index_shared_waiters` and
-`lamina_listing_index_shared_wait_rejected_total` for that queue. Entry counts
+with zero filesystem entries charged to it, including time queued for scan
+admission. A LIST never scans without attempting to build: it is served by an
+index, joins the build of its scope or queues its own build. Too many
+concurrent builds therefore show up as scan queue wait
+(`lamina_listing_scan_waiting`, `lamina_listing_scan_wait_seconds`) and, once
+`StorageCoordinator:Scans:QueueCapacity` is exceeded, as `503 SlowDown`; there
+is no `fallback_build_saturation` path anymore. Redis-backed requests also wait
+for shared builds of other replicas; monitor `lamina_listing_index_shared_waiters`
+and `lamina_listing_index_shared_wait_rejected_total` for that queue. Entry counts
 describe completed filesystem pages,
 not metadata reads or HTTP payloads. Compare with `lamina_listing_scan_wait_seconds`
 (queued acquisitions only) and `lamina_listing_scan_duration_seconds` (physical
@@ -269,9 +273,9 @@ sum by (pod, reason) (increase(lamina_listing_index_fallbacks_total[10m]))
 
 A removal counts one index generation, whether it was still `building`
 (including waiting for scan admission) or already `ready`. The counters are
-not one-to-one: many requests can fall back after losing a shared build;
-evicting a ready index can cause no immediate fallback. In the in-memory index,
-a saturated build queue can cause a fallback without creating or removing an index.
+not one-to-one: the owner of a discarded build and the waiters asking for the same
+page receive the page its scan selected; other waiters retry by joining or owning
+the next build. Evicting a ready index can cause no immediate fallback.
 
 The **first cause wins**: when a removed index makes a request fall back, the
 removal and fallback counters have the same `reason`, and the LIST page
@@ -283,11 +287,14 @@ that filter on the old reasons `invalidated`, `expired`, `unretained_build`,
 
 | Removal reason | What discarded the index |
 | --- | --- |
-| `write_race` | Writes kept changing a building index during all three attempts to publish it. Overlapping writes alone do not discard a ready index. |
+| `write_race` | Redis only: the build lost its lease or its staged payload before publication. Writes during a build do not discard it: they are journaled and applied before the index is served. |
 | `mutation_probe_error` | A check of the changed object or common prefix threw before its ready index could be updated. |
 | `idle_ttl`, `absolute_ttl` | The index expired from inactivity or reached its maximum lifetime. Expiry is counted when the index is removed, not when the TTL elapses. |
 | `budget_eviction`, `budget_exhausted` | Another index needed room, or this index itself could not fit. These refer to Lamina's index budget, not the pod memory limit. |
-| `symlink`, `directory_alias`, `hidden_key`, `unusual_delimiter` | Filesystem layout or request semantics prevented safe use of the index. |
+| `symlink`, `directory_alias` | Filesystem layout prevented safe use of the index. |
+| `unprojectable_key` | A key the filesystem resolves to another path (`.`/`..` segments, `//`) was written; the in-memory index of its bucket is rebuilt. Hidden keys and internal directories no longer invalidate: they update their visible parent. |
+| `hidden_key` | Redis only: the request lists the internal metadata root itself and bypasses the shared index. |
+| `unusual_delimiter` | Only for callers of the index API that do not canonicalize the scope. A delimiter other than `/` is served from the full-key index of its prefix directory and rolled up when a page is read. |
 | `bucket_created`, `bucket_deleted`, `explicit_bucket_reset`, `explicit_global_reset` | A bucket was created or deleted, or the caller explicitly invalidated one bucket or the entire index. |
 | `scan_admission_rejected` | A build was created but the filesystem scan queue was already full; the scan never started. |
 | `no_waiters`, `scan_error`, `shutdown` | The build lost its last waiter, scanning failed, or the index was disposed. |
@@ -321,6 +328,14 @@ queue, which remains disabled by default. Set `StorageCoordinator:ListingIndex:E
 bounded filesystem page reads work without it. Multi-replica background persistence
 requires shared Redis publication locks.
 
+Writes during a local build do not discard it. The changed paths are journaled; once the
+scan finishes, the names are published to writers and the journal is replayed as checks of
+the affected names before any request is served from the new index. A path is projected per
+scope like in Redis: a hidden file or internal directory updates the visible directory above
+it, if any. A delimiter other than `/` uses the full-key index of its prefix directory,
+shared with listings without a delimiter, and is rolled up into common prefixes when a page
+is read.
+
 On a ready local index, writes to distinct names can check the filesystem concurrently;
 the in-memory updates are applied under the cache lock. If two writes affect the
 same listed name (including different children under one common prefix), a late
@@ -336,7 +351,10 @@ mutation.
 Partial prefixes in the same directory share a name index in the local backend and
 for GeneralPurpose listings in Redis. All object-listing
 scans, including uncached fallbacks, use bounded admission (`FilesystemScans`:
-`MaxConcurrency=2`, `QueueCapacity=64`, `MaxBackgroundConcurrency=1`). Cleanup
+`MaxConcurrency=2`, `QueueCapacity=64`, `MaxBackgroundConcurrency=1`). Index builds
+of the in-memory index are limited only by this admission: at most `MaxConcurrency`
+scans run, further builds wait in FIFO order, one build per scope however many
+requests wait for it. Cleanup
 shares that budget with foreground priority. Integrity rereads have a separate
 bounded budget (`IntegrityHashing`: `MaxConcurrency=4`, `QueueCapacity=64`);
 concurrent reads of the same observed version share hashing. Streaming uploads
@@ -525,7 +543,8 @@ namespace; invalidating an index cannot override filesystem client caching.
 With the Redis driver it is the aggregate budget per storage namespace, including builds, and also
 bounds each replica's local build workspace. There is no separate Redis-specific size limit. Concurrent LIST requests for the same index scope wait
 for one build across replicas, then read their own page from Redis. The configured
-`StorageCoordinator:ListingIndex:MaxConcurrentBuilds` limits builds across different scopes. Waiters do not
+`StorageCoordinator:ListingIndex:MaxConcurrentBuilds` limits Redis builds across different scopes and replicas
+(it no longer applies to the in-memory index, whose builds are bounded by scan admission). Waiters do not
 hold filesystem scan slots; their queue is bounded per replica by
 `StorageCoordinator:Scans:QueueCapacity` and exceeding it returns `503 SlowDown`.
 
@@ -565,9 +584,10 @@ completed by a later LIST of the bucket once its registration expires (5 minutes
 Coarse invalidation remains for events that are not changes of a path inside the bucket:
 bucket creation and deletion (that bucket only), aliases and links, and paths outside the
 bucket (every bucket). Lamina marks these before the disk operation and invalidates the
-current generation on completion, even if the epoch changed; LIST scans the affected scopes
-while a marker is active. A marker of a writer that never completes stops fencing after
-10 minutes. Scopes containing any symbolic link, including a dangling link to a file, are
+current generation on completion, even if the epoch changed; LIST of the affected scopes
+waits while a marker is active (in the shared wait queue, like waiting for another replica's
+build) and then builds the current generation. A marker of a writer that never completes stops
+fencing after 10 minutes, so a LIST can wait that long unless the client gives up first. Scopes containing any symbolic link, including a dangling link to a file, are
 never indexed, because Lamina creating a directory elsewhere can change what the link shows.
 New visible mutations cannot start without Redis coordination; LIST fallback does not bypass
 Redis locks.
@@ -583,8 +603,8 @@ have stopped and all admitted filesystem operations have finished. A lost pod he
 expired Redis lock is not sufficient. In particular, automatic restart of memory-only Redis
 with active writers on a shared volume is not supported.
 
-Monitor `lamina_listing_index_fallbacks_total` (notably `redis_unavailable` and
-`redis_mutation_in_progress`), `lamina_listing_index_shared_waiters`,
+Monitor `lamina_listing_index_fallbacks_total` (notably `redis_unavailable`),
+`lamina_listing_index_shared_waiters`,
 `lamina_listing_index_shared_wait_rejected_total`, and
 `lamina_listing_index_redis_mutation_unconfirmed_total` (by `phase`).
 

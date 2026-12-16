@@ -12,5 +12,9 @@ public sealed class FilesystemListingIndexSettings
     /// per storage namespace (aggregated across replicas) for the Redis index.
     /// </summary>
     public long SizeLimit { get; set; } = 128 * 1024 * 1024;
+    /// <summary>
+    /// Concurrent Redis index builds across scopes and replicas. In-memory index builds are
+    /// bounded by filesystem scan admission (StorageCoordinator:Scans) instead.
+    /// </summary>
     public int MaxConcurrentBuilds { get; set; } = 2;
 }

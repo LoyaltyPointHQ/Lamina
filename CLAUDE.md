@@ -557,8 +557,11 @@ is independently opt-in. Example settings with both enabled:
   Other values shown are defaults; numeric limits must be positive and are validated at startup.
 - In memory mode the filesystem name index is keyed by storage root/bucket, canonical directory
   prefix, delimiter and order, not token/page size. Partial prefixes within one
-  directory share scans for absent or `/` delimiters; unusual delimiters retain
-  query-specific indexing. Broader shared indexes use the same memory budget.
+  directory share scans for absent or `/` delimiters. A delimiter other than `/`
+  (GeneralPurpose only) is served from the full-key scope of its prefix directory,
+  shared with listings without a delimiter, and rolled up into common prefixes when
+  the page is read (local `FilesystemListingIndex.Page`, Redis `ReadOrAcquire`).
+  Broader shared indexes use the same memory budget.
   It stores objects and common prefixes,
   including visible empty directories. Multipart prefixes remain freshly merged
   by the facade. GeneralPurpose/Directory ordering and token formats are unchanged.
@@ -566,8 +569,20 @@ is independently opt-in. Example settings with both enabled:
   only the 30-second idle lifetime. Mutations do not extend either lifetime. Expired
   indexes are rebuilt before serving; no stale-while-revalidate. A pause of at least
   30 seconds or a traversal of at least 30 minutes can cause additional scans.
-- In memory mode publish/delete operations update cached names; unusual delimiters and
-  directory aliases use conservative invalidation/fallback. Other replicas and
+- Every LIST either hits an index, joins the build of its scope or queues its own build;
+  there is no scan that does not build (except `ListingIndex:Enabled=false`, and pages
+  selected by the scan of a build that was then discarded). A waiter whose joined build was
+  discarded and whose page differs from the owner's retries (joins or owns the next build).
+  In memory mode builds are bounded only by `FilesystemScanCoordinator` admission
+  (`Scans:MaxConcurrency`, FIFO, `503 SlowDown` beyond `QueueCapacity`);
+  `ListingIndex:MaxConcurrentBuilds` limits Redis builds only.
+- In memory mode publish/delete operations update cached names. Mutations are bucket-relative
+  paths projected per scope with `ListingPathProjection` (hidden files and internal
+  directories update their visible parent; keys that are not canonical paths invalidate the
+  bucket as `unprojectable_key`). During a build changed paths are journaled; after the scan
+  the names are published to writers and the journal is replayed as ordered ready probes
+  before the index is served, so writes never discard a build (`write_race` is Redis-only).
+  Directory aliases use conservative invalidation. Other replicas and
   direct filesystem changes are observed on rebuild, so the enabled index weakens
   cross-replica listing freshness. It is not an AWS strong-consistency guarantee
   or a frozen pagination snapshot.
@@ -586,14 +601,15 @@ is independently opt-in. Example settings with both enabled:
   (`RedisListingScripts.CommitChange/ApplyChange/OpenStaging`). Unfinished changes are
   completed by readers after 5 minutes. Only bucket create/delete, aliases/links and paths
   outside the bucket mark and invalidate generations (markers expire after 10 minutes);
+  LIST waits for an active marker like for another replica's build, then builds;
   scopes containing a directory symlink are never indexed. File symlinks are not detected
   (that would stat every file): creating or removing a file link's target elsewhere is
   observed only when the scope is rebuilt. Lamina creates the internal index epoch
   on demand without operator activation. This behavior applies to the name index, not to
   recovery of lost Redis locks.
 - The estimated 128 MiB local budget includes names, build state and mutation journals.
-  Memory pressure evicts least-recently-used indexes. Oversized/unstable builds,
-  directory symlinks and build saturation fall back to the bounded scanner.
+  Memory pressure evicts least-recently-used indexes. Oversized builds and directory
+  symlinks discard the build; its owner (and identical waiters) get the page its scan selected.
   GeneralPurpose lookup uses a binary-search prefix range; Directory partial-prefix
   lookup filters hash-sorted names in O(N). Sorted-list insertion/removal can be O(N).
   No mandatory stat is performed for every indexed file (important on Linux/SMB).
@@ -601,8 +617,8 @@ is independently opt-in. Example settings with both enabled:
   only the final page is read, in response order after batching. SQL retains one
   batch query and never uses a single DbContext concurrently. Cached names never
   replace fresh data/metadata version checks.
-- Every object name scan, including cache-disabled and saturated/oversized-build
-  fallback, enters the singleton `FilesystemScanCoordinator`. Foreground work has
+- Every object name scan, including cache-disabled scans and index builds, enters the
+  singleton `FilesystemScanCoordinator`. Foreground work has
   priority over cleanup; background concurrency cannot exceed total concurrency.
   Queues are bounded; exhaustion throws `StorageOverloadedException`, mapped to
   safe S3 `503 SlowDown` with `Retry-After: 1`. Multipart completion after a heartbeat
