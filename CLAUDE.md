@@ -570,9 +570,14 @@ is independently opt-in. Example settings with both enabled:
   indexes are rebuilt before serving; no stale-while-revalidate. A pause of at least
   30 seconds or a traversal of at least 30 minutes can cause additional scans.
 - Every LIST either hits an index, joins the build of its scope or queues its own build;
-  there is no scan that does not build (except `ListingIndex:Enabled=false`, and pages
-  selected by the scan of a build that was then discarded). A waiter whose joined build was
-  discarded and whose page differs from the owner's retries (joins or owns the next build).
+  there is no scan that does not build (except `ListingIndex:Enabled=false`, and scopes
+  marked unbuildable). When a build is discarded, its owner and waiters of the same page get
+  the page its scan selected; other waiters get the complete journaled snapshot if the scan
+  only could not be kept (`symlink`, `absolute_ttl`; outcome `snapshot`), otherwise
+  `StorageOverloadedException` (503 SlowDown), never another scan. `budget_exhausted` marks
+  the scope unbuildable for an index lifetime (sliding/absolute TTL settings; cleared by
+  bucket/global invalidation): its LISTs use the bounded scanner. A replayed journal
+  releases its budget.
   In memory mode builds are bounded only by `FilesystemScanCoordinator` admission
   (`Scans:MaxConcurrency`, FIFO, `503 SlowDown` beyond `QueueCapacity`);
   `ListingIndex:MaxConcurrentBuilds` limits Redis builds only.

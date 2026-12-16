@@ -71,8 +71,9 @@ public sealed class FilesystemListingIndexTests : IDisposable
     }
 
     [Fact]
-    public async Task DiscardedBuild_DifferentPageRetriesAsItsOwnBuild()
+    public async Task UnretainableCompleteBuild_ServesWaitersFromItsSnapshotIncludingJournaledWrites()
     {
+        using var measurements = new ListingMeasurements();
         await using var index = NewIndex();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -80,26 +81,120 @@ public sealed class FilesystemListingIndexTests : IDisposable
         (ListingCandidates, bool) Scan(ListingEntryObserver? observer, CancellationToken token)
         {
             Interlocked.Increment(ref scans);
+            observer?.Invoke("a", false);
+            observer?.Invoke("b", false);
             entered.TrySetResult();
             release.Task.GetAwaiter().GetResult();
-            return (new ListingCandidates([new("a", false)], new() { ScannedEntries = 7 }), true);
+            return (new ListingCandidates([new("a", false)], new() { ScannedEntries = 7 }), true); // symlink
         }
-        var first = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), Scan, _ => true, CancellationToken.None);
+        var first = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose, maxKeys: 1), Scan,
+            entry => entry.Name != "b", CancellationToken.None);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var next = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose,
-            after: new ListingPosition(ListingOrder.Lexicographical, "a")), (observer, _) =>
-        {
-            Assert.NotNull(observer); // The retry builds; it is not a scan without an index.
-            Interlocked.Increment(ref scans);
-            return (new ListingCandidates([new("b", false)], new() { ScannedEntries = 3 }), true);
-        }, _ => true, CancellationToken.None);
+            after: new ListingPosition(ListingOrder.Lexicographical, "a")),
+            (_, _) => throw new InvalidOperationException("A waiter must not scan."), _ => true, CancellationToken.None);
+        index.Changed("bucket", "b"); // Deleted during the scan: the snapshot replays it.
+        index.Changed("bucket", "c"); // Created during the scan.
         release.SetResult();
         Assert.Equal("a", Assert.Single((await first).Entries).Name);
-        Assert.Equal("b", Assert.Single((await next).Entries).Name);
-        Assert.Equal(7, (await first).Statistics.ScannedEntries);
-        Assert.Equal(3, (await next).Statistics.ScannedEntries);
-        Assert.Equal("fallback_symlink", (await next).Statistics.IndexOutcome);
-        Assert.Equal(2, scans);
+        Assert.Equal("fallback_symlink", (await first).Statistics.IndexOutcome);
+        Assert.Equal(new[] { "c" }, (await next).Entries.Select(x => x.Name));
+        Assert.Equal("snapshot", (await next).Statistics.IndexOutcome);
+        Assert.Equal(1, scans);
+        Assert.Equal((1L, "symlink", "building"), Assert.Single(measurements.Removals));
+    }
+
+    [Fact]
+    public async Task InvalidatedBuild_RejectsWaitersOfAnotherPage()
+    {
+        await using var index = NewIndex();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), (observer, _) =>
+        {
+            observer?.Invoke("a", false);
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            return (new ListingCandidates([new("a", false)], new()), false);
+        }, _ => true, CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var same = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (_, _) => throw new InvalidOperationException("A waiter must not scan."), _ => true, CancellationToken.None);
+        var other = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose, maxKeys: 1),
+            (_, _) => throw new InvalidOperationException("A waiter must not scan."), _ => true, CancellationToken.None);
+        index.InvalidateBucket("bucket");
+        release.SetResult();
+        Assert.Equal("a", Assert.Single((await first).Entries).Name);
+        Assert.Equal("a", Assert.Single((await same).Entries).Name);
+        await Assert.ThrowsAsync<StorageOverloadedException>(() => other);
+    }
+
+    [Fact]
+    public async Task OversizedScope_RejectsWaitersAndIsRememberedAsUnbuildableForTheIndexLifetime()
+    {
+        using var measurements = new ListingMeasurements();
+        var time = new ManualClock();
+        await using var index = NewIndex(sizeLimit: 1024, time: time);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var builds = 0;
+        (ListingCandidates, bool) Build(ListingEntryObserver? observer, CancellationToken token)
+        {
+            Assert.NotNull(observer);
+            Interlocked.Increment(ref builds);
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            observer!(new string('x', 1024), false);
+            return (new ListingCandidates([new("x", false)], new()), false);
+        }
+        var owner = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), Build, _ => true, CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var waiter = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose, maxKeys: 1),
+            (_, _) => throw new InvalidOperationException("A waiter must not scan."), _ => true, CancellationToken.None);
+        release.SetResult();
+        Assert.Equal("fallback_budget_exhausted", (await owner).Statistics.IndexOutcome);
+        await Assert.ThrowsAsync<StorageOverloadedException>(() => waiter);
+
+        // Within the index lifetime the scope is scanned without another attempt to build it.
+        for (var i = 0; i < 3; i++)
+        {
+            time.Advance(20); // Each read extends the sliding lifetime of the marker.
+            var page = await index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), (observer, _) =>
+            {
+                Assert.Null(observer);
+                return (new ListingCandidates([new("x", false)], new()), false);
+            }, _ => true, CancellationToken.None);
+            Assert.Equal("fallback_budget_exhausted", page.Statistics.IndexOutcome);
+        }
+        Assert.Equal(1, builds);
+
+        time.Advance(31); // Idle past the sliding lifetime: building is attempted again.
+        var retried = await index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), (observer, _) =>
+        {
+            Assert.NotNull(observer);
+            return (new ListingCandidates([], new()), false);
+        }, _ => true, CancellationToken.None);
+        Assert.Equal("build", retried.Statistics.IndexOutcome);
+    }
+
+    [Fact]
+    public async Task ReplayedJournal_ReleasesItsBudget()
+    {
+        await using var plain = NewIndex();
+        await using var journaled = NewIndex();
+        ListingCandidates Names(ListingEntryObserver? observer)
+        {
+            observer?.Invoke("a", false);
+            return new ListingCandidates([], new());
+        }
+        await plain.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), (observer, _) => (Names(observer), false),
+            entry => entry.Name == "a", CancellationToken.None);
+        await journaled.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), (observer, _) =>
+        {
+            for (var i = 0; i < 1000; i++) journaled.Changed("bucket", $"missing-{i}");
+            return (Names(observer), false);
+        }, entry => entry.Name == "a", CancellationToken.None);
+        Assert.Equal(plain.EstimatedBytes, journaled.EstimatedBytes);
     }
 
     [Fact]

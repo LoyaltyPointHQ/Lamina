@@ -24,6 +24,8 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
     private readonly string _tempPrefix;
     private readonly object _sync = new();
     private readonly Dictionary<QueryKey, State> _states = new();
+    // Scopes whose index did not fit the budget: scanned without building for an index lifetime.
+    private readonly Dictionary<QueryKey, (long Started, long Used)> _unbuildable = new();
     // One record per active mutation key, shared across all its ready scopes. This
     // catches aliases even when a write has not yet started probing a later scope.
     private readonly SortedDictionary<(string Bucket, string Key), (string Name, int Pending)> _readyMutations =
@@ -56,6 +58,9 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         // False while the journal is replayed: the names are not served before every
         // change completed during the scan has been applied.
         public bool Servable;
+        // A complete scan that may not be retained (symlinks, lifetime reached) serves the
+        // requests that waited for it once.
+        public List<ListingEntry>? Snapshot;
         public List<ListingEntry>? Entries;
         public Task<BuildResult>? Task;
         public required CancellationTokenSource Cancellation;
@@ -90,6 +95,9 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
 
     public bool Enabled => _settings.Enabled;
 
+    /// <summary>The estimated bytes currently charged to the index budget.</summary>
+    internal long EstimatedBytes { get { lock (_sync) return _bytes; } }
+
     /// <summary>
     /// An optional canonical scan observes names for indexQuery while returning the
     /// original query's bounded fallback page, avoiding a second scan on cache rejection.
@@ -110,89 +118,123 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             return WithOutcome(await ScanFallbackAsync(scan, cancellationToken), "fallback_disabled");
         var cachedQuery = indexQuery ?? query;
         var key = new QueryKey(bucket, cachedQuery.Prefix, cachedQuery.Delimiter, cachedQuery.Order);
-        // Every request is served by an index, a build it joined or a build of its own; there is
-        // no scan that does not build. Builds queue for scan admission (bounded by the scan
-        // coordinator, which rejects with SlowDown when its queue is full). A request whose
-        // joined build was discarded, and whose page the owner's scan did not compute, retries:
-        // it joins the next build or owns it. Every round completes at least the owner.
-        while (true)
+        // Every request is served by an index, a build it joined or a build of its own. Builds
+        // queue for scan admission (bounded by the scan coordinator, which rejects with SlowDown
+        // when its queue is full). Only a scope known not to fit the budget is scanned without
+        // building, for an index lifetime.
+        State state;
+        bool owner = false, unbuildable = false;
+        lock (_sync)
         {
-            _shutdown.Token.ThrowIfCancellationRequested();
-            State state;
-            bool owner = false;
-            lock (_sync)
+            if (_states.TryGetValue(key, out var cached))
             {
-                if (_states.TryGetValue(key, out var cached))
+                if (GetExpirationReason(cached) is { } expiration) Remove(cached, expiration);
+                else if (cached.Entries != null && cached.Servable)
                 {
-                    if (GetExpirationReason(cached) is { } expiration) Remove(cached, expiration);
-                    else if (cached.Entries != null && cached.Servable)
+                    Hits.Add(1);
+                    cached.Used = _clock.GetTimestamp();
+                    return Page(cached.Entries, query, cached.Key.Delimiter, new ListingStatistics { IndexOutcome = "hit" });
+                }
+            }
+            if (_states.TryGetValue(key, out state!)) { }
+            else if (IsUnbuildable(key)) unbuildable = true;
+            else
+            {
+                state = new State { Key = key, OwnerQuery = query, Exists = exists, Started = _clock.GetTimestamp(), Used = _clock.GetTimestamp(), Cancellation = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token) };
+                _states.Add(key, state);
+                if (!Reserve(state, 512 + bucket.Length * 2L + query.Prefix.Length * 2L + (query.Delimiter?.Length ?? 0) * 2L + (query.After?.Name.Length ?? 0) * 2L))
+                    Remove(state, ListingIndexRemovalReason.BudgetExhausted);
+                owner = true;
+                var build = state;
+                build.Task = Task.Run(() => BuildAsync(build, indexScan ?? scan));
+                _pending.Add(build.Task);
+                _ = build.Task.ContinueWith(task =>
+                {
+                    lock (_sync)
                     {
-                        Hits.Add(1);
-                        cached.Used = _clock.GetTimestamp();
-                        return Page(cached.Entries, query, cached.Key.Delimiter, new ListingStatistics { IndexOutcome = "hit" });
+                        _pending.Remove(task);
+                        build.Cancellation.Dispose();
                     }
-                }
-                if (!_states.TryGetValue(key, out state!))
-                {
-                    state = new State { Key = key, OwnerQuery = query, Exists = exists, Started = _clock.GetTimestamp(), Used = _clock.GetTimestamp(), Cancellation = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token) };
-                    _states.Add(key, state);
-                    if (!Reserve(state, 512 + bucket.Length * 2L + query.Prefix.Length * 2L + (query.Delimiter?.Length ?? 0) * 2L + (query.After?.Name.Length ?? 0) * 2L))
-                        Remove(state, ListingIndexRemovalReason.BudgetExhausted);
-                    owner = true;
-                    var build = state;
-                    build.Task = Task.Run(() => BuildAsync(build, indexScan ?? scan));
-                    _pending.Add(build.Task);
-                    _ = build.Task.ContinueWith(task =>
-                    {
-                        lock (_sync)
-                        {
-                            _pending.Remove(task);
-                            build.Cancellation.Dispose();
-                        }
-                        _ = task.Exception; // Observe faults even if every waiter disconnected.
-                    }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-                }
-                state.Waiters++;
+                    _ = task.Exception; // Observe faults even if every waiter disconnected.
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             }
-            BuildResult result;
-            try { result = await state.Task!.WaitAsync(cancellationToken); }
-            finally
-            {
-                lock (_sync)
-                {
-                    state.Waiters--;
-                    if (state.Waiters == 0 && !state.Task!.IsCompleted)
-                    {
-                        Remove(state, _shutdown.IsCancellationRequested ? ListingIndexRemovalReason.Shutdown : ListingIndexRemovalReason.NoWaiters);
-                        state.Cancellation.Cancel();
-                    }
-                }
-            }
-            ListingIndexRemovalReason cause;
-            lock (_sync)
-            {
-                if (state.RemovedFor is { } removed) cause = removed;
-                else if (GetExpirationReason(state) is { } expired)
-                {
-                    // A build can expire between publication and the waiter reacquiring the lock.
-                    Remove(state, expired);
-                    cause = expired;
-                }
-                else
-                {
-                    state.Used = _clock.GetTimestamp();
-                    return WithOutcome(Page(state.Entries!, query, state.Key.Delimiter, owner ? DetachStatistics(result.Fallback.Statistics) : new ListingStatistics()), owner ? "build" : "shared_build");
-                }
-            }
-            // The owner's scan computed its own bounded page; identical waiters reuse it.
-            if (owner || SamePage(state.OwnerQuery, query))
-            {
-                Fallbacks.Add(1, new KeyValuePair<string, object?>("reason", cause.Label));
-                return WithOutcome(Detach(result.Fallback, owner), cause.FallbackPath);
-            }
-            cancellationToken.ThrowIfCancellationRequested();
+            if (!unbuildable) state.Waiters++;
         }
+        if (unbuildable)
+        {
+            Fallbacks.Add(1, new KeyValuePair<string, object?>("reason", ListingIndexRemovalReason.BudgetExhausted.Label));
+            return WithOutcome(await ScanFallbackAsync(scan, cancellationToken), ListingIndexRemovalReason.BudgetExhausted.FallbackPath);
+        }
+        BuildResult result;
+        try { result = await state.Task!.WaitAsync(cancellationToken); }
+        finally
+        {
+            lock (_sync)
+            {
+                state.Waiters--;
+                if (state.Waiters == 0 && !state.Task!.IsCompleted)
+                {
+                    Remove(state, _shutdown.IsCancellationRequested ? ListingIndexRemovalReason.Shutdown : ListingIndexRemovalReason.NoWaiters);
+                    state.Cancellation.Cancel();
+                }
+            }
+        }
+        ListingIndexRemovalReason cause;
+        lock (_sync)
+        {
+            if (state.RemovedFor is { } removed) cause = removed;
+            else if (GetExpirationReason(state) is { } expired)
+            {
+                // A build can expire between publication and the waiter reacquiring the lock;
+                // its names are complete and current.
+                state.Snapshot = state.Entries;
+                Remove(state, expired);
+                cause = expired;
+            }
+            else
+            {
+                state.Used = _clock.GetTimestamp();
+                return WithOutcome(Page(state.Entries!, query, state.Key.Delimiter, owner ? DetachStatistics(result.Fallback.Statistics) : new ListingStatistics()), owner ? "build" : "shared_build");
+            }
+        }
+        // The owner's scan computed its own bounded page; identical waiters reuse it.
+        if (owner || SamePage(state.OwnerQuery, query))
+        {
+            Fallbacks.Add(1, new KeyValuePair<string, object?>("reason", cause.Label));
+            return WithOutcome(Detach(result.Fallback, owner), cause.FallbackPath);
+        }
+        if (state.Snapshot is { } snapshot)
+            return Page(snapshot, query, state.Key.Delimiter, new ListingStatistics { IndexOutcome = "snapshot" });
+        // The names the request waited for are incomplete or may be stale; a retry is the
+        // caller's (SlowDown), not another scan here.
+        throw new StorageOverloadedException(cause == ListingIndexRemovalReason.BudgetExhausted
+            ? "The listing index of this scope does not fit its memory budget."
+            : $"The listing index was discarded while the request waited for it ({cause.Label}).");
     }
+
+    private bool IsUnbuildable(QueryKey key)
+    {
+        if (!_unbuildable.TryGetValue(key, out var marker)) return false;
+        if (IsExpired(marker.Started, marker.Used))
+        {
+            _unbuildable.Remove(key);
+            return false;
+        }
+        _unbuildable[key] = (marker.Started, _clock.GetTimestamp());
+        return true;
+    }
+
+    private void MarkUnbuildable(QueryKey key)
+    {
+        foreach (var (expired, _) in _unbuildable.Where(pair => IsExpired(pair.Value.Started, pair.Value.Used)).ToArray())
+            _unbuildable.Remove(expired);
+        var now = _clock.GetTimestamp();
+        _unbuildable[key] = (now, now);
+    }
+
+    private bool IsExpired(long started, long used) =>
+        _clock.GetElapsedTime(started).TotalSeconds >= _settings.AbsoluteExpirationSeconds
+        || _clock.GetElapsedTime(used).TotalSeconds >= _settings.SlidingExpirationSeconds;
 
     private static bool SamePage(ListingQuery left, ListingQuery right) =>
         left.Prefix == right.Prefix && left.Delimiter == right.Delimiter && left.Order == right.Order
@@ -250,15 +292,13 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             // scan as ready probes. Writers arriving from now on probe the published names
             // themselves; tokens keep a later write's result from being undone by the replay.
             List<ReadyProbe> replay = [];
+            ListingIndexRemovalReason? unretainable;
             lock (_sync)
             {
                 if (state.Abandoned) return new BuildResult(result.Page);
-                var removal = result.HasSymlinks ? ListingIndexRemovalReason.Symlink : GetExpirationReason(state);
-                if (removal is { } reason)
-                {
-                    Remove(state, reason);
-                    return new BuildResult(result.Page);
-                }
+                // A complete scan that may not be kept still serves its waiters once, current
+                // with the journal (Snapshot).
+                unretainable = result.HasSymlinks ? ListingIndexRemovalReason.Symlink : GetExpirationReason(state);
                 state.Entries = state.Building!.Values.ToList();
                 state.Entries.Sort(Comparer(state.Key.Order));
                 state.Building = null;
@@ -267,6 +307,8 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
                     if (StartReadyProbe(state, path, isDirectory) is { } probe) replay.Add(probe);
                     if (state.Abandoned) return new BuildResult(result.Page);
                 }
+                // The journal is applied by the probes now registered: release its budget.
+                Release(state, state.Changes.Sum(change => Estimate(change.Path.Length)));
                 state.Changes.Clear();
             }
             // A failed probe discards this index (mutation_probe_error); the owner still has its page.
@@ -275,8 +317,13 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             {
                 if (!state.Abandoned)
                 {
-                    state.Servable = true;
                     state.Used = _clock.GetTimestamp();
+                    if (unretainable is { } reason)
+                    {
+                        state.Snapshot = state.Entries;
+                        Remove(state, reason);
+                    }
+                    else state.Servable = true;
                 }
             }
             return new BuildResult(result.Page);
@@ -429,24 +476,27 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
     internal void InvalidateAll(ListingIndexRemovalReason reason)
     {
         lock (_sync)
+        {
             foreach (var state in _states.Values.ToArray()) Remove(state, reason);
+            _unbuildable.Clear();
+        }
     }
 
     /// <summary>Removes every scope of the buckets whose path matches.</summary>
     internal void InvalidateBuckets(Func<string, bool> matches, ListingIndexRemovalReason reason)
     {
         lock (_sync)
+        {
             foreach (var state in _states.Values.Where(x => matches(x.Key.Bucket)).ToArray()) Remove(state, reason);
+            foreach (var key in _unbuildable.Keys.Where(x => matches(x.Bucket)).ToArray()) _unbuildable.Remove(key);
+        }
     }
 
     /// <summary>Explicitly reset one bucket, independent of its lifecycle.</summary>
     public void InvalidateBucket(string bucket) => InvalidateBucket(bucket, ListingIndexRemovalReason.ExplicitBucketReset);
 
-    internal void InvalidateBucket(string bucket, ListingIndexRemovalReason reason)
-    {
-        lock (_sync)
-            foreach (var state in _states.Values.Where(x => x.Key.Bucket == bucket).ToArray()) Remove(state, reason);
-    }
+    internal void InvalidateBucket(string bucket, ListingIndexRemovalReason reason) =>
+        InvalidateBuckets(candidate => candidate == bucket, reason);
 
     private ListingEntry? Project(State state, string path, bool isDirectory) =>
         ListingPathProjection.Project(state.Key.Prefix, state.Key.Delimiter, path, isDirectory, _metadataDirectoryName, _tempPrefix);
@@ -526,10 +576,18 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         return true;
     }
 
+    private void Release(State state, long bytes)
+    {
+        _bytes -= bytes;
+        RetainedBytes.Add(-bytes);
+        state.Bytes -= bytes;
+    }
+
     private void Remove(State state, ListingIndexRemovalReason reason)
     {
         if (state.Abandoned) return;
-        var stage = state.Entries == null ? "building" : "ready";
+        var stage = state.Servable ? "ready" : "building";
+        if (reason == ListingIndexRemovalReason.BudgetExhausted) MarkUnbuildable(state.Key);
         if (_states.TryGetValue(state.Key, out var current) && current == state) _states.Remove(state.Key);
         _bytes -= state.Bytes;
         RetainedBytes.Add(-state.Bytes);

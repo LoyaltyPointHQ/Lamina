@@ -551,6 +551,7 @@ public class ObjectStorageFacade : IObjectStorageFacade
         "shared_build" => "shared_build",
         _ when ListingIndexRemovalReason.IsFallbackPath(indexOutcome) => indexOutcome,
         "fallback_budget" => "fallback_budget",
+        "snapshot" => "index_snapshot",
         "fallback_disabled" => "fallback_disabled",
         "fallback_unretained_build" or "fallback_invalidated"
             or "fallback_expired" or "fallback_mutation_race" => "fallback_other",

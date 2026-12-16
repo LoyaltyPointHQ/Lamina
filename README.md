@@ -274,8 +274,14 @@ sum by (pod, reason) (increase(lamina_listing_index_fallbacks_total[10m]))
 A removal counts one index generation, whether it was still `building`
 (including waiting for scan admission) or already `ready`. The counters are
 not one-to-one: the owner of a discarded build and the waiters asking for the same
-page receive the page its scan selected; other waiters retry by joining or owning
-the next build. Evicting a ready index can cause no immediate fallback.
+page receive the page its scan selected. Other waiters of the in-memory index are
+served from the complete scan when it only could not be kept (`symlink`,
+`absolute_ttl`: page path `index_snapshot`, current with the writes made during the
+scan) and otherwise receive `503 SlowDown`, without another scan. A scope whose index
+did not fit (`budget_exhausted`) is remembered for an index lifetime (the sliding and
+absolute expiration settings): its listings scan the filesystem without attempting to
+build (`fallback_budget_exhausted`) until it expires or the bucket is invalidated.
+Evicting a ready index can cause no immediate fallback.
 
 The **first cause wins**: when a removed index makes a request fall back, the
 removal and fallback counters have the same `reason`, and the LIST page
@@ -328,9 +334,10 @@ queue, which remains disabled by default. Set `StorageCoordinator:ListingIndex:E
 bounded filesystem page reads work without it. Multi-replica background persistence
 requires shared Redis publication locks.
 
-Writes during a local build do not discard it. The changed paths are journaled; once the
-scan finishes, the names are published to writers and the journal is replayed as checks of
-the affected names before any request is served from the new index. A path is projected per
+Writes during a local build do not discard it. The changed paths are journaled (charged to
+the index budget); once the scan finishes, the names are published to writers and the
+journal is replayed as checks of the affected names before any request is served from the
+new index. The replayed journal is cleared and its budget released. A path is projected per
 scope like in Redis: a hidden file or internal directory updates the visible directory above
 it, if any. A delimiter other than `/` uses the full-key index of its prefix directory,
 shared with listings without a delimiter, and is rolled up into common prefixes when a page

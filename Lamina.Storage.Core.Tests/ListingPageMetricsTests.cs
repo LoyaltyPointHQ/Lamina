@@ -18,6 +18,7 @@ public class ListingPageMetricsTests
     [InlineData("hit", "index_hit", 0L)]
     [InlineData("build", "index_build", 100_000L)]
     [InlineData("shared_build", "shared_build", 0L)]
+    [InlineData("snapshot", "index_snapshot", 0L)]
     [InlineData("fallback_budget", "fallback_budget", 149L)]
     [InlineData("fallback_budget_exhausted", "fallback_budget_exhausted", 149L)]
     [InlineData("fallback_write_race", "fallback_write_race", 8L)]
