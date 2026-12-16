@@ -36,16 +36,21 @@ internal sealed class LocalListingStrategy(FilesystemListingIndex index, ILogger
             else
                 switch (mutation.Kind)
                 {
-                    case FilesystemMutationKind.Object:
-                        try { index.Changed(mutation.BucketPath, mutation.Key!); }
+                    case FilesystemMutationKind.Object or FilesystemMutationKind.HiddenObject or FilesystemMutationKind.Other:
+                        // A hidden file or internal directory projects to its visible parent, if any.
+                        if (SharedListingStrategy.ChangedPath(mutation) is not { } change)
+                        {
+                            // A key the filesystem resolves to another path cannot be projected by name.
+                            if (mutation.Kind != FilesystemMutationKind.Other)
+                                index.InvalidateBucket(mutation.BucketPath, ListingIndexRemovalReason.UnprojectableKey);
+                            break;
+                        }
+                        try { index.Changed(mutation.BucketPath, change.RelativePath, change.IsDirectory); }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
                         {
                             // Publication already happened; Changed discards the failed cache scope.
-                            logger?.LogWarning(ex, "Listing index probe failed after changing {Bucket}/{Key}", mutation.Bucket, mutation.Key);
+                            logger?.LogWarning(ex, "Listing index probe failed after changing {Bucket}/{Path}", mutation.Bucket, change.RelativePath);
                         }
-                        break;
-                    case FilesystemMutationKind.HiddenObject:
-                        index.InvalidateBucket(mutation.BucketPath, ListingIndexRemovalReason.HiddenKey);
                         break;
                     case FilesystemMutationKind.BucketCreated:
                         index.InvalidateBucket(mutation.BucketPath, ListingIndexRemovalReason.BucketCreated);

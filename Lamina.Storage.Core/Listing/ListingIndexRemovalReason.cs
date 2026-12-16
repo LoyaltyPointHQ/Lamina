@@ -17,6 +17,7 @@ public sealed class ListingIndexRemovalReason
     public static readonly ListingIndexRemovalReason Symlink = new("symlink");
     public static readonly ListingIndexRemovalReason UnusualDelimiter = new("unusual_delimiter");
     public static readonly ListingIndexRemovalReason HiddenKey = new("hidden_key");
+    public static readonly ListingIndexRemovalReason UnprojectableKey = new("unprojectable_key");
     public static readonly ListingIndexRemovalReason DirectoryAlias = new("directory_alias");
     public static readonly ListingIndexRemovalReason BucketCreated = new("bucket_created");
     public static readonly ListingIndexRemovalReason BucketDeleted = new("bucket_deleted");

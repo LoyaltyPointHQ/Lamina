@@ -21,9 +21,10 @@ public sealed class ClusterListingEngine : IAsyncDisposable
     private readonly ILogger _logger;
 
     public ClusterListingEngine(IOptions<FilesystemListingIndexSettings> settings, FilesystemScanCoordinator scans,
-        Func<FilesystemObjectDataStorage> storage, ILogger<ClusterListingEngine>? logger = null)
+        Func<FilesystemObjectDataStorage> storage, ILogger<ClusterListingEngine>? logger = null,
+        FilesystemStorageSettings? storageSettings = null)
     {
-        _index = new FilesystemListingIndex(settings, scans: scans);
+        _index = new FilesystemListingIndex(settings, scans: scans, storage: storageSettings);
         _logger = (ILogger?)logger ?? NullLogger.Instance;
         _local = new LocalListingStrategy(_index, _logger);
         _storage = storage;

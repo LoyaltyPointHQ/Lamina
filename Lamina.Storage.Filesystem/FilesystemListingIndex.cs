@@ -20,6 +20,8 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
     private readonly FilesystemListingIndexSettings _settings;
     private readonly TimeProvider _clock;
     private readonly FilesystemScanCoordinator _scans;
+    private readonly string _metadataDirectoryName;
+    private readonly string _tempPrefix;
     private readonly object _sync = new();
     private readonly Dictionary<QueryKey, State> _states = new();
     // One record per active mutation key, shared across all its ready scopes. This
@@ -45,12 +47,15 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         public long Bytes;
         public volatile ListingIndexRemovalReason? RemovedFor;
         public bool Abandoned => RemovedFor != null;
-        public long BuildRevision;
         // Request-scoped coordination, not cached names: one node per active projected
         // name. Removing a tree node also releases its storage after a concurrency spike.
         public SortedDictionary<string, ReadyUpdates>? ReadyProbes;
         public Dictionary<string, ListingEntry>? Building = new(StringComparer.Ordinal);
-        public HashSet<string> Changes = new(StringComparer.Ordinal);
+        // Journal of paths changed while the scan runs; replayed as ready probes after it.
+        public HashSet<(string Path, bool IsDirectory)> Changes = new();
+        // False while the journal is replayed: the names are not served before every
+        // change completed during the scan has been applied.
+        public bool Servable;
         public List<ListingEntry>? Entries;
         public Task<BuildResult>? Task;
         public required CancellationTokenSource Cancellation;
@@ -69,8 +74,12 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
 
     private readonly record struct ReadyProbe(State State, ListingEntry Entry, ReadyUpdates Updates, long Token);
 
-    public FilesystemListingIndex(IOptions<FilesystemListingIndexSettings> settings, TimeProvider? clock = null, FilesystemScanCoordinator? scans = null)
+    public FilesystemListingIndex(IOptions<FilesystemListingIndexSettings> settings, TimeProvider? clock = null, FilesystemScanCoordinator? scans = null,
+        FilesystemStorageSettings? storage = null)
     {
+        storage ??= new FilesystemStorageSettings();
+        _metadataDirectoryName = storage.InlineMetadataDirectoryName;
+        _tempPrefix = storage.TempFilePrefix;
         _settings = settings.Value;
         if (_settings.AbsoluteExpirationSeconds <= 0 || _settings.SlidingExpirationSeconds <= 0
             || _settings.SizeLimit <= 0 || _settings.MaxConcurrentBuilds <= 0)
@@ -116,7 +125,7 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
                 if (_states.TryGetValue(key, out var cached))
                 {
                     if (GetExpirationReason(cached) is { } expiration) Remove(cached, expiration);
-                    else if (cached.Entries != null)
+                    else if (cached.Entries != null && cached.Servable)
                     {
                         Hits.Add(1);
                         cached.Used = _clock.GetTimestamp();
@@ -237,44 +246,39 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
                     state.Building.Add(value, new ListingEntry(value, prefix));
                 }
             }, () => state.Abandoned, state.Cancellation.Token);
-            // Probe changed names outside the global cache lock. If writers continue
-            // racing, discard this acceleration rather than publish a stale generation.
-            for (var attempt = 0; attempt < 3; attempt++)
+            // Publish the names to writers, then replay the journal of changes made during the
+            // scan as ready probes. Writers arriving from now on probe the published names
+            // themselves; tokens keep a later write's result from being undone by the replay.
+            List<ReadyProbe> replay = [];
+            lock (_sync)
             {
-                string[] changes;
-                long revision;
-                lock (_sync)
+                if (state.Abandoned) return new BuildResult(result.Page);
+                var removal = result.HasSymlinks ? ListingIndexRemovalReason.Symlink : GetExpirationReason(state);
+                if (removal is { } reason)
                 {
-                    if (state.Abandoned) return new BuildResult(result.Page);
-                    var removal = result.HasSymlinks ? ListingIndexRemovalReason.Symlink : GetExpirationReason(state);
-                    if (removal is { } reason)
-                    {
-                        Remove(state, reason);
-                        return new BuildResult(result.Page);
-                    }
-                    changes = state.Changes.ToArray();
-                    revision = state.BuildRevision;
-                }
-                var observed = changes.Select(key => Project(state, key))
-                    .Select(entry => (Entry: entry, Exists: state.Exists(entry))).ToArray();
-                lock (_sync)
-                {
-                    if (state.Abandoned) return new BuildResult(result.Page);
-                    if (state.BuildRevision != revision) continue;
-                    foreach (var change in observed)
-                    {
-                        Reconcile(state, change.Entry, change.Exists);
-                        if (state.Abandoned) return new BuildResult(result.Page);
-                    }
-                    state.Entries = state.Building!.Values.ToList();
-                    state.Entries.Sort(Comparer(state.Key.Order));
-                    state.Building = null;
-                    state.Changes.Clear();
-                    state.Used = _clock.GetTimestamp();
+                    Remove(state, reason);
                     return new BuildResult(result.Page);
                 }
+                state.Entries = state.Building!.Values.ToList();
+                state.Entries.Sort(Comparer(state.Key.Order));
+                state.Building = null;
+                foreach (var (path, isDirectory) in state.Changes)
+                {
+                    if (StartReadyProbe(state, path, isDirectory) is { } probe) replay.Add(probe);
+                    if (state.Abandoned) return new BuildResult(result.Page);
+                }
+                state.Changes.Clear();
             }
-            lock (_sync) Remove(state, ListingIndexRemovalReason.WriteRace);
+            // A failed probe discards this index (mutation_probe_error); the owner still has its page.
+            foreach (var probe in replay) ApplyReadyProbe(probe);
+            lock (_sync)
+            {
+                if (!state.Abandoned)
+                {
+                    state.Servable = true;
+                    state.Used = _clock.GetTimestamp();
+                }
+            }
             return new BuildResult(result.Page);
         }
         catch (Exception ex)
@@ -293,36 +297,43 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         }
     }
 
-    /// <summary>Called after publication/removal, including directory cleanup.</summary>
-    public void Changed(string bucket, string key)
+    /// <summary>Called after publication/removal of an object key.</summary>
+    public void Changed(string bucket, string key) => Changed(bucket, key, key.EndsWith('/'));
+
+    /// <summary>
+    /// Called after a change of a bucket-relative path (object, directory created or pruned,
+    /// hidden file whose visible parent may have changed). Scopes being built journal it;
+    /// published scopes probe the name the path projects to in them.
+    /// </summary>
+    public void Changed(string bucket, string relativePath, bool isDirectory)
     {
-        var mutation = (bucket, key);
+        var mutation = (bucket, relativePath);
         State[] affected;
         var readyCount = 0;
         lock (_sync)
         {
             var aliasesPendingKey = _readyMutations.TryGetValue(mutation, out var inFlight)
-                && !key.Equals(inFlight.Name, StringComparison.Ordinal);
+                && !relativePath.Equals(inFlight.Name, StringComparison.Ordinal);
             affected = _states.Values.Where(x => x.Key.Bucket == bucket).ToArray();
             foreach (var state in affected)
             {
                 if (state.Abandoned) continue;
                 if (state.Key.Delimiter is not null and not "/") { Remove(state, ListingIndexRemovalReason.UnusualDelimiter); continue; }
-                if (aliasesPendingKey || !key.StartsWith(state.Key.Prefix, StringComparison.Ordinal))
+                if (aliasesPendingKey || !relativePath.StartsWith(state.Key.Prefix, StringComparison.Ordinal))
                 {
                     // This write may resolve to an active mutation or an indexed directory
                     // under another spelling on a case-insensitive volume.
-                    if (key.StartsWith(state.Key.Prefix, StringComparison.OrdinalIgnoreCase))
+                    if (relativePath.StartsWith(state.Key.Prefix, StringComparison.OrdinalIgnoreCase))
                         Remove(state, ListingIndexRemovalReason.DirectoryAlias);
                     continue;
                 }
                 if (state.Building != null)
                 {
-                    state.BuildRevision++;
-                    if (!state.Changes.Contains(key))
+                    var change = (relativePath, isDirectory);
+                    if (!state.Changes.Contains(change))
                     {
-                        if (!Reserve(state, Estimate(key.Length))) { Remove(state, ListingIndexRemovalReason.BudgetExhausted); continue; }
-                        state.Changes.Add(key);
+                        if (!Reserve(state, Estimate(relativePath.Length))) { Remove(state, ListingIndexRemovalReason.BudgetExhausted); continue; }
+                        state.Changes.Add(change);
                     }
                 }
                 else
@@ -331,12 +342,12 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
                 }
             }
             if (readyCount == 0) return;
-            _readyMutations[mutation] = (key, inFlight.Pending + 1);
+            _readyMutations[mutation] = (relativePath, inFlight.Pending + 1);
         }
         try
         {
             Array.Clear(affected, readyCount, affected.Length - readyCount);
-            ReconcileReadyStates(affected.AsSpan(0, readyCount), key);
+            ReconcileReadyStates(affected.AsSpan(0, readyCount), relativePath, isDirectory);
         }
         finally
         {
@@ -344,12 +355,12 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             {
                 var inFlight = _readyMutations[mutation];
                 if (inFlight.Pending == 1) _readyMutations.Remove(mutation);
-                else _readyMutations[mutation] = (key, inFlight.Pending - 1);
+                else _readyMutations[mutation] = (relativePath, inFlight.Pending - 1);
             }
         }
     }
 
-    private void ReconcileReadyStates(ReadOnlySpan<State> affected, string key)
+    private void ReconcileReadyStates(ReadOnlySpan<State> affected, string path, bool isDirectory)
     {
         ExceptionDispatchInfo? firstError = null;
         foreach (var state in affected)
@@ -357,7 +368,7 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             // Snapshot only state references. Allocate the projected name and register its
             // token immediately before probing, so slow I/O retains just one probe per write.
             ReadyProbe? probe;
-            lock (_sync) probe = StartReadyProbe(state, key);
+            lock (_sync) probe = StartReadyProbe(state, path, isDirectory);
             if (probe is { } pending && ApplyReadyProbe(pending) is { } error)
                 firstError ??= ExceptionDispatchInfo.Capture(error);
         }
@@ -365,10 +376,9 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         firstError?.Throw();
     }
 
-    private ReadyProbe? StartReadyProbe(State state, string key)
+    private ReadyProbe? StartReadyProbe(State state, string path, bool isDirectory)
     {
-        if (state.Abandoned) return null;
-        var entry = Project(state, key);
+        if (state.Abandoned || Project(state, path, isDirectory) is not { } entry) return null;
         var active = state.ReadyProbes ??= new(StringComparer.OrdinalIgnoreCase);
         if (!active.TryGetValue(entry.Name, out var updates))
             active.Add(entry.Name, updates = new(entry.Name));
@@ -438,12 +448,8 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             foreach (var state in _states.Values.Where(x => x.Key.Bucket == bucket).ToArray()) Remove(state, reason);
     }
 
-    private static ListingEntry Project(State state, string key)
-    {
-        var offset = state.Key.Delimiter == "/" ? key.AsSpan(state.Key.Prefix.Length).IndexOf('/') : -1;
-        return offset < 0 ? new ListingEntry(key, false)
-            : new ListingEntry(key[..(state.Key.Prefix.Length + offset + 1)], true);
-    }
+    private ListingEntry? Project(State state, string path, bool isDirectory) =>
+        ListingPathProjection.Project(state.Key.Prefix, state.Key.Delimiter, path, isDirectory, _metadataDirectoryName, _tempPrefix);
 
     private void Reconcile(State state, ListingEntry projected, bool exists)
     {

@@ -36,7 +36,8 @@ public sealed class ClusterNodeHost(IOptions<ClusterCoordinationSettings> settin
                 ? new ClusterListingEngine(services.GetRequiredService<IOptions<FilesystemListingIndexSettings>>(),
                     services.GetRequiredService<FilesystemScanCoordinator>(),
                     () => (FilesystemObjectDataStorage)services.GetRequiredService<IObjectDataStorage>(),
-                    services.GetRequiredService<ILogger<ClusterListingEngine>>())
+                    services.GetRequiredService<ILogger<ClusterListingEngine>>(),
+                    services.GetService<IOptions<FilesystemStorageSettings>>()?.Value)
                 : null;
             var node = await ClusterNode.StartAsync(settings.Value, _listing, cancellationToken);
             _node.TrySetResult(node);

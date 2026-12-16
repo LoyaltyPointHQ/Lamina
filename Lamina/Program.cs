@@ -121,7 +121,8 @@ builder.Services.AddSingleton<ConnectionMultiplexer>(provider =>
 });
 builder.Services.AddStorageCoordinatorDriver<InMemoryStorageCoordinationDriver>("InMemory", provider => listingEnabled
     ? InMemoryStorageCoordinationDriver.CreateIndexed(provider.GetRequiredService<IOptions<FilesystemListingIndexSettings>>(),
-        provider.GetRequiredService<FilesystemScanCoordinator>(), provider.GetRequiredService<ILoggerFactory>())
+        provider.GetRequiredService<FilesystemScanCoordinator>(), provider.GetRequiredService<ILoggerFactory>(),
+        provider.GetService<IOptions<FilesystemStorageSettings>>()?.Value)
     : new InMemoryStorageCoordinationDriver());
 builder.Services.AddStorageCoordinatorDriver<RedisStorageCoordinationDriver>("Redis", provider =>
 {

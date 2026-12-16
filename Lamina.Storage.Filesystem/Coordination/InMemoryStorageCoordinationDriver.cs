@@ -23,8 +23,8 @@ public sealed class InMemoryStorageCoordinationDriver : IStorageCoordinationDriv
     public IFilesystemListingStrategy? ListingStrategy { get; }
 
     public static InMemoryStorageCoordinationDriver CreateIndexed(IOptions<FilesystemListingIndexSettings> settings,
-        FilesystemScanCoordinator scans, ILoggerFactory loggerFactory) =>
-        new(new FilesystemListingIndex(settings, scans: scans), loggerFactory.CreateLogger<FilesystemObjectDataStorage>());
+        FilesystemScanCoordinator scans, ILoggerFactory loggerFactory, FilesystemStorageSettings? storage = null) =>
+        new(new FilesystemListingIndex(settings, scans: scans, storage: storage), loggerFactory.CreateLogger<FilesystemObjectDataStorage>());
 
     public async ValueTask<IAsyncDisposable> AcquireAsync(CoordinationLock key, LockMode mode, CancellationToken ct)
     {

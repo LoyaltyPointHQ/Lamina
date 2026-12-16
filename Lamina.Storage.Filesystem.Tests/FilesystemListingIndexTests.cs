@@ -445,10 +445,11 @@ public sealed class FilesystemListingIndexTests : IDisposable
     }
 
     [Fact]
-    public async Task RepeatedWritesPreventingBuildPublication_FallBackWithRemovalReason()
+    public async Task ContinuousWritesDuringBuild_AreJournaledInsteadOfDiscardingTheBuild()
     {
         using var measurements = new ListingMeasurements();
         await using var index = NewIndex();
+        var writes = 0;
         var result = await index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
             (_, _) =>
             {
@@ -456,14 +457,49 @@ public sealed class FilesystemListingIndexTests : IDisposable
                 return (new ListingCandidates([new("a", false)], new()), false);
             }, _ =>
             {
-                index.Changed("bucket", "a"); // Change the revision during every reconciliation probe.
+                // Writers keep changing the name while the journal is being applied.
+                if (Interlocked.Increment(ref writes) <= 5) index.Changed("bucket", "a");
                 return true;
             }, CancellationToken.None);
 
         Assert.Equal("a", Assert.Single(result.Entries).Name);
-        Assert.Equal("fallback_write_race", result.Statistics.IndexOutcome);
-        Assert.Equal((1L, "write_race", "building"), Assert.Single(measurements.Removals));
-        Assert.Equal((1L, "write_race"), Assert.Single(measurements.Fallbacks));
+        Assert.Equal("build", result.Statistics.IndexOutcome);
+        Assert.Empty(measurements.Removals);
+        Assert.Empty(measurements.Fallbacks);
+        var cached = await index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (_, _) => throw new InvalidOperationException("The journaled index must be reused."), _ => true, CancellationToken.None);
+        Assert.Equal("hit", cached.Statistics.IndexOutcome);
+    }
+
+    [Fact]
+    public async Task ReadDuringJournalReplay_WaitsAndSeesTheJournaledWrite()
+    {
+        await using var index = NewIndex();
+        var probing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), (observer, _) =>
+        {
+            observer?.Invoke("a", false);
+            index.Changed("bucket", "b");
+            return (new ListingCandidates([], new()), false);
+        }, entry =>
+        {
+            probing.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            return true;
+        }, CancellationToken.None);
+        Task<ListingCandidates> second;
+        try
+        {
+            await probing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            second = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+                (_, _) => throw new InvalidOperationException("The replaying build must be joined."), _ => true, CancellationToken.None);
+            await Task.Delay(50);
+            Assert.False(second.IsCompleted);
+        }
+        finally { release.TrySetResult(); }
+        Assert.Equal(new[] { "a", "b" }, (await first).Entries.Select(x => x.Name));
+        Assert.Equal(new[] { "a", "b" }, (await second).Entries.Select(x => x.Name));
     }
 
     [Fact]
@@ -1271,13 +1307,29 @@ public sealed class FilesystemListingIndexTests : IDisposable
         var actual = await indexed.ListDataCandidatesAsync("bucket", query);
         var expected = await scanner.ListDataCandidatesAsync("bucket", query);
         Assert.Equal(expected.Entries, actual.Entries);
-        Assert.True(actual.Statistics.ScannedEntries > 0);
+        Assert.Equal("hit", actual.Statistics.IndexOutcome);
         await indexed.DeleteDataAsync("bucket", key);
-        Assert.Equal((await scanner.ListDataCandidatesAsync("bucket", query)).Entries,
-            (await indexed.ListDataCandidatesAsync("bucket", query)).Entries);
-        Assert.Collection(measurements.Removals,
-            sample => Assert.Equal((1L, "hidden_key", "ready"), sample),
-            sample => Assert.Equal((1L, "hidden_key", "ready"), sample));
+        var afterDelete = await indexed.ListDataCandidatesAsync("bucket", query);
+        Assert.Equal((await scanner.ListDataCandidatesAsync("bucket", query)).Entries, afterDelete.Entries);
+        Assert.Equal("hit", afterDelete.Statistics.IndexOutcome);
+        Assert.Empty(measurements.Removals);
+    }
+
+    [Theory]
+    [InlineData(MetadataStorageMode.SeparateDirectory)]
+    [InlineData(MetadataStorageMode.Inline)]
+    public async Task AbandonedUploadDirectories_MatchColdScanner(MetadataStorageMode mode)
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "bucket"));
+        var indexed = CreateStorage(metadataMode: mode);
+        var scanner = CreateStorage(enabled: false, metadataMode: mode);
+        var query = new ListingQuery(BucketType.GeneralPurpose, delimiter: "/");
+        await indexed.ListDataCandidatesAsync("bucket", query);
+        await using (var write = await indexed.BeginWriteAsync("bucket", "staged/deeper/file"))
+            await write.Stream.WriteAsync(new byte[] { 1 });
+        var actual = await indexed.ListDataCandidatesAsync("bucket", query);
+        Assert.Equal((await scanner.ListDataCandidatesAsync("bucket", query)).Entries, actual.Entries);
+        Assert.Equal("hit", actual.Statistics.IndexOutcome);
     }
 
     [Fact]

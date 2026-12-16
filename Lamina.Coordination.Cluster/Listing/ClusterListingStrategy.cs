@@ -3,6 +3,7 @@ using Lamina.Storage.Core;
 using Lamina.Storage.Core.Coordination;
 using Lamina.Storage.Core.Listing;
 using Lamina.Storage.Filesystem;
+using Lamina.Storage.Filesystem.Coordination;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -60,7 +61,10 @@ public sealed class ClusterListingStrategy(ClusterNode node, FilesystemScanCoord
         var entity = BucketMessageExtractor.For(mutation.Bucket);
         switch (mutation.Kind)
         {
-            case FilesystemMutationKind.Object when mutation.Key is { } key:
+            // A hidden key is registered like an object: the owner probes the visible parent it projects to.
+            case FilesystemMutationKind.Object or FilesystemMutationKind.HiddenObject
+                when mutation.Key != null && SharedListingStrategy.ChangedPath(mutation) is { } change:
+                var key = change.RelativePath;
                 var id = Guid.NewGuid().ToString("N");
                 try
                 {
@@ -72,7 +76,8 @@ public sealed class ClusterListingStrategy(ClusterNode node, FilesystemScanCoord
                     throw new StorageOverloadedException("Cluster LIST coordination is unavailable.");
                 }
                 return new ObjectChange(region, _logger, new EndBucketChange(entity, mutation.Bucket, id, key));
-            case FilesystemMutationKind.HiddenObject or FilesystemMutationKind.BucketCreated or FilesystemMutationKind.BucketDeleted:
+            case FilesystemMutationKind.Object or FilesystemMutationKind.HiddenObject when mutation.Key != null:
+            case FilesystemMutationKind.BucketCreated or FilesystemMutationKind.BucketDeleted:
                 return new BucketChange(region, _logger, new InvalidateBucketListing(entity, mutation.Bucket));
             default:
                 return NoChange.Instance;
