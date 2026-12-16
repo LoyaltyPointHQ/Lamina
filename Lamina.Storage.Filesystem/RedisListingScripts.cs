@@ -155,9 +155,13 @@ internal static class RedisListingScripts
 
     // ARGV: payload key prefix, lower/upper lex bounds, candidate limit, idle TTL,
     // build ID, absolute TTL, build lease TTL, concurrent build limit,
-    // whether this call is allowed to acquire a build lease, scope base name, registry record,
-    // roll-up delimiter (UTF-8, empty for none) and the byte length of the query prefix.
-    // KEYS[15] is a short-lived, generation-fenced uncacheable marker.
+    // acquisition mode ('0' probe, '1' acquire on a miss, '2' refresh an expired index),
+    // scope base name, registry record, roll-up delimiter (UTF-8, empty for none), the byte
+    // length of the query prefix, serve-stale flag, stale retention and waiter lifetime.
+    // KEYS[15] is a short-lived, generation-fenced uncacheable marker; KEYS[16]/KEYS[17] are the
+    // namespace's published payloads by last read and their scope base names (stale mode only).
+    // Returns hit, stale (page, '1' when a refresh may acquire), miss, busy, dirty, uncacheable,
+    // build or, for a refresh of an index that is no longer expired, superseded.
     internal const string ReadOrAcquire = Scope + """
         -- A delimiter the scope does not group by is applied to its full keys (lexicographical
         -- members: UTF-8 name, NUL, kind). The keys of one common prefix are contiguous; the
@@ -196,34 +200,77 @@ internal static class RedisListingScripts
         if volume_dirty or bucket_dirty then return { 'dirty' } end
 
         local now = now_ms()
-        local m = redis.call('HMGET', KEYS[4], 'epoch', 'volume', 'bucket', 'id', 'count', 'absolute')
+        local mode = ARGV[10]
+        local stale_mode = ARGV[15] == '1'
+        local function retain(payload, id, expires)
+            -- Extend the charge first: an error must not leave data alive beyond its charge.
+            retain_charge_until(id, expires)
+            expires_at(KEYS[4], expires)
+            expires_at(payload, expires)
+            expires_at(payload .. ':applied', expires)
+            expires_at(payload .. ':folded', expires)
+            redis.call('ZADD', KEYS[8], expires, id)
+            register(ARGV[11], ARGV[12], expires)
+        end
+        local function slots_free()
+            redis.call('ZREMRANGEBYSCORE', KEYS[6], '-inf', now)
+            return redis.call('EXISTS', KEYS[5]) == 0 and redis.call('ZCARD', KEYS[6]) < tonumber(ARGV[9])
+        end
+        local stale = false
+        local m = redis.call('HMGET', KEYS[4], 'epoch', 'volume', 'bucket', 'id', 'count', 'absolute', 'used', 'expired')
         if volume and bucket and m[1] == epoch and m[2] == volume and m[3] == bucket and m[4] and m[5] and m[6] then
             local payload = ARGV[1] .. m[4]
-            local expires = math.min(tonumber(m[6]), now + tonumber(ARGV[5]))
             local charge_expiry = tonumber(redis.call('ZSCORE', KEYS[8], m[4]))
-            if expires > now and charge_expiry and charge_expiry > now and
-                redis.call('ZCARD', payload) == tonumber(m[5]) then
-                -- Extend the charge first: an error must not leave data alive beyond its charge.
-                retain_charge_until(m[4], expires)
-                expires_at(KEYS[4], expires)
-                expires_at(payload, expires)
-                expires_at(payload .. ':applied', expires)
-                expires_at(payload .. ':folded', expires)
-                redis.call('ZADD', KEYS[8], expires, m[4])
-                register(ARGV[11], ARGV[12], expires)
-                return { 'hit', read_page(payload) }
+            local intact = charge_expiry and charge_expiry > now and redis.call('ZCARD', payload) == tonumber(m[5])
+            if intact and not stale_mode then
+                local expires = math.min(tonumber(m[6]), now + tonumber(ARGV[5]))
+                if expires > now then
+                    retain(payload, m[4], expires)
+                    return { 'hit', read_page(payload) }
+                end
+            elseif intact then
+                -- An expired index stays expired: reads extend its retention, never its freshness.
+                local fresh = m[8] ~= '1' and tonumber(m[6]) > now and (tonumber(m[7]) or 0) + tonumber(ARGV[5]) > now
+                if mode == '2' then
+                    if fresh then return { 'superseded' } end
+                    stale = true
+                else
+                    -- Retained for one stale retention after the later of its freshness deadline and this read.
+                    local expires = math.max(tonumber(m[6]), now) + tonumber(ARGV[16])
+                    retain(payload, m[4], expires)
+                    -- The generations fence the index: they live at least as long as it does.
+                    if redis.call('PTTL', KEYS[2]) < expires - now then expires_at(KEYS[2], expires) end
+                    if redis.call('PTTL', KEYS[3]) < expires - now then expires_at(KEYS[3], expires) end
+                    redis.call('HSET', KEYS[4], 'used', string.format('%.0f', now))
+                    redis.call('ZADD', KEYS[16], now, m[4])
+                    redis.call('HSET', KEYS[17], m[4], ARGV[11])
+                    if fresh then return { 'hit', read_page(payload) } end
+                    redis.call('HSET', KEYS[4], 'expired', '1')
+                    return { 'stale', read_page(payload), slots_free() and '1' or '0' }
+                end
             end
         end
+        -- A refresh only replaces an expired index that is still current.
+        if mode == '2' and not stale then return { 'superseded' } end
 
         local negative = redis.call('HMGET', KEYS[15], 'epoch', 'volume', 'bucket', 'reason')
         if volume and bucket and negative[1] == epoch and negative[2] == volume and negative[3] == bucket and negative[4] then
             return { 'uncacheable', negative[4] }
         end
 
-        if redis.call('EXISTS', KEYS[5]) == 1 then return { 'busy' } end
-        redis.call('ZREMRANGEBYSCORE', KEYS[6], '-inf', now)
-        if redis.call('ZCARD', KEYS[6]) >= tonumber(ARGV[9]) then return { 'busy' } end
-        if ARGV[10] ~= '1' then return { 'miss' } end
+        -- A request waiting for another build registers itself as a waiter, renewed by every
+        -- poll: a build abandoned by its owner continues while anyone still waits for it.
+        local function busy()
+            if mode ~= '2' then
+                local waiters = ARGV[11] .. ':waiters'
+                redis.call('ZADD', waiters, now + tonumber(ARGV[17]), ARGV[6])
+                if redis.call('PTTL', waiters) < tonumber(ARGV[17]) then redis.call('PEXPIRE', waiters, ARGV[17]) end
+            end
+            return { 'busy' }
+        end
+        if not slots_free() then return busy() end
+        if mode == '0' then return { 'miss' } end
+        redis.call('ZREM', ARGV[11] .. ':waiters', ARGV[6])
         ensure_sequence(KEYS[10], KEYS[3], epoch, ARGV[6], KEYS[11], KEYS[12], KEYS[13])
         volume = initialize(KEYS[2], epoch, ARGV[6], ARGV[7])
         bucket = initialize(KEYS[3], epoch, ARGV[6], ARGV[7])
@@ -288,6 +335,12 @@ internal static class RedisListingScripts
         return 1
         """;
 
+    // KEYS: a scope's waiters. Returns how many requests polled for its build recently.
+    internal const string CountWaiters = State + """
+        redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms())
+        return redis.call('ZCARD', KEYS[1])
+        """;
+
     // A stale owner or a concurrent mutation cannot prevent a newer generation from being indexed.
     internal const string MarkUncacheable = Build + """
         if not is_current() then return 0 end
@@ -299,17 +352,30 @@ internal static class RedisListingScripts
         return 1
         """;
 
-    // Additional ARGV: estimated bytes, namespace budget, payload key prefix.
+    // Additional ARGV: estimated bytes, namespace budget, payload key prefix, serve-stale flag,
+    // stale retention. Additional KEYS: published payloads by last read, their scope base names.
     internal const string Reserve = Build + """
         if not is_current() then return 'superseded' end
         local now = now_ms()
         local lease_expiry = tonumber(redis.call('ZSCORE', KEYS[6], ARGV[4]))
         if not lease_expiry or lease_expiry <= now then return 'superseded' end
 
-        -- The lease was acquired on a miss. Discard its predecessor before charging the
-        -- replacement, including when a single scope exactly fills the budget.
+        local stale_mode = ARGV[8] == '1'
         local old = redis.call('HGET', KEYS[4], 'id')
-        if old then
+        local function evict(id)
+            local base = redis.call('HGET', KEYS[18], id)
+            redis.call('ZREM', KEYS[17], id)
+            redis.call('HDEL', KEYS[18], id)
+            if base and redis.call('HGET', base .. ':manifest', 'id') == id then
+                redis.call('DEL', base .. ':manifest')
+                unlink_payload(base .. ':names:' .. id)
+                uncharge(id)
+            end
+        end
+        -- The lease was acquired on a miss. Discard its predecessor before charging the
+        -- replacement, including when a single scope exactly fills the budget. An expired
+        -- index served while rebuilding (stale mode) is kept until the replacement publishes.
+        if old and not stale_mode then
             redis.call('DEL', KEYS[4])
             unlink_payload(ARGV[7] .. old)
             uncharge(old)
@@ -319,7 +385,33 @@ internal static class RedisListingScripts
         for _,id in ipairs(redis.call('ZRANGEBYSCORE', KEYS[8], '-inf', now, 'LIMIT', 0, 64)) do uncharge(id) end
         local used = tonumber(redis.call('HGET', KEYS[7], 'used')) or 0
         local bytes = tonumber(ARGV[5])
-        if used + bytes > tonumber(ARGV[6]) then return 'budget' end
+        local budget = tonumber(ARGV[6])
+        if stale_mode then
+            -- Forget payloads not read for a whole retention (their keys have expired).
+            for _, id in ipairs(redis.call('ZRANGEBYSCORE', KEYS[17], '-inf', now - tonumber(ARGV[9]), 'LIMIT', 0, 64)) do
+                evict(id)
+            end
+            -- Evict the least recently read indexes of other scopes, the one this build replaces last.
+            if used + bytes > budget then
+                for _, id in ipairs(redis.call('ZRANGE', KEYS[17], 0, 63)) do
+                    if id ~= old then
+                        evict(id)
+                        used = tonumber(redis.call('HGET', KEYS[7], 'used')) or 0
+                        if used + bytes <= budget then break end
+                    end
+                end
+            end
+            if used + bytes > budget and old then
+                evict(old)
+                if redis.call('HGET', KEYS[4], 'id') == old then
+                    redis.call('DEL', KEYS[4])
+                    unlink_payload(ARGV[7] .. old)
+                    uncharge(old)
+                end
+                used = tonumber(redis.call('HGET', KEYS[7], 'used')) or 0
+            end
+        end
+        if used + bytes > budget then return 'budget' end
         redis.call('HSET', KEYS[7], ARGV[4], ARGV[5])
         redis.call('HINCRBY', KEYS[7], 'used', ARGV[5])
         redis.call('ZADD', KEYS[8], lease_expiry, ARGV[4])
@@ -362,28 +454,50 @@ internal static class RedisListingScripts
         return watermark
         """;
 
-    // Additional ARGV: remaining absolute lifetime, idle TTL, build deadline.
+    // Additional ARGV: remaining absolute lifetime, idle TTL, build deadline, serve-stale flag,
+    // stale retention. Additional KEYS: published payloads by last read, their scope base names.
     internal const string Publish = Build + """
         if not is_current() or not redis.call('ZSCORE', KEYS[15], '') then return 0 end
         if redis.call('HGET', KEYS[14], 'id') ~= ARGV[4] then return 0 end
         if tonumber(ARGV[5]) <= 0 then return 0 end
         local now = now_ms()
+        local stale_mode = ARGV[8] == '1'
         local absolute = math.min(now + tonumber(ARGV[5]), tonumber(ARGV[7]))
-        if absolute <= now then return 0 end
-        local expires = math.min(absolute, now + tonumber(ARGV[6]))
+        -- In stale mode an index that expired while being built is still published: the next
+        -- read serves it and refreshes it.
+        if absolute <= now and not stale_mode then return 0 end
+        local expires = stale_mode and (math.max(absolute, now) + tonumber(ARGV[9])) or math.min(absolute, now + tonumber(ARGV[6]))
         retain_charge_until(ARGV[4], expires)
         redis.call('ZREM', KEYS[15], '')
         expires_at(KEYS[15], expires)
         expires_at(KEYS[15] .. ':applied', expires)
         expires_at(KEYS[15] .. ':folded', expires)
+        -- Swap: the expired index this build replaces (stale mode) is discarded atomically.
+        local base = string.sub(KEYS[4], 1, -10)
+        local old = redis.call('HGET', KEYS[4], 'id')
+        if old and old ~= ARGV[4] then
+            unlink_payload(base .. ':names:' .. old)
+            uncharge(old)
+            redis.call('ZREM', KEYS[17], old)
+            redis.call('HDEL', KEYS[18], old)
+        end
+        redis.call('DEL', KEYS[4])
         redis.call('HSET', KEYS[4], 'epoch', ARGV[1], 'volume', ARGV[2], 'bucket', ARGV[3],
-            'id', ARGV[4], 'count', redis.call('ZCARD', KEYS[15]), 'absolute', string.format('%.0f', absolute))
+            'id', ARGV[4], 'count', redis.call('ZCARD', KEYS[15]), 'absolute', string.format('%.0f', absolute),
+            'used', string.format('%.0f', now))
         expires_at(KEYS[4], expires)
         redis.call('ZADD', KEYS[8], expires, ARGV[4])
+        if stale_mode then
+            redis.call('ZADD', KEYS[17], now, ARGV[4])
+            redis.call('HSET', KEYS[18], ARGV[4], base)
+        end
         -- The absolute lifetime is measured from the beginning of the scan, not
-        -- from admission to a queue. Retain the clean generations at least that long.
-        if redis.call('PTTL', KEYS[2]) < absolute - now then expires_at(KEYS[2], absolute) end
-        if redis.call('PTTL', KEYS[3]) < absolute - now then expires_at(KEYS[3], absolute) end
+        -- from admission to a queue. Retain the clean generations at least that long,
+        -- and the scope's registration (writers find it there) as long as the index.
+        local retained = math.max(absolute, expires)
+        if redis.call('PTTL', KEYS[2]) < retained - now then expires_at(KEYS[2], retained) end
+        if redis.call('PTTL', KEYS[3]) < retained - now then expires_at(KEYS[3], retained) end
+        if redis.call('PTTL', KEYS[9]) < expires - now then expires_at(KEYS[9], expires) end
         -- End the build lease atomically with publication. A racing renewal
         -- cannot shorten or extend the published index's own lifetime. Writers now
         -- update the published payload, which is the staged one.

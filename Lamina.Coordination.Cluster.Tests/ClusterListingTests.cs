@@ -126,6 +126,45 @@ public sealed class ClusterListingTests
         Assert.Contains(new ListingEntry("visible/", true), env.Truth("bucket", query));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARequesterThatLeavesStopsTheOwnersBuildUnlessAbandonedBuildsContinue(bool continueAbandoned)
+    {
+        await using var env = await ListingCluster.StartAsync(1,
+            index: new FilesystemListingIndexSettings { ContinueAbandonedBuilds = continueAbandoned },
+            scans: new FilesystemScanSettings { MaxConcurrency = 1, MaxBackgroundConcurrency = 1 });
+        var scans = env.Scans(0);
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        var held = await scans.AcquireAsync();
+        using var cancellation = new CancellationTokenSource();
+        var list = env.Storage(0).ListDataCandidatesAsync("bucket", query, cancellation.Token);
+        // The owner's build waits for scan admission.
+        await WaitUntilAsync(() => scans.WaitingScans == 1);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => list);
+        if (continueAbandoned)
+        {
+            await Task.Delay(300);
+            Assert.Equal(1, scans.WaitingScans);
+            held.Dispose();
+            await WaitUntilAsync(() => scans.WaitingScans == 0 && scans.ActiveScans == 0);
+            Assert.Equal("hit", (await env.ListAsync(0, "bucket", query)).Statistics.IndexOutcome);
+        }
+        else
+        {
+            await WaitUntilAsync(() => scans.WaitingScans == 0);
+            held.Dispose();
+            Assert.Equal("build", (await env.ListAsync(0, "bucket", query)).Statistics.IndexOutcome);
+        }
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        for (var attempt = 0; attempt < 200 && !condition(); attempt++) await Task.Delay(25);
+        Assert.True(condition());
+    }
+
     [Fact]
     public async Task ListingWithoutAnOwnerIsRejectedInsteadOfScanned()
     {
@@ -142,10 +181,12 @@ public sealed class ClusterListingTests
         private readonly string _root = Path.Combine(Path.GetTempPath(), $"lamina-cluster-list-{Guid.NewGuid():N}");
         private readonly List<FilesystemObjectDataStorage> _storages = [];
         private readonly List<StorageCoordinator> _coordinators = [];
+        private readonly List<FilesystemScanCoordinator> _scans = [];
 
         public List<ClusterNode> Nodes { get; } = [];
 
-        public static async Task<ListingCluster> StartAsync(int count, MetadataStorageMode mode = MetadataStorageMode.Inline)
+        public static async Task<ListingCluster> StartAsync(int count, MetadataStorageMode mode = MetadataStorageMode.Inline,
+            FilesystemListingIndexSettings? index = null, FilesystemScanSettings? scans = null)
         {
             var env = new ListingCluster();
             Directory.CreateDirectory(env.BucketPath("bucket"));
@@ -155,14 +196,15 @@ public sealed class ClusterListingTests
             for (var i = 0; i < count; i++)
             {
                 FilesystemObjectDataStorage? storage = null;
-                var scans = new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings()));
-                var engine = new ClusterListingEngine(Options.Create(new FilesystemListingIndexSettings()), scans, () => storage!);
+                var nodeScans = new FilesystemScanCoordinator(Options.Create(scans ?? new FilesystemScanSettings()));
+                var engine = new ClusterListingEngine(Options.Create(index ?? new FilesystemListingIndexSettings()), nodeScans, () => storage!);
+                env._scans.Add(nodeScans);
                 var settings = TestCluster.Settings(name);
                 if (env.Nodes.Count > 0) settings.SeedNodes = [env.Nodes[0].SelfAddress.ToString()];
                 var node = await ClusterNode.StartAsync(settings, engine);
                 env.Nodes.Add(node);
                 var driver = new ClusterStorageCoordinationDriver(node, listingStrategy: new ClusterListingStrategy(node));
-                var coordinator = new StorageCoordinator(() => driver, scans, listingEnabled: true);
+                var coordinator = new StorageCoordinator(() => driver, nodeScans, listingEnabled: true);
                 storage = new FilesystemObjectDataStorage(filesystem, network, new LinuxZeroCopyHelper(NullLogger<LinuxZeroCopyHelper>.Instance),
                     NullLogger<FilesystemObjectDataStorage>.Instance, coordinator);
                 env._coordinators.Add(coordinator);
@@ -175,6 +217,7 @@ public sealed class ClusterListingTests
         public string BucketPath(string bucket) => Path.Combine(_root, bucket);
         public FilesystemObjectDataStorage Storage(int node) => _storages[node];
         public StorageCoordinator Coordinator(int node) => _coordinators[node];
+        public FilesystemScanCoordinator Scans(int node) => _scans[node];
 
         public Task<ListingCandidates> ListAsync(int node, string bucket, ListingQuery query) =>
             _storages[node].ListDataCandidatesAsync(bucket, query);

@@ -28,9 +28,11 @@ public sealed class ClusterListingStrategy(ClusterNode node, ILogger? logger = n
     {
         if (node.ListingRegion is { } region)
         {
+            var entity = BucketMessageExtractor.For(bucket);
+            var requestId = Guid.NewGuid().ToString("N");
             try
             {
-                var reply = await region.Ask<object>(new ListBucket(BucketMessageExtractor.For(bucket), bucket, ListingRequest.From(query)),
+                var reply = await region.Ask<object>(new ListBucket(entity, bucket, ListingRequest.From(query), requestId),
                     node.Settings.ListingTimeout, cancellationToken);
                 switch (reply)
                 {
@@ -45,7 +47,14 @@ public sealed class ClusterListingStrategy(ClusterNode node, ILogger? logger = n
             }
             catch (AskTimeoutException)
             {
+                region.Tell(new CancelListing(entity, requestId));
                 _logger.LogWarning("The bucket's listing owner did not answer; rejecting the listing");
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // The owner stops waiting too; whether its build continues is the index's policy.
+                region.Tell(new CancelListing(entity, requestId));
+                throw;
             }
         }
         // Without the bucket's owner there is no index to serve the LIST: reject it, never scan

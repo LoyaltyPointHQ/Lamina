@@ -133,6 +133,12 @@ tolerations: []
 affinity: {}
 
 # Application configuration (non-sensitive data only)
+# Example: use the LIST index more aggressively (both default to false):
+# config:
+#   StorageCoordinator:
+#     ListingIndex:
+#       ContinueAbandonedBuilds: true     # finish builds whose requests left
+#       ServeStaleWhileRebuilding: true   # serve expired indexes while rebuilding them in the background
 config: {}
 
 # Secrets configuration for sensitive data

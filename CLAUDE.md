@@ -577,9 +577,24 @@ is independently opt-in. Example settings with both enabled:
   including visible empty directories. Multipart prefixes remain freshly merged
   by the facade. GeneralPurpose/Directory ordering and token formats are unchanged.
 - The absolute lifetime defaults to 30 minutes from scan start; listing reads extend
-  only the 30-second idle lifetime. Mutations do not extend either lifetime. Expired
-  indexes are rebuilt before serving; no stale-while-revalidate. A pause of at least
-  30 seconds or a traversal of at least 30 minutes can cause additional scans.
+  only the 30-second idle lifetime. Mutations do not extend either lifetime. By default
+  expired indexes are rebuilt before serving. A pause of at least 30 seconds or a traversal
+  of at least 30 minutes can cause additional scans.
+- Build lifetime policy is shared by every driver in `ListingBuildCoordinator`
+  (`Coordination/`): detached builds, waiter counting, abandonment, background refresh
+  (one per scope, background scan priority), shutdown. Drivers keep only index-specific parts.
+  `ListingIndex:ContinueAbandonedBuilds` (default false) completes builds nobody waits for
+  (bounded by one absolute lifetime); when false every driver cancels them (Cluster: requester
+  sends `CancelListing`, the owner also stops after `ListingTimeout`; Redis: pollers register in
+  `{scope}:waiters`, an abandoned build stops when none remain).
+  `ListingIndex:ServeStaleWhileRebuilding` (default false): an expired index (absolute or idle;
+  expiry is sticky) keeps serving (`stale` outcome) while a background rebuild replaces it;
+  writes maintain expired indexes like active ones. Local: the expired state stays in
+  `_states`, its rebuild is `State.Refresh` until swapped; budget eviction takes the replaced
+  index last and hands the scope to its rebuild. Redis: manifest `used`/`expired` fields, keys
+  retained one absolute lifetime after the later of expiry and last read, `Reserve` keeps the
+  predecessor and evicts other scopes by last read (`lru`, `lru-scopes`), `Publish` swaps.
+  The Redis driver and index are disposable: shutdown releases build leases at once.
 - Every LIST either hits an index, joins the build of its scope or queues its own build;
   there is no scan that does not build (except `ListingIndex:Enabled=false`). When a build is discarded, its owner and waiters of the same page get
   the page its scan selected; other waiters get the complete journaled snapshot if the scan

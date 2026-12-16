@@ -8,6 +8,8 @@ internal static class ListingMetrics
 {
     private static readonly Meter Meter = new("Lamina.Storage.Listing");
     internal static readonly Counter<long> Hits = Meter.CreateCounter<long>("listing.index.hits");
+    internal static readonly Counter<long> StaleHits = Meter.CreateCounter<long>("listing.index.stale_hits");
+    internal static readonly Counter<long> Refreshes = Meter.CreateCounter<long>("listing.index.refreshes");
     internal static readonly Counter<long> Builds = Meter.CreateCounter<long>("listing.index.builds");
     internal static readonly Counter<long> Fallbacks = Meter.CreateCounter<long>("listing.index.fallbacks");
     internal static readonly Counter<long> Rejections = Meter.CreateCounter<long>("listing.index.rejections");
@@ -32,6 +34,9 @@ internal static class ListingMetrics
 
     internal static void RecordIndexHit() => Hits.Add(1);
     internal static void RecordIndexBuild() => Builds.Add(1);
+    internal static void RecordStaleHit() => StaleHits.Add(1);
+    /// <summary>Background rebuild of an expired index: started, published, failed or superseded.</summary>
+    internal static void RecordRefresh(string outcome) => Refreshes.Add(1, new KeyValuePair<string, object?>("outcome", outcome));
     internal static void RecordIndexFallback(string reason) => Fallbacks.Add(1, new KeyValuePair<string, object?>("reason", reason));
     internal static void RecordRejection(string reason) => Rejections.Add(1, new KeyValuePair<string, object?>("reason", reason));
     internal static void RecordSharedWaiter(long change) => SharedWaiters.Add(change);

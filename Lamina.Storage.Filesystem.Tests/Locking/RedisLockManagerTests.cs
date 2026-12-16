@@ -20,6 +20,15 @@ public sealed class RedisFactAttribute : FactAttribute
     }
 }
 
+public sealed class RedisTheoryAttribute : TheoryAttribute
+{
+    public RedisTheoryAttribute()
+    {
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("LAMINA_TEST_REDIS_CONNECTION_STRING")))
+            Skip = "Set LAMINA_TEST_REDIS_CONNECTION_STRING to an isolated test Redis instance.";
+    }
+}
+
 [Collection("Redis")]
 public sealed class RedisLockManagerTests : IDisposable
 {

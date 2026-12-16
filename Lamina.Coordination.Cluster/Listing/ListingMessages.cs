@@ -9,7 +9,10 @@ internal interface IBucketEnvelope
     string EntityId { get; }
 }
 
-internal sealed record ListBucket(string EntityId, string Bucket, ListingRequest Request) : IBucketEnvelope;
+internal sealed record ListBucket(string EntityId, string Bucket, ListingRequest Request, string RequestId) : IBucketEnvelope;
+
+/// <summary>The requester of a listing left: the owner stops waiting for it (the index decides whether its build continues).</summary>
+internal sealed record CancelListing(string EntityId, string RequestId) : IBucketEnvelope;
 
 /// <summary>Registers a change before its filesystem work: until it ends, listings probe the key.</summary>
 internal sealed record BeginBucketChange(string EntityId, string Bucket, string ChangeId, string Key) : IBucketEnvelope;

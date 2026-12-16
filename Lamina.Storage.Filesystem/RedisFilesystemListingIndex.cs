@@ -20,7 +20,7 @@ namespace Lamina.Storage.Filesystem;
 /// the live scopes it affects, and a build reconciles the changes made during its scan before it
 /// publishes. Only coarse events (bucket lifecycle, aliases) invalidate whole buckets.
 /// </summary>
-internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex
+internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingIndex, IAsyncDisposable
 {
     private const int LeaseMilliseconds = 120_000;
     private const int UncacheableMilliseconds = 5_000;
@@ -41,11 +41,15 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
     private readonly ConnectionMultiplexer _redis;
     private readonly IDatabase _database;
     private readonly FilesystemListingIndexSettings _settings;
-    private readonly FilesystemScanCoordinator _scans;
+    // Build lifetime (abandonment, refreshes, shutdown) is the policy shared by every driver.
+    private readonly ListingBuildCoordinator _builds;
     private readonly ILogger<RedisFilesystemListingIndex> _logger;
     private readonly string _root;
     private readonly string _epochKey;
     private readonly string _volume;
+    private readonly string _lru;
+    private readonly string _lruScopes;
+    private readonly long _waiterMilliseconds;
     private readonly long _absoluteMilliseconds;
     private readonly long _idleMilliseconds;
     private readonly int _leaseMilliseconds;
@@ -95,8 +99,12 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         _renewInterval = renewInterval;
         _busyPollInterval = busyPollInterval;
         _waitingBuilds = new SemaphoreSlim(scans.QueueCapacity, scans.QueueCapacity);
-        _scans = scans;
         _logger = logger;
+        _builds = new ListingBuildCoordinator(_settings, scans, logger);
+        _lru = _root + ":lru";
+        _lruScopes = _root + ":lru-scopes";
+        // A poller renews its registration at least once per maximum poll interval (with jitter).
+        _waiterMilliseconds = (long)(4 * Math.Max(_busyPollInterval.TotalMilliseconds, 1000));
     }
 
     public async ValueTask<IAsyncDisposable> BeginMutationAsync(string bucket, bool volumeWide, CancellationToken cancellationToken)
@@ -204,13 +212,13 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
                 {
                     // Probe without consuming a scan slot or acquiring a build
                     // lease while another replica owns this scope.
-                    var reply = await LookupAsync(scope, bounds, rollUp, query.CandidateLimit, id, acquire: false, cancellationToken);
+                    var reply = await LookupAsync(scope, bounds, rollUp, query.CandidateLimit, id, Probe, cancellationToken);
                     if ((string?)reply?[0] == "miss")
                     {
                         // Acquire locally first, then repeat the atomic lookup:
                         // another replica may have completed or started a build.
-                        admission = await _scans.AcquireAsync(cancellationToken);
-                        reply = await LookupAsync(scope, bounds, rollUp, query.CandidateLimit, id, acquire: true, cancellationToken);
+                        admission = await _builds.AdmitAsync(background: false, cancellationToken);
+                        reply = await LookupAsync(scope, bounds, rollUp, query.CandidateLimit, id, Acquire, cancellationToken);
                     }
 
                     var status = (string?)reply?[0];
@@ -231,7 +239,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
                             cancellationToken);
                     }
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (status == "hit")
+                    if (status is "hit" or "stale")
                     {
                         var rows = (RedisResult[])reply![1]!;
                         var entries = new ListingEntry[rows.Length];
@@ -239,8 +247,15 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
                         {
                             for (var i = 0; i < entries.Length; i++)
                                 entries[i] = RedisListingEncoding.Decode(((byte[]?)rows[i])!, query.Order);
-                            ListingMetrics.RecordIndexHit();
-                            return new ListingCandidates(entries, new ListingStatistics { IndexOutcome = "hit", PeakCandidates = entries.Length });
+                            if (status == "hit") ListingMetrics.RecordIndexHit();
+                            else
+                            {
+                                // An expired index serves while one replica rebuilds it in the background.
+                                ListingMetrics.RecordStaleHit();
+                                if ((string?)reply[2] == "1")
+                                    _builds.TryRefresh(scope.Base, token => RefreshAsync(scope, bounds, rollUp, indexScan, probe, token));
+                            }
+                            return new ListingCandidates(entries, new ListingStatistics { IndexOutcome = status, PeakCandidates = entries.Length });
                         }
                         catch (Exception ex) when (ex is FormatException or DecoderFallbackException)
                         {
@@ -291,17 +306,24 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         }
     }
 
+    // ReadOrAcquire modes: look up only, acquire a build on a miss, refresh an expired index.
+    private const string Probe = "0";
+    private const string Acquire = "1";
+    private const string Refresh = "2";
+
     private async Task<RedisResult[]?> LookupAsync(IndexScope scope, (RedisValue Lower, RedisValue Upper) bounds,
-        (RedisValue Delimiter, int PrefixBytes) rollUp, int limit, string id, bool acquire, CancellationToken cancellationToken)
+        (RedisValue Delimiter, int PrefixBytes) rollUp, int limit, string id, string mode, CancellationToken cancellationToken)
     {
+        var acquire = mode != Probe;
         try
         {
             if (!await HasSupportedServerAsync(cancellationToken)) return null;
             cancellationToken.ThrowIfCancellationRequested();
-            var lookup = EvaluateAsync(RedisListingScripts.ReadOrAcquire, [.. scope.Keys, scope.UncacheableKey],
+            var lookup = EvaluateAsync(RedisListingScripts.ReadOrAcquire, [.. scope.Keys, scope.UncacheableKey, _lru, _lruScopes],
                 [scope.PayloadPrefix, bounds.Lower, bounds.Upper, limit, _idleMilliseconds,
                     id, _absoluteMilliseconds, Math.Min(_absoluteMilliseconds, _leaseMilliseconds), _settings.MaxConcurrentBuilds,
-                    acquire ? "1" : "0", scope.Base, scope.Record, rollUp.Delimiter, rollUp.PrefixBytes]);
+                    mode, scope.Base, scope.Record, rollUp.Delimiter, rollUp.PrefixBytes,
+                    _builds.ServeStale ? "1" : "0", StaleRetentionMilliseconds, _waiterMilliseconds]);
             // An acquiring script may still execute after a canceled await. Await
             // its reply so an acquired lease is always handed to a build/cleanup.
             return (RedisResult[])(acquire ? await lookup : await lookup.WaitAsync(cancellationToken))!;
@@ -320,48 +342,101 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         }
     }
 
+    // An expired index (stale mode) is retained for one absolute lifetime after the later of its
+    // freshness deadline and its last read.
+    private long StaleRetentionMilliseconds => _absoluteMilliseconds;
+
     private async Task<ListingCandidates> StartBuildAsync(IndexScope scope, RedisValue[] owner, string id, RedisValue buildDeadline,
         long start, IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, IDisposable admission,
         Func<ListingEntry, bool>? probe, CancellationToken requestToken)
     {
-        var workCancellation = new CancellationTokenSource();
-        var registration = requestToken.Register(() =>
-            workCancellation.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(_absoluteMilliseconds, TimeSpan.FromMinutes(30).TotalMilliseconds))));
-        Task<ListingCandidates> work;
+        // The build belongs to the shared index, not to the first HTTP request: when that request
+        // leaves, the shared policy decides. Requests of other replicas wait by polling, not by
+        // joining this task, so an abandoned build continues while any of them still polls.
+        ListingBuild<ListingCandidates>? build = null;
+        var sync = new object();
         try
         {
-            work = Task.Run(async () =>
-            {
-                try
+            build = _builds.Start(sync, token => RunBuildAsync(scope, owner, id, buildDeadline, start, scan, indexScan, admission, probe, token),
+                () =>
                 {
-                    return await BuildAsync(scope, owner, id, buildDeadline, start, scan, indexScan, admission, probe,
-                        workCancellation.Token);
-                }
-                finally { registration.Dispose(); admission.Dispose(); workCancellation.Dispose(); }
-            });
+                    _ = CancelUnlessWaitedForAsync(scope, build!);
+                    return false;
+                });
         }
         catch
         {
-            registration.Dispose();
             admission.Dispose();
-            workCancellation.Dispose();
-            await ReleaseBuildAsync([.. scope.Keys, scope.PayloadPrefix + id, scope.UncacheableKey], id);
+            await ReleaseBuildAsync([.. scope.Keys, scope.PayloadPrefix + id, scope.UncacheableKey, _lru, _lruScopes], id);
             throw;
         }
+        lock (sync) build.TryJoin();
+        return await build.WaitAsync(requestToken);
+    }
 
-        // The build belongs to the shared index, not to the first HTTP request.
-        // If that request disappears, another replica can still use the result.
-        // Bound truly orphaned work; cancellation remains cooperative for filesystem I/O.
-        _ = work.ContinueWith(static task => _ = task.Exception, CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-        return await work.WaitAsync(requestToken);
+    private async Task<ListingCandidates> RunBuildAsync(IndexScope scope, RedisValue[] owner, string id, RedisValue buildDeadline,
+        long start, IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, IDisposable admission,
+        Func<ListingEntry, bool>? probe, CancellationToken cancellationToken)
+    {
+        try { return await BuildAsync(scope, owner, id, buildDeadline, start, scan, indexScan, admission, probe, cancellationToken); }
+        finally { admission.Dispose(); }
+    }
+
+    /// <summary>Cancels a build its owner abandoned once no request of any replica polls for it.</summary>
+    private async Task CancelUnlessWaitedForAsync(IndexScope scope, ListingBuild<ListingCandidates> build)
+    {
+        var interval = TimeSpan.FromMilliseconds(Math.Min(_busyPollInterval.TotalMilliseconds, 1000));
+        try
+        {
+            while (!build.Task.IsCompleted)
+            {
+                if ((long)await EvaluateAsync(RedisListingScripts.CountWaiters, [scope.Base + ":waiters"], []) == 0) break;
+                await Task.Delay(interval, _builds.ShutdownToken);
+            }
+        }
+        catch (OperationCanceledException) when (_builds.IsShuttingDown) { }
+        catch (Exception ex) when (IsRedisFailure(ex))
+        {
+            // Without Redis this build cannot publish anyway.
+            _logger.LogDebug(ex, "Could not count the waiters of an abandoned shared LIST build; cancelling it");
+        }
+        build.Cancel();
+    }
+
+    /// <summary>
+    /// Rebuilds an expired index in the background (background scan priority); it keeps serving
+    /// until the rebuild publishes. Returns whether a replacement was published.
+    /// </summary>
+    private async Task<bool> RefreshAsync(IndexScope scope, (RedisValue Lower, RedisValue Upper) bounds,
+        (RedisValue Delimiter, int PrefixBytes) rollUp, IndexedFilesystemScan indexScan, Func<ListingEntry, bool>? probe,
+        CancellationToken cancellationToken)
+    {
+        var id = NewId();
+        var admission = await _builds.AdmitAsync(background: true, cancellationToken);
+        RedisResult[]? reply;
+        try { reply = await LookupAsync(scope, bounds, rollUp, 1, id, Refresh, cancellationToken); }
+        catch
+        {
+            admission.Dispose();
+            throw;
+        }
+        if ((string?)reply?[0] != "build")
+        {
+            admission.Dispose();
+            return false;
+        }
+        RedisValue[] owner = [(string?)reply![1], (string?)reply[2], (string?)reply[3], id];
+        var start = long.Parse((string)reply[5]!, CultureInfo.InvariantCulture);
+        var build = _builds.Start(new object(), token => RunBuildAsync(scope, owner, id, (string?)reply[4], start, indexScan, indexScan,
+            admission, probe, token), detached: true);
+        return (await build.Task).Statistics.IndexOutcome == "build";
     }
 
     private async Task<ListingCandidates> BuildAsync(IndexScope scope, RedisValue[] owner, string id, RedisValue buildDeadline,
         long start, IndexedFilesystemScan scan, IndexedFilesystemScan indexScan, IDisposable admission,
         Func<ListingEntry, bool>? probe, CancellationToken cancellationToken)
     {
-        RedisKey[] keys = [.. scope.Keys, scope.PayloadPrefix + id, scope.UncacheableKey];
+        RedisKey[] keys = [.. scope.Keys, scope.PayloadPrefix + id, scope.UncacheableKey, _lru, _lruScopes];
         var members = new List<RedisValue>();
         var folded = new List<RedisValue>();
         long reserved = 0;
@@ -431,7 +506,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
             try
             {
                 var reservation = (string?)await EvaluateAsync(RedisListingScripts.Reserve, keys,
-                    [.. owner, reserved, _settings.SizeLimit, scope.PayloadPrefix]);
+                    [.. owner, reserved, _settings.SizeLimit, scope.PayloadPrefix, StaleFlag, StaleRetentionMilliseconds]);
                 if (reservation != "ok")
                 {
                     var reason = reservation == "budget" ? "budget_exhausted" : "write_race";
@@ -465,7 +540,8 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
 
                 cancellationToken.ThrowIfCancellationRequested();
                 var remaining = _absoluteMilliseconds - (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-                return (long)await EvaluateAsync(RedisListingScripts.Publish, keys, [.. owner, remaining, _idleMilliseconds, buildDeadline]) == 1
+                return (long)await EvaluateAsync(RedisListingScripts.Publish, keys,
+                        [.. owner, remaining, _idleMilliseconds, buildDeadline, StaleFlag, StaleRetentionMilliseconds]) == 1
                     ? WithOutcome(page, "build")
                     : Fallback(page, "write_race");
             }
@@ -641,7 +717,7 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
     /// </summary>
     private async Task<ListingCandidates> ScanIndexDisabledAsync(IndexedFilesystemScan scan, CancellationToken cancellationToken)
     {
-        using var admission = await _scans.AcquireAsync(cancellationToken);
+        using var admission = await _builds.AdmitAsync(background: false, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         return WithOutcome(scan(null, null, cancellationToken).Page, "fallback_disabled");
     }
@@ -935,6 +1011,14 @@ internal sealed class RedisFilesystemListingIndex : ISharedFilesystemListingInde
         (bucket, path, directory) = (parts[1], parts[2], parts[3] == "1");
         return true;
     }
+
+    private RedisValue StaleFlag => _builds.ServeStale ? "1" : "0";
+
+    /// <summary>
+    /// Shutdown cancels every build and refresh of this replica; each releases its scope lease at
+    /// once, so another replica takes the scope over instead of waiting for the lease to expire.
+    /// </summary>
+    public ValueTask DisposeAsync() => _builds.DisposeAsync();
 
     private Task<RedisResult> EvaluateAsync(string script, RedisKey[] keys, RedisValue[] args) =>
         _database.ScriptEvaluateAsync(script, keys, args, CommandFlags.DemandMaster);

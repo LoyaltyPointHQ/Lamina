@@ -2,6 +2,7 @@ using System.Runtime.ExceptionServices;
 using Lamina.Storage.Core;
 using Lamina.Storage.Core.Listing;
 using Lamina.Storage.Filesystem.Configuration;
+using Lamina.Storage.Filesystem.Coordination;
 using Microsoft.Extensions.Options;
 using static Lamina.Storage.Filesystem.Coordination.ListingMetrics;
 
@@ -27,7 +28,8 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
 
     private readonly FilesystemListingIndexSettings _settings;
     private readonly TimeProvider _clock;
-    private readonly FilesystemScanCoordinator _scans;
+    // Build lifetime (waiters, abandonment, refreshes, shutdown) is the policy shared by every driver.
+    private readonly ListingBuildCoordinator _builds;
     private readonly string _metadataDirectoryName;
     private readonly string _tempPrefix;
     private readonly object _sync = new();
@@ -43,8 +45,6 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             return buckets != 0 ? buckets : StringComparer.OrdinalIgnoreCase.Compare(left.Key, right.Key);
         }));
     private long _bytes;
-    private readonly CancellationTokenSource _shutdown = new();
-    private readonly HashSet<Task<BuildResult>> _pending = new();
     private readonly record struct QueryKey(string Bucket, string Prefix, string? Delimiter, ListingOrder Order);
 
     private sealed class State
@@ -70,9 +70,13 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         // requests that waited for it once.
         public List<ListingEntry>? Snapshot;
         public List<ListingEntry>? Entries;
-        public Task<BuildResult>? Task;
-        public required CancellationTokenSource Cancellation;
-        public int Waiters;
+        public ListingBuild<BuildResult>? Build;
+        // ServeStaleWhileRebuilding: an expired index still serving (in _states) and the background
+        // rebuild that replaces it when published (not in _states until then).
+        public State? Refresh;
+        public State? Stale;
+        // An expired index serving stale reads stays expired: reads extend Used, not its freshness.
+        public ListingIndexRemovalReason? Expired;
     }
 
     private sealed record BuildResult(ListingCandidates Fallback);
@@ -98,7 +102,7 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             || _settings.SizeLimit <= 0 || _settings.MaxConcurrentBuilds <= 0)
             throw new ArgumentException("Listing index expiration, size and concurrency limits must be positive.", nameof(settings));
         _clock = clock ?? TimeProvider.System;
-        _scans = scans ?? new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings()));
+        _builds = new ListingBuildCoordinator(_settings, scans ?? new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings())));
     }
 
     public bool Enabled => _settings.Enabled;
@@ -121,7 +125,7 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         Func<ListingEntry, bool> exists, CancellationToken cancellationToken, ListingQuery? indexQuery, CandidateScan? indexScan)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        _shutdown.Token.ThrowIfCancellationRequested();
+        _builds.ShutdownToken.ThrowIfCancellationRequested();
         if (!Enabled || query.CandidateLimit == 0)
             return WithOutcome(await ScanFallbackAsync(scan, cancellationToken), "fallback_disabled");
         var cachedQuery = indexQuery ?? query;
@@ -130,13 +134,27 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         // never served by a scan that does not build. Builds queue for scan admission (bounded by
         // the scan coordinator, which rejects with SlowDown when its queue is full). A scope known
         // not to fit the budget is rejected until its marker expires.
+        var build = indexScan ?? scan;
         State state;
         bool owner = false, unbuildable = false;
+        ListingCandidates? stalePage = null;
         lock (_sync)
         {
             if (_states.TryGetValue(key, out var cached))
             {
-                if (GetExpirationReason(cached) is { } expiration) Remove(cached, expiration);
+                if (GetExpirationReason(cached) is { } expiration)
+                {
+                    // ServeStaleWhileRebuilding keeps an expired index serving while it is rebuilt in
+                    // the background; a build that outlived its lifetime is still joined.
+                    if (!_builds.ServeStale) Remove(cached, expiration);
+                    else if (cached.Entries != null && cached.Servable)
+                    {
+                        cached.Expired = expiration;
+                        StaleHits.Add(1);
+                        cached.Used = _clock.GetTimestamp();
+                        stalePage = Page(cached.Entries, query, cached.Key.Delimiter, new ListingStatistics { IndexOutcome = "stale" });
+                    }
+                }
                 else if (cached.Entries != null && cached.Servable)
                 {
                     Hits.Add(1);
@@ -144,50 +162,32 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
                     return Page(cached.Entries, query, cached.Key.Delimiter, new ListingStatistics { IndexOutcome = "hit" });
                 }
             }
-            if (_states.TryGetValue(key, out state!)) { }
+            if (stalePage != null) state = null!;
+            else if (_states.TryGetValue(key, out state!)) { }
             else if (IsUnbuildable(key)) unbuildable = true;
             else
             {
-                state = new State { Key = key, OwnerQuery = query, Exists = exists, Started = _clock.GetTimestamp(), Used = _clock.GetTimestamp(), Cancellation = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token) };
+                state = NewState(key, query, exists);
                 _states.Add(key, state);
-                if (!Reserve(state, 512 + bucket.Length * 2L + query.Prefix.Length * 2L + (query.Delimiter?.Length ?? 0) * 2L + (query.After?.Name.Length ?? 0) * 2L))
+                if (!Reserve(state, StateBytes(bucket, query)))
                     Remove(state, ListingIndexRemovalReason.BudgetExhausted);
                 owner = true;
-                var build = state;
-                build.Task = Task.Run(() => BuildAsync(build, indexScan ?? scan));
-                _pending.Add(build.Task);
-                _ = build.Task.ContinueWith(task =>
-                {
-                    lock (_sync)
-                    {
-                        _pending.Remove(task);
-                        build.Cancellation.Dispose();
-                    }
-                    _ = task.Exception; // Observe faults even if every waiter disconnected.
-                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                StartBuild(state, build);
             }
-            if (!unbuildable) state.Waiters++;
+            if (stalePage == null && !unbuildable && !state.Build!.TryJoin()) throw Reject(ListingIndexRemovalReason.NoWaiters);
+        }
+        if (stalePage != null)
+        {
+            _builds.TryRefresh(RefreshKey(key), token => RefreshAsync(key, query, build, exists, token));
+            return stalePage;
         }
         if (unbuildable) throw Reject(ListingIndexRemovalReason.BudgetExhausted);
-        BuildResult result;
-        try { result = await state.Task!.WaitAsync(cancellationToken); }
-        finally
-        {
-            lock (_sync)
-            {
-                state.Waiters--;
-                if (state.Waiters == 0 && !state.Task!.IsCompleted)
-                {
-                    Remove(state, _shutdown.IsCancellationRequested ? ListingIndexRemovalReason.Shutdown : ListingIndexRemovalReason.NoWaiters);
-                    state.Cancellation.Cancel();
-                }
-            }
-        }
+        var result = await state.Build!.WaitAsync(cancellationToken);
         ListingIndexRemovalReason cause;
         lock (_sync)
         {
             if (state.RemovedFor is { } removed) cause = removed;
-            else if (GetExpirationReason(state) is { } expired)
+            else if (!_builds.ServeStale && GetExpirationReason(state) is { } expired)
             {
                 // A build can expire between publication and the waiter reacquiring the lock;
                 // its names are complete and current.
@@ -212,6 +212,51 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         // The names the request waited for are incomplete or may be stale; a retry is the
         // caller's (SlowDown), not another scan here.
         throw Reject(cause);
+    }
+
+    private State NewState(QueryKey key, ListingQuery query, Func<ListingEntry, bool> exists) => new()
+    {
+        Key = key, OwnerQuery = query, Exists = exists, Started = _clock.GetTimestamp(), Used = _clock.GetTimestamp()
+    };
+
+    private static long StateBytes(string bucket, ListingQuery query) =>
+        512 + bucket.Length * 2L + query.Prefix.Length * 2L + (query.Delimiter?.Length ?? 0) * 2L + (query.After?.Name.Length ?? 0) * 2L;
+
+    private static string RefreshKey(QueryKey key) => string.Join('\0', key.Bucket, key.Prefix, key.Delimiter ?? "\u0001", key.Order);
+
+    // Call holding _sync. A refresh is detached: it has no waiters of its own and is never abandoned.
+    private void StartBuild(State state, CandidateScan scan, bool refresh = false) =>
+        state.Build = _builds.Start(_sync, token => BuildAsync(state, scan, refresh, token), () =>
+        {
+            Remove(state, _builds.IsShuttingDown ? ListingIndexRemovalReason.Shutdown : ListingIndexRemovalReason.NoWaiters);
+            return true;
+        }, detached: refresh);
+
+    /// <summary>
+    /// Rebuilds an expired scope in the background (background scan priority). The expired index keeps
+    /// serving and receiving writes until the rebuild is published; a failed rebuild leaves it serving.
+    /// </summary>
+    private async Task<bool> RefreshAsync(QueryKey key, ListingQuery query, CandidateScan scan, Func<ListingEntry, bool> exists,
+        CancellationToken cancellationToken)
+    {
+        State refresh;
+        lock (_sync)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!_states.TryGetValue(key, out var stale) || !stale.Servable || stale.Refresh != null || GetExpirationReason(stale) == null)
+                return false;
+            refresh = NewState(key, query, exists);
+            refresh.Stale = stale;
+            stale.Refresh = refresh;
+            if (!Reserve(refresh, StateBytes(key.Bucket, query)))
+            {
+                Remove(refresh, ListingIndexRemovalReason.BudgetExhausted);
+                return false;
+            }
+            StartBuild(refresh, scan, refresh: true);
+        }
+        await refresh.Build!.Task;
+        lock (_sync) return refresh.Servable && !refresh.Abandoned;
     }
 
     private static StorageOverloadedException Reject(ListingIndexRemovalReason cause)
@@ -276,19 +321,19 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
     /// </summary>
     private async Task<ListingCandidates> ScanFallbackAsync(CandidateScan scan, CancellationToken cancellationToken)
     {
-        using var admission = await _scans.AcquireAsync(cancellationToken);
+        using var admission = await _builds.AdmitAsync(background: false, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         return scan(null, null, cancellationToken).Page;
     }
 
-    private async Task<BuildResult> BuildAsync(State state, CandidateScan scan)
+    private async Task<BuildResult> BuildAsync(State state, CandidateScan scan, bool background, CancellationToken cancellationToken)
     {
         var admitted = false;
         try
         {
-            using var admission = await _scans.AcquireAsync(state.Cancellation.Token);
+            using var admission = await _builds.AdmitAsync(background, cancellationToken);
             admitted = true;
-            state.Cancellation.Token.ThrowIfCancellationRequested();
+            cancellationToken.ThrowIfCancellationRequested();
             Builds.Add(1);
             lock (_sync) state.Started = _clock.GetTimestamp();
             var result = scan((name, prefix) =>
@@ -302,7 +347,7 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
                     var value = name.ToString();
                     state.Building.Add(value, new ListingEntry(value, prefix));
                 }
-            }, () => state.Abandoned, state.Cancellation.Token);
+            }, () => state.Abandoned, cancellationToken);
             // Publish the names to writers, then replay the journal of changes made during the
             // scan as ready probes. Writers arriving from now on probe the published names
             // themselves; tokens keep a later write's result from being undone by the replay.
@@ -313,7 +358,10 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
                 if (state.Abandoned) return new BuildResult(result.Page);
                 // A complete scan that may not be kept still serves its waiters once, current
                 // with the journal (Snapshot).
-                unretainable = result.HasSymlinks ? ListingIndexRemovalReason.Symlink : GetExpirationReason(state);
+                // With ServeStaleWhileRebuilding an index that expired while being built is published
+                // anyway: the next read serves it and refreshes it.
+                unretainable = result.HasSymlinks ? ListingIndexRemovalReason.Symlink
+                    : _builds.ServeStale ? null : GetExpirationReason(state);
                 state.Entries = state.Building!.Values.ToList();
                 state.Entries.Sort(Comparer(state.Key.Order));
                 state.Building = null;
@@ -336,9 +384,22 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
                     if (unretainable is { } reason)
                     {
                         state.Snapshot = state.Entries;
+                        // A scope that cannot be retained (symlink) no longer serves its expired index either.
+                        if (state.Stale is { } stale) Remove(stale, reason);
                         Remove(state, reason);
                     }
-                    else state.Servable = true;
+                    else
+                    {
+                        state.Servable = true;
+                        if (state.Stale is { } stale)
+                        {
+                            // Swap: the rebuild replaces the expired index with a fresh lifetime.
+                            stale.Refresh = null;
+                            state.Stale = null;
+                            Remove(stale, ListingIndexRemovalReason.Refreshed);
+                            _states[state.Key] = state;
+                        }
+                    }
                 }
             }
             return new BuildResult(result.Page);
@@ -349,7 +410,7 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
             {
                 var cause = ex switch
                 {
-                    OperationCanceledException when _shutdown.IsCancellationRequested => ListingIndexRemovalReason.Shutdown,
+                    OperationCanceledException when _builds.IsShuttingDown => ListingIndexRemovalReason.Shutdown,
                     StorageOverloadedException when !admitted => ListingIndexRemovalReason.ScanAdmissionRejected,
                     _ => ListingIndexRemovalReason.ScanError
                 };
@@ -376,7 +437,9 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         {
             var aliasesPendingKey = _readyMutations.TryGetValue(mutation, out var inFlight)
                 && !relativePath.Equals(inFlight.Name, StringComparison.Ordinal);
-            affected = _states.Values.Where(x => x.Key.Bucket == bucket).ToArray();
+            // Expired indexes still serving are probed like ready ones; their rebuilds journal.
+            affected = _states.Values.Where(x => x.Key.Bucket == bucket)
+                .SelectMany(x => x.Refresh is { } refresh ? [x, refresh] : new[] { x }).ToArray();
             foreach (var state in affected)
             {
                 if (state.Abandoned) continue;
@@ -562,26 +625,23 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
 
     public void Dispose()
     {
-        _shutdown.Cancel();
+        _builds.Dispose();
         InvalidateAll(ListingIndexRemovalReason.Shutdown);
     }
 
     public async ValueTask DisposeAsync()
     {
         Dispose();
-        Task[] pending;
-        lock (_sync) pending = _pending.ToArray();
-        try { await Task.WhenAll(pending); }
-        catch (OperationCanceledException) { }
-        // Faulted scans are already observed and delivered to their waiting callers.
-        catch (Exception) { }
+        await _builds.DisposeAsync();
     }
 
     private bool Reserve(State state, long bytes)
     {
         while (_bytes > _settings.SizeLimit - bytes)
         {
-            var victim = _states.Values.Where(x => x != state && x.Entries != null).MinBy(x => x.Used);
+            // A rebuild evicts the expired index it replaces last: its waiters then join the rebuild.
+            var victim = _states.Values.Where(x => x != state && x != state.Stale && x.Entries != null).MinBy(x => x.Used)
+                ?? state.Stale;
             if (victim == null) return false;
             Remove(victim, ListingIndexRemovalReason.BudgetEviction);
         }
@@ -612,12 +672,26 @@ internal sealed class FilesystemListingIndex : IAsyncDisposable, IDisposable
         state.Building = null;
         state.Entries = null;
         state.Changes.Clear();
+        if (state.Stale is { } stale)
+        {
+            state.Stale = null;
+            if (stale.Refresh == state) stale.Refresh = null;
+        }
+        if (state.Refresh is { } refresh)
+        {
+            state.Refresh = null;
+            refresh.Stale = null;
+            // An evicted expired index hands its scope to its rebuild; any other cause discards both.
+            if (reason == ListingIndexRemovalReason.BudgetEviction && !_states.ContainsKey(refresh.Key)) _states.Add(refresh.Key, refresh);
+            else Remove(refresh, reason);
+        }
         Removals.Add(1, new KeyValuePair<string, object?>("reason", reason.Label),
             new KeyValuePair<string, object?>("state", stage));
     }
 
     private ListingIndexRemovalReason? GetExpirationReason(State state)
     {
+        if (state.Expired is { } expired) return expired;
         if (_clock.GetElapsedTime(state.Started).TotalSeconds >= _settings.AbsoluteExpirationSeconds)
             return ListingIndexRemovalReason.AbsoluteTtl;
         if (state.Entries != null && _clock.GetElapsedTime(state.Used).TotalSeconds >= _settings.SlidingExpirationSeconds)

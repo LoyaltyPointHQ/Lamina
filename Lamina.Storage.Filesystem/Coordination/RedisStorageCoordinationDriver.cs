@@ -14,8 +14,9 @@ using StackExchange.Redis;
 
 namespace Lamina.Storage.Filesystem.Coordination;
 
-public sealed class RedisStorageCoordinationDriver : IStorageCoordinationDriver
+public sealed class RedisStorageCoordinationDriver : IStorageCoordinationDriver, IAsyncDisposable
 {
+    private readonly ISharedFilesystemListingIndex? _index;
     private readonly IDatabase _database;
     private readonly RedisSettings _settings;
     private readonly string _keyRoot;
@@ -35,8 +36,12 @@ public sealed class RedisStorageCoordinationDriver : IStorageCoordinationDriver
         _keyRoot = _settings.QualifyKey("lamina:lock");
         _logger = loggerFactory.CreateLogger("Lamina.Storage.Filesystem.Locking.RedisLockManager");
         _publicationLogger = loggerFactory.CreateLogger("Lamina.Storage.Filesystem.Locking.RedisObjectPublicationLock");
+        _index = index;
         ListingStrategy = index == null ? null : new SharedListingStrategy(index);
     }
+
+    /// <summary>Stops this replica's LIST builds; their leases are released, not left to expire.</summary>
+    public ValueTask DisposeAsync() => _index is IAsyncDisposable index ? index.DisposeAsync() : ValueTask.CompletedTask;
 
     /// <param name="storage">Internal metadata directory and temporary-file names, which LIST never shows.</param>
     public static RedisStorageCoordinationDriver CreateIndexed(ConnectionMultiplexer redis, IOptions<RedisSettings> settings,

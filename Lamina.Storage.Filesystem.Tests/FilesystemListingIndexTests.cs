@@ -315,6 +315,315 @@ public sealed class FilesystemListingIndexTests : IDisposable
     }
 
     [Fact]
+    public async Task ContinueAbandonedBuilds_CompletesBuildAfterLastWaiterLeavesAndServesIt()
+    {
+        using var measurements = new ListingMeasurements();
+        await using var index = NewIndex(continueAbandoned: true);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finished = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scans = 0;
+        (ListingCandidates, bool) Scan(ListingEntryObserver? observer, CancellationToken token)
+        {
+            Interlocked.Increment(ref scans);
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            observer?.Invoke("a", false);
+            finished.TrySetResult(token.IsCancellationRequested);
+            return (new ListingCandidates([new("a", false)], new()), false);
+        }
+        using var cancellation = new CancellationTokenSource();
+        var read = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), Scan, _ => true, cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
+        release.SetResult();
+        Assert.False(await finished.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        var next = await index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), Scan, _ => true, CancellationToken.None);
+        Assert.Contains(next.Statistics.IndexOutcome, new[] { "hit", "shared_build" });
+        Assert.Equal("a", Assert.Single(next.Entries).Name);
+        Assert.Equal("hit", (await index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), Scan, _ => true,
+            CancellationToken.None)).Statistics.IndexOutcome);
+        Assert.Equal(1, scans);
+        Assert.Empty(measurements.Removals);
+    }
+
+    [Fact]
+    public async Task ContinueAbandonedBuilds_ShutdownStillCancelsAbandonedBuild()
+    {
+        var index = NewIndex(continueAbandoned: true);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellation = new CancellationTokenSource();
+        var read = index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose), (_, token) =>
+        {
+            entered.SetResult();
+            token.WaitHandle.WaitOne();
+            cancelled.SetResult();
+            token.ThrowIfCancellationRequested();
+            return (new ListingCandidates([], new()), false);
+        }, _ => true, cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
+        Assert.False(cancelled.Task.IsCompleted);
+        await index.DisposeAsync();
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Theory]
+    [InlineData(30)]
+    [InlineData(30 * 60)]
+    public async Task ServeStale_ExpiredIndexServesImmediatelyAndIsReplacedByBackgroundRebuild(int elapsed)
+    {
+        using var measurements = new ListingMeasurements();
+        var time = new ManualClock();
+        await using var index = NewIndex(time: time, serveStale: true);
+        var disk = new ConcurrentDictionary<string, bool>(new[] { KeyValuePair.Create("a", true) });
+        var scans = 0;
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (observer, _) => { Interlocked.Increment(ref scans); return ScanNames(disk, observer); }, _ => true, CancellationToken.None);
+
+        Assert.Equal("build", (await Read()).Statistics.IndexOutcome);
+        disk["b"] = true; // Changed outside Lamina: observed only by a rescan.
+        time.Advance(elapsed);
+        var stale = await Read();
+        Assert.Equal("stale", stale.Statistics.IndexOutcome);
+        Assert.Equal(new[] { "a" }, stale.Entries.Select(x => x.Name));
+
+        var fresh = await UntilOutcomeAsync(Read, "hit");
+        Assert.Equal(new[] { "a", "b" }, fresh.Entries.Select(x => x.Name));
+        Assert.Equal(2, scans);
+        Assert.Equal((1L, "refreshed", "ready"), Assert.Single(measurements.Removals));
+        // The replacement has a new lifetime.
+        time.Advance(29);
+        Assert.Equal("hit", (await Read()).Statistics.IndexOutcome);
+    }
+
+    [Theory]
+    [InlineData(30)]
+    [InlineData(30 * 60)]
+    public async Task ServeStale_ExpiredIndexIsMaintainedByWritesLikeAnActiveOne(int elapsed)
+    {
+        var time = new ManualClock();
+        await using var index = NewIndex(time: time, serveStale: true);
+        var disk = new ConcurrentDictionary<string, bool>(new[] { KeyValuePair.Create("a", true), KeyValuePair.Create("b", true) });
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scans = 0;
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (observer, _) =>
+            {
+                if (Interlocked.Increment(ref scans) > 1) gate.Task.GetAwaiter().GetResult();
+                return ScanNames(disk, observer);
+            }, entry => disk.ContainsKey(entry.Name), CancellationToken.None);
+
+        await Read();
+        time.Advance(elapsed);
+        // Writes to the expired index before any read (no refresh is running yet).
+        disk["c"] = true;
+        index.Changed("bucket", "c");
+        disk.TryRemove("a", out _);
+        index.Changed("bucket", "a");
+        var stale = await Read();
+        Assert.Equal("stale", stale.Statistics.IndexOutcome);
+        Assert.Equal(new[] { "b", "c" }, stale.Entries.Select(x => x.Name));
+        gate.SetResult();
+        Assert.Equal(new[] { "b", "c" }, (await UntilOutcomeAsync(Read, "hit")).Entries.Select(x => x.Name));
+    }
+
+    [Fact]
+    public async Task ServeStale_ConcurrentStaleReadsStartOneRefresh()
+    {
+        var time = new ManualClock();
+        await using var index = NewIndex(time: time, serveStale: true);
+        var disk = new ConcurrentDictionary<string, bool>(new[] { KeyValuePair.Create("a", true) });
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scans = 0;
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (observer, _) =>
+            {
+                if (Interlocked.Increment(ref scans) > 1) gate.Task.GetAwaiter().GetResult();
+                return ScanNames(disk, observer);
+            }, _ => true, CancellationToken.None);
+
+        await Read();
+        time.Advance(30);
+        var reads = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Read()));
+        Assert.All(reads, read => Assert.Equal("stale", read.Statistics.IndexOutcome));
+        gate.SetResult();
+        await UntilOutcomeAsync(Read, "hit");
+        Assert.Equal(2, scans);
+    }
+
+    [Fact]
+    public async Task ServeStale_WritesDuringRefreshReachBothTheExpiredAndTheReplacementIndex()
+    {
+        var time = new ManualClock();
+        await using var index = NewIndex(time: time, serveStale: true);
+        var disk = new ConcurrentDictionary<string, bool>(new[] { KeyValuePair.Create("a", true) });
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scans = 0;
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (observer, _) =>
+            {
+                if (Interlocked.Increment(ref scans) == 1) return ScanNames(disk, observer);
+                // The rebuild's scan has passed "c" before it was written.
+                var page = ScanNames(disk, observer);
+                entered.SetResult();
+                gate.Task.GetAwaiter().GetResult();
+                return page;
+            }, entry => disk.ContainsKey(entry.Name), CancellationToken.None);
+
+        await Read();
+        time.Advance(30);
+        await Read();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        disk["c"] = true;
+        index.Changed("bucket", "c");
+        Assert.Equal(new[] { "a", "c" }, (await Read()).Entries.Select(x => x.Name));
+        gate.SetResult();
+        var fresh = await UntilOutcomeAsync(Read, "hit");
+        Assert.Equal(new[] { "a", "c" }, fresh.Entries.Select(x => x.Name));
+    }
+
+    [Fact]
+    public async Task ServeStale_FailedRefreshKeepsServingAndTheNextReadRetries()
+    {
+        using var measurements = new ListingMeasurements();
+        var time = new ManualClock();
+        await using var index = NewIndex(time: time, serveStale: true);
+        var disk = new ConcurrentDictionary<string, bool>(new[] { KeyValuePair.Create("a", true) });
+        var scans = 0;
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (observer, _) =>
+            {
+                if (Interlocked.Increment(ref scans) == 2) throw new IOException("transient");
+                return ScanNames(disk, observer);
+            }, _ => true, CancellationToken.None);
+
+        await Read();
+        time.Advance(30);
+        Assert.Equal("stale", (await Read()).Statistics.IndexOutcome);
+        await WaitUntilAsync(() => measurements.Removals.Any(x => x.Reason == "scan_error"));
+        disk["b"] = true;
+        Assert.Equal("stale", (await Read()).Statistics.IndexOutcome);
+        var fresh = await UntilOutcomeAsync(Read, "hit");
+        Assert.Equal(new[] { "a", "b" }, fresh.Entries.Select(x => x.Name));
+        Assert.Equal(3, scans);
+    }
+
+    [Fact]
+    public async Task ServeStale_BucketInvalidationDuringRefreshDiscardsBothIndexes()
+    {
+        var time = new ManualClock();
+        await using var index = NewIndex(time: time, serveStale: true);
+        var disk = new ConcurrentDictionary<string, bool>(new[] { KeyValuePair.Create("a", true) });
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scans = 0;
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (observer, _) =>
+            {
+                if (Interlocked.Increment(ref scans) == 2)
+                {
+                    entered.SetResult();
+                    gate.Task.GetAwaiter().GetResult();
+                }
+                return ScanNames(disk, observer);
+            }, _ => true, CancellationToken.None);
+
+        await Read();
+        time.Advance(30);
+        await Read();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        index.InvalidateBucket("bucket");
+        gate.SetResult();
+        Assert.Equal("build", (await Read()).Statistics.IndexOutcome);
+        Assert.Equal(3, scans);
+    }
+
+    [Fact]
+    public async Task ServeStale_RebuildEvictsItsOwnExpiredIndexLastInsteadOfExhaustingTheBudget()
+    {
+        using var measurements = new ListingMeasurements();
+        var time = new ManualClock();
+        // One copy of the scope fits, two do not.
+        await using var index = NewIndex(sizeLimit: 1200, time: time, serveStale: true);
+        var disk = new ConcurrentDictionary<string, bool>(new[] { KeyValuePair.Create("a", true) });
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (observer, _) => ScanNames(disk, observer), _ => true, CancellationToken.None);
+
+        await Read();
+        time.Advance(30);
+        await Read();
+        var fresh = await UntilOutcomeAsync(Read, "hit");
+        Assert.Equal("a", Assert.Single(fresh.Entries).Name);
+        Assert.Contains((1L, "budget_eviction", "ready"), measurements.Removals);
+        Assert.DoesNotContain(measurements.Removals, x => x.Reason == "budget_exhausted");
+    }
+
+    [Fact]
+    public async Task ServeStale_RefreshQueuesWithBackgroundPriority()
+    {
+        var scans = new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings
+        {
+            MaxConcurrency = 1, MaxBackgroundConcurrency = 1, QueueCapacity = 8
+        }));
+        var time = new ManualClock();
+        await using var index = NewIndex(time: time, serveStale: true, scans: scans);
+        var disk = new ConcurrentDictionary<string, bool>(new[] { KeyValuePair.Create("a", true) });
+        var refreshed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var count = 0;
+        Task<ListingCandidates> Read() => index.GetAsync("bucket", new ListingQuery(BucketType.GeneralPurpose),
+            (observer, _) =>
+            {
+                if (Interlocked.Increment(ref count) == 2) refreshed.SetResult();
+                return ScanNames(disk, observer);
+            }, _ => true, CancellationToken.None);
+
+        await Read();
+        time.Advance(30);
+        var held = await scans.AcquireAsync();
+        Assert.Equal("stale", (await Read()).Statistics.IndexOutcome);
+        await WaitUntilAsync(() => scans.WaitingScans == 1);
+        var foreground = scans.AcquireAsync().AsTask();
+        held.Dispose();
+        // The foreground request is admitted before the queued refresh.
+        using (await foreground.WaitAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.False(refreshed.Task.IsCompleted);
+            Assert.Equal(1, scans.WaitingScans);
+        }
+        await refreshed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    private static (ListingCandidates, bool) ScanNames(ConcurrentDictionary<string, bool> names, ListingEntryObserver? observer)
+    {
+        var sorted = names.Keys.Order(StringComparer.Ordinal).ToArray();
+        foreach (var name in sorted) observer?.Invoke(name, false);
+        return (new ListingCandidates(sorted.Select(name => new ListingEntry(name, false)).ToList(), new()), false);
+    }
+
+    private static async Task<ListingCandidates> UntilOutcomeAsync(Func<Task<ListingCandidates>> read, string outcome)
+    {
+        for (var attempt = 0; attempt < 200; attempt++)
+        {
+            var result = await read();
+            if (result.Statistics.IndexOutcome == outcome) return result;
+            await Task.Delay(25);
+        }
+        throw new TimeoutException($"The index never reported {outcome}.");
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        for (var attempt = 0; attempt < 200 && !condition(); attempt++) await Task.Delay(25);
+        Assert.True(condition());
+    }
+
+    [Fact]
     public async Task ConsecutivePages_ScanOnlyOnce()
     {
         Directory.CreateDirectory(Path.Combine(_root, "bucket"));
@@ -1553,8 +1862,12 @@ public sealed class FilesystemListingIndexTests : IDisposable
         public void Advance(int seconds) => _ticks += TimeSpan.FromSeconds(seconds).Ticks;
     }
 
-    private static FilesystemListingIndex NewIndex(long sizeLimit = 128 * 1024 * 1024, TimeProvider? time = null) =>
-        new(Options.Create(new FilesystemListingIndexSettings { Enabled = true, SizeLimit = sizeLimit }), time);
+    private static FilesystemListingIndex NewIndex(long sizeLimit = 128 * 1024 * 1024, TimeProvider? time = null,
+        bool continueAbandoned = false, bool serveStale = false, FilesystemScanCoordinator? scans = null) =>
+        new(Options.Create(new FilesystemListingIndexSettings
+        {
+            Enabled = true, SizeLimit = sizeLimit, ContinueAbandonedBuilds = continueAbandoned, ServeStaleWhileRebuilding = serveStale
+        }), time, scans);
 
     private FilesystemObjectDataStorage CreateStorage(bool enabled = true, MetadataStorageMode metadataMode = MetadataStorageMode.Inline, long sizeLimit = 128 * 1024 * 1024)
     {

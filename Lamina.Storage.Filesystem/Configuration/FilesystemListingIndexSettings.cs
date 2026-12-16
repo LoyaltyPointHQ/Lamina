@@ -17,4 +17,16 @@ public sealed class FilesystemListingIndexSettings
     /// bounded by filesystem scan admission (StorageCoordinator:Scans) instead.
     /// </summary>
     public int MaxConcurrentBuilds { get; set; } = 2;
+    /// <summary>
+    /// When true, a started build is completed (and its index retained) even after every request
+    /// waiting for it has left. When false (default), every driver cancels a build nobody waits for.
+    /// </summary>
+    public bool ContinueAbandonedBuilds { get; set; }
+    /// <summary>
+    /// When true, an expired index (absolute or idle lifetime) is kept: the next LIST it can serve
+    /// is answered from it and starts a background rebuild, which replaces it when published. Writes
+    /// through Lamina keep updating the expired index. When false (default), expired indexes are
+    /// removed and rebuilt before serving.
+    /// </summary>
+    public bool ServeStaleWhileRebuilding { get; set; }
 }

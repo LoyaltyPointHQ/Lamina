@@ -76,7 +76,7 @@ public sealed class ClusterNode : IAsyncDisposable
             IActorRef? listingRegion = null;
             if (listing != null)
             {
-                listingRegion = await sharding.StartAsync(ListingTypeName, _ => BucketListingEntity.Props(listing), shardingSettings,
+                listingRegion = await sharding.StartAsync(ListingTypeName, _ => BucketListingEntity.Props(listing, settings.ListingTimeout), shardingSettings,
                     new BucketMessageExtractor(settings.ShardCount), sharding.DefaultShardAllocationStrategy(shardingSettings),
                     BucketHandOff.Instance);
                 system.ActorOf(ListingInvalidationSubscriber.Props(listing), "listing-invalidation");

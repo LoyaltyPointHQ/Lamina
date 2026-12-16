@@ -668,6 +668,164 @@ public sealed class RedisFilesystemListingRegressionTests
         }
     }
 
+    [RedisTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnOwnerThatLeavesWithoutWaitersStopsItsBuildUnlessAbandonedBuildsContinue(bool continueAbandoned)
+    {
+        await using var redis = await Replicas.ConnectAsync(configure: settings => settings.ContinueAbandonedBuilds = continueAbandoned);
+        using var testDeadline = new CancellationTokenSource(TestTimeout);
+        using var ownerCancellation = CancellationTokenSource.CreateLinkedTokenSource(testDeadline.Token);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        (ListingCandidates, bool) BuildScan(ListingEntryObserver? observe, Func<bool>? abandoned, CancellationToken token)
+        {
+            entered.TrySetResult();
+            try { release.Task.WaitAsync(token).GetAwaiter().GetResult(); }
+            catch (OperationCanceledException)
+            {
+                stopped.TrySetResult();
+                throw;
+            }
+            return ScanPage(observe, abandoned, token);
+        }
+
+        var owner = Task.Run(() => redis.A.GetAsync(Bucket, Scope, Scope, UnexpectedScan, BuildScan, ownerCancellation.Token));
+        try
+        {
+            await entered.Task.WaitAsync(testDeadline.Token);
+            await ownerCancellation.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => owner.WaitAsync(TestTimeout));
+            if (continueAbandoned)
+            {
+                await Task.Delay(300, testDeadline.Token);
+                Assert.False(stopped.Task.IsCompleted);
+                release.TrySetResult();
+                var hit = await UntilAsync(() => redis.B.GetAsync(Bucket, Scope, Scope, UnexpectedScan, UnexpectedScan, testDeadline.Token),
+                    "hit", testDeadline.Token);
+                Assert.Equal(new[] { "dir/a", "dir/b", "dir/c" }, hit.Entries.Select(entry => entry.Name));
+            }
+            else
+            {
+                await stopped.Task.WaitAsync(testDeadline.Token);
+                // The lease is released at once: another replica builds instead of waiting for it to expire.
+                while ((await redis.KeysAsync("index:*:lease")).Count > 0) await Task.Delay(25, testDeadline.Token);
+                var rebuilt = await redis.B.GetAsync(Bucket, Scope, Scope, UnexpectedScan, ScanPage, testDeadline.Token);
+                Assert.Equal("build", rebuilt.Statistics.IndexOutcome);
+            }
+        }
+        finally
+        {
+            release.TrySetResult();
+            await testDeadline.CancelAsync();
+            await DrainAsync([owner]);
+        }
+    }
+
+    [RedisFact]
+    public async Task ShutdownReleasesTheLeaseOfABuildInProgress()
+    {
+        await using var redis = await Replicas.ConnectAsync(configure: settings => settings.ContinueAbandonedBuilds = true);
+        using var testDeadline = new CancellationTokenSource(TestTimeout);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        (ListingCandidates, bool) BuildScan(ListingEntryObserver? observe, Func<bool>? abandoned, CancellationToken token)
+        {
+            entered.TrySetResult();
+            token.WaitHandle.WaitOne();
+            token.ThrowIfCancellationRequested();
+            return ScanPage(observe, abandoned, token);
+        }
+
+        var owner = Task.Run(() => redis.A.GetAsync(Bucket, Scope, Scope, UnexpectedScan, BuildScan, testDeadline.Token));
+        await entered.Task.WaitAsync(testDeadline.Token);
+        Assert.NotEmpty(await redis.KeysAsync("index:*:lease"));
+        await ((IAsyncDisposable)redis.A).DisposeAsync().AsTask().WaitAsync(testDeadline.Token);
+        Assert.Empty(await redis.KeysAsync("index:*:lease"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => owner.WaitAsync(TestTimeout));
+    }
+
+    [RedisTheory]
+    [InlineData(2, 1800)]
+    [InlineData(1800, 2)]
+    public async Task ServeStale_AnExpiredIndexServesWhileAnotherScanReplacesIt(int absoluteSeconds, int slidingSeconds)
+    {
+        await using var redis = await Replicas.ConnectAsync(absoluteExpirationSeconds: absoluteSeconds,
+            configure: settings =>
+            {
+                settings.ServeStaleWhileRebuilding = true;
+                settings.SlidingExpirationSeconds = slidingSeconds;
+            });
+        using var testDeadline = new CancellationTokenSource(TestTimeout);
+        string[] names = ["dir/a", "dir/b"];
+        var scans = 0;
+        (ListingCandidates, bool) Scan(ListingEntryObserver? observe, Func<bool>? abandoned, CancellationToken token)
+        {
+            Interlocked.Increment(ref scans);
+            var selector = new ListingPageSelector(Scope, observer: observe);
+            foreach (var name in Volatile.Read(ref names)) selector.ConsiderKey(name);
+            return (selector.Finish(), false);
+        }
+
+        Assert.Equal("build", (await redis.A.GetAsync(Bucket, Scope, Scope, UnexpectedScan, Scan, testDeadline.Token)).Statistics.IndexOutcome);
+        var manifest = (await redis.KeysAsync("index:*:manifest")).Single();
+        var first = (string?)await redis.Database.HashGetAsync(manifest, "id");
+        Volatile.Write(ref names, ["dir/a", "dir/b", "dir/c"]);
+        await Task.Delay(TimeSpan.FromSeconds(2.2), testDeadline.Token);
+
+        var stale = await redis.B.GetAsync(Bucket, Scope, Scope, UnexpectedScan, Scan, testDeadline.Token);
+        Assert.Equal("stale", stale.Statistics.IndexOutcome);
+        Assert.Equal(new[] { "dir/a", "dir/b" }, stale.Entries.Select(entry => entry.Name));
+        var fresh = await UntilAsync(() => redis.A.GetAsync(Bucket, Scope, Scope, UnexpectedScan, Scan, testDeadline.Token),
+            "hit", testDeadline.Token);
+        Assert.Equal(new[] { "dir/a", "dir/b", "dir/c" }, fresh.Entries.Select(entry => entry.Name));
+        Assert.Equal(2, scans);
+        // The replaced payload and its charge are gone.
+        Assert.NotEqual(first, (string?)await redis.Database.HashGetAsync(manifest, "id"));
+        Assert.Empty(await redis.KeysAsync($"index:*:names:{first}*"));
+        Assert.False(await redis.Database.HashExistsAsync($"{redis.KeyPrefix}:charges", first));
+    }
+
+    [RedisFact]
+    public async Task ServeStale_ARebuildEvictsTheLeastRecentlyReadIndexBeforeTheOneItReplaces()
+    {
+        // Two indexes of three names fit the budget, three do not.
+        await using var redis = await Replicas.ConnectAsync(absoluteExpirationSeconds: 2, indexSizeLimit: 3200,
+            configure: settings => settings.ServeStaleWhileRebuilding = true);
+        using var testDeadline = new CancellationTokenSource(TestTimeout);
+        var other = new ListingQuery(BucketType.GeneralPurpose, "other/");
+        (ListingCandidates, bool) ScanOther(ListingEntryObserver? observe, Func<bool>? abandoned, CancellationToken token)
+        {
+            var selector = new ListingPageSelector(other, observer: observe);
+            foreach (var name in new[] { "other/a", "other/b", "other/c" }) selector.ConsiderKey(name);
+            return (selector.Finish(), false);
+        }
+
+        await redis.A.GetAsync(Bucket, other, other, UnexpectedScan, ScanOther, testDeadline.Token);
+        await redis.A.GetAsync(Bucket, Scope, Scope, UnexpectedScan, ScanPage, testDeadline.Token);
+        Assert.Equal(2, (await redis.KeysAsync("index:*:manifest")).Count);
+        await Task.Delay(TimeSpan.FromSeconds(2.2), testDeadline.Token);
+
+        Assert.Equal("stale", (await redis.B.GetAsync(Bucket, Scope, Scope, UnexpectedScan, ScanPage, testDeadline.Token))
+            .Statistics.IndexOutcome);
+        await UntilAsync(() => redis.B.GetAsync(Bucket, Scope, Scope, UnexpectedScan, ScanPage, testDeadline.Token),
+            "hit", testDeadline.Token);
+        // The other scope (read least recently) was evicted; no scope was marked unbuildable.
+        Assert.Single(await redis.KeysAsync("index:*:manifest"));
+        Assert.Empty(await redis.KeysAsync("index:*:uncacheable"));
+    }
+
+    private static async Task<ListingCandidates> UntilAsync(Func<Task<ListingCandidates>> read, string outcome,
+        CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            var result = await read();
+            if (result.Statistics.IndexOutcome == outcome) return result;
+            await Task.Delay(25, cancellationToken);
+        }
+    }
+
     private static async Task DrainAsync(IEnumerable<Task<ListingCandidates>> tasks)
     {
         var drained = Task.WhenAll(tasks);
@@ -703,25 +861,28 @@ public sealed class RedisFilesystemListingRegressionTests
         public IDatabase OtherDatabase => _b.GetDatabase(_settings.Database);
 
         private Replicas(ConnectionMultiplexer a, ConnectionMultiplexer b, TimeSpan? leaseDuration, TimeSpan? renewInterval,
-            int scanConcurrency, int scanQueueCapacity, int absoluteExpirationSeconds, long indexSizeLimit)
+            int scanConcurrency, int scanQueueCapacity, int absoluteExpirationSeconds, long indexSizeLimit,
+            Action<FilesystemListingIndexSettings>? configure)
         {
             _a = a;
             _b = b;
             _settings = new RedisSettings { KeyPrefix = $"test-{Guid.NewGuid():N}", Database = a.GetDatabase().Database };
             _prefix = $"{_settings.KeyPrefix}:lamina:list:v2";
             ScansA = NewScanCoordinator(scanConcurrency, scanQueueCapacity);
-            var settings = Options.Create(new FilesystemListingIndexSettings
+            var indexSettings = new FilesystemListingIndexSettings
             {
                 AbsoluteExpirationSeconds = absoluteExpirationSeconds,
                 SizeLimit = indexSizeLimit
-            });
+            };
+            configure?.Invoke(indexSettings);
+            var settings = Options.Create(indexSettings);
             A = NewIndex(a, ScansA, leaseDuration, renewInterval, settings);
             B = NewIndex(b, NewScanCoordinator(scanConcurrency, scanQueueCapacity), leaseDuration, renewInterval, settings);
         }
 
         public static async Task<Replicas> ConnectAsync(TimeSpan? leaseDuration = null, TimeSpan? renewInterval = null,
             int scanConcurrency = 1, int scanQueueCapacity = 64, int absoluteExpirationSeconds = 1800,
-            long indexSizeLimit = 128 * 1024 * 1024)
+            long indexSizeLimit = 128 * 1024 * 1024, Action<FilesystemListingIndexSettings>? configure = null)
         {
             var config = ConfigurationOptions.Parse(Environment.GetEnvironmentVariable("LAMINA_TEST_REDIS_CONNECTION_STRING")
                 ?? throw new InvalidOperationException("An isolated test Redis must be explicitly configured."));
@@ -729,7 +890,11 @@ public sealed class RedisFilesystemListingRegressionTests
             try
             {
                 var b = await ConnectionMultiplexer.ConnectAsync(config);
-                try { return new Replicas(a, b, leaseDuration, renewInterval, scanConcurrency, scanQueueCapacity, absoluteExpirationSeconds, indexSizeLimit); }
+                try
+                {
+                    return new Replicas(a, b, leaseDuration, renewInterval, scanConcurrency, scanQueueCapacity, absoluteExpirationSeconds,
+                        indexSizeLimit, configure);
+                }
                 catch { b.Dispose(); throw; }
             }
             catch { a.Dispose(); throw; }
@@ -760,6 +925,8 @@ public sealed class RedisFilesystemListingRegressionTests
         {
             try
             {
+                await ((IAsyncDisposable)A).DisposeAsync();
+                await ((IAsyncDisposable)B).DisposeAsync();
                 foreach (var key in await KeysAsync("*"))
                     await Database.KeyDeleteAsync(key);
             }

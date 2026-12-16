@@ -328,7 +328,36 @@ Both local and shared name indexes default to a 30-minute absolute lifetime and 
 `StorageCoordinator:ListingIndex:AbsoluteExpirationSeconds` and `StorageCoordinator:ListingIndex:SlidingExpirationSeconds`.
 Existing Redis entries retain the absolute deadline recorded when they were built.
 External changes can remain invisible until rebuild; with the local index this also
-applies to changes from other replicas. Use the
+applies to changes from other replicas.
+
+Two opt-in settings (both `false` by default) use the index more aggressively; they apply to
+every driver (InMemory, Redis and Cluster) alike:
+
+- `StorageCoordinator:ListingIndex:ContinueAbandonedBuilds`: a started build is completed and
+  its index retained even after every request waiting for it has left (for example a client
+  with a short timeout on a large bucket). It is bounded by one absolute index lifetime and
+  still occupies scan admission while it runs. When `false`, every driver cancels a build
+  nobody waits for: the local index when its last waiter leaves, the Cluster owner when the
+  requesting replica cancels (or its `ListingTimeoutSeconds` passes), and Redis when the owner
+  request leaves and no request of any replica still polls for the build. Redis builds were
+  previously completed regardless.
+- `StorageCoordinator:ListingIndex:ServeStaleWhileRebuilding`: an index past its absolute or
+  idle lifetime is not discarded. The next LIST it can serve is answered from it at once
+  (`stale` index outcome, `listing.index.stale_hits`) and starts one background rebuild of
+  the scope, admitted with background priority (`StorageCoordinator:Scans:MaxBackgroundConcurrency`,
+  shared with cleanup). The published rebuild replaces the expired index with a fresh lifetime;
+  a failed rebuild leaves it serving and the next read retries (`listing.index.refreshes` by
+  `outcome`). Writes through Lamina keep maintaining expired indexes exactly like active ones,
+  so only external changes (and, with the local index, other replicas' changes) remain stale
+  until the rebuild publishes. Expired indexes are kept until the memory budget evicts them
+  (least recently read first; a rebuild evicts the index it replaces last, so it never makes
+  its own scope unbuildable) or an invalidation removes them. Redis additionally removes them
+  one absolute lifetime after the later of their expiry and their last read, because every key
+  of the noeviction namespace must expire. Every retained scope is probed by each write to its
+  bucket.
+
+On shutdown every driver cancels its builds and background rebuilds; Redis releases their
+leases at once instead of leaving them to expire. Use the
 [shared index](#shared-filesystem-list-index) for coordinated multi-replica writes.
 Generated ETags can also be persisted through an independently enabled background
 queue, which remains disabled by default. Set `StorageCoordinator:ListingIndex:Enabled` to `false`
@@ -567,10 +596,10 @@ the requests that wait for it or arrive meanwhile are rejected with `503 SlowDow
 repeatedly rebuilding it; a LIST is never served by a scan that does not build. Requests are
 likewise rejected while Redis is unavailable, and in the Cluster driver while a bucket's
 listing owner does not answer. A
-request can cancel its own wait without canceling the other waiters. If the initiating
-request disconnects, cancellation of its build is scheduled after the shorter of the
-index's absolute lifetime and 30 minutes, measured from disconnection. The lease still
-cannot outlive the absolute build deadline. Filesystem cancellation is cooperative: it
+request can cancel its own wait without canceling the other waiters. Waiting requests register
+themselves with each poll; if the initiating request disconnects, its build is cancelled once no
+request of any replica polls for it, unless `ContinueAbandonedBuilds` is set (then it continues
+for at most one absolute index lifetime). The lease still cannot outlive the absolute build deadline. Filesystem cancellation is cooperative: it
 cannot interrupt a blocked system call. Size Redis with headroom for locks, coordination
 keys, server overhead, and other namespaces.
 

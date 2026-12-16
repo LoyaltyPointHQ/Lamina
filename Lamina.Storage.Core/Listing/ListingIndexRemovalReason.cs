@@ -24,6 +24,8 @@ public sealed class ListingIndexRemovalReason
     public static readonly ListingIndexRemovalReason ExplicitBucketReset = new("explicit_bucket_reset");
     public static readonly ListingIndexRemovalReason ExplicitGlobalReset = new("explicit_global_reset");
     public static readonly ListingIndexRemovalReason Shutdown = new("shutdown");
+    /// <summary>An expired index served while rebuilding was replaced by the published rebuild.</summary>
+    public static readonly ListingIndexRemovalReason Refreshed = new("refreshed");
 
     public string Label { get; }
     public string FallbackPath { get; }

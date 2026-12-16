@@ -130,6 +130,74 @@ public sealed class RedisIncrementalListingIndexTests
     }
 
     [RedisFact]
+    public async Task ServeStale_AnExpiredIndexIsMaintainedByWritesLikeAnActiveOne()
+    {
+        await using var env = await Environment.CreateAsync(new FilesystemListingIndexSettings
+        {
+            ServeStaleWhileRebuilding = true, AbsoluteExpirationSeconds = 2
+        });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var query = new ListingQuery(BucketType.GeneralPurpose, delimiter: "/");
+        await env.PutAsync(env.StorageA, "kept");
+        await env.PutAsync(env.StorageA, "removed");
+        Assert.Equal("build", (await env.ListAsync(env.StorageA, query)).Statistics.IndexOutcome);
+        await Task.Delay(TimeSpan.FromSeconds(2.2), timeout.Token);
+
+        // Writes from another replica to the expired index before any read (no refresh yet).
+        await env.PutAsync(env.StorageB, "dir/added");
+        Assert.True(await env.StorageB.DeleteDataAsync(Bucket, "removed"));
+        var stale = await env.ListAsync(env.StorageB, query);
+        Assert.Equal("stale", stale.Statistics.IndexOutcome);
+        Assert.Equal([new ListingEntry("dir/", true), new ListingEntry("kept", false)], stale.Entries);
+        Assert.Equal(env.Truth(query), stale.Entries);
+    }
+
+    [RedisFact]
+    public async Task ServeStale_ChangesDuringARefreshReachTheExpiredIndexAndItsReplacement()
+    {
+        await using var env = await Environment.CreateAsync(new FilesystemListingIndexSettings
+        {
+            ServeStaleWhileRebuilding = true, AbsoluteExpirationSeconds = 2
+        });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var query = new ListingQuery(BucketType.GeneralPurpose);
+        await env.PutAsync(env.StorageA, "before");
+        Assert.Equal("build", (await env.ListAsync(env.StorageA, query)).Statistics.IndexOutcome);
+        await Task.Delay(TimeSpan.FromSeconds(2.2), timeout.Token);
+
+        var scanned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stale = await env.A.GetAsync(Bucket, query, query, Unexpected, (observe, _, _) =>
+        {
+            var page = env.Scan(query, observe);
+            scanned.SetResult();
+            gate.Task.GetAwaiter().GetResult();
+            return (page, false);
+        }, timeout.Token, entry => FilesystemStorageHelper.ProbeListingEntry(env.BucketPath, entry));
+        Assert.Equal("stale", stale.Statistics.IndexOutcome);
+
+        // The refresh has scanned; this write is reconciled from the journal before it publishes.
+        await scanned.Task.WaitAsync(timeout.Token);
+        await env.PutAsync(env.StorageB, "during");
+        var served = await env.ListAsync(env.StorageB, query);
+        Assert.Equal("stale", served.Statistics.IndexOutcome);
+        Assert.Equal(env.Truth(query), served.Entries);
+
+        gate.SetResult();
+        while (true)
+        {
+            var page = await env.ListAsync(env.StorageB, query);
+            if (page.Statistics.IndexOutcome == "hit")
+            {
+                Assert.Equal(env.Truth(query), page.Entries);
+                Assert.Contains(new ListingEntry("during", false), page.Entries);
+                break;
+            }
+            await Task.Delay(25, timeout.Token);
+        }
+    }
+
+    [RedisFact]
     public async Task ALostJournalPreventsPublicationInsteadOfMissingChanges()
     {
         await using var env = await Environment.CreateAsync();
@@ -304,7 +372,7 @@ public sealed class RedisIncrementalListingIndexTests
         private readonly string _root = Path.Combine(Path.GetTempPath(), $"lamina-incremental-{Guid.NewGuid():N}");
         private readonly string _prefix;
 
-        private Environment(ConnectionMultiplexer left, ConnectionMultiplexer right)
+        private Environment(ConnectionMultiplexer left, ConnectionMultiplexer right, FilesystemListingIndexSettings? indexSettings)
         {
             _left = left;
             _right = right;
@@ -319,7 +387,7 @@ public sealed class RedisIncrementalListingIndexTests
             StorageB = NewStorage(B);
 
             RedisFilesystemListingIndex NewIndex(ConnectionMultiplexer connection) => new(connection, Options.Create(redisSettings),
-                Options.Create(new FilesystemListingIndexSettings()),
+                Options.Create(indexSettings ?? new FilesystemListingIndexSettings()),
                 new FilesystemScanCoordinator(Options.Create(new FilesystemScanSettings())),
                 NullLogger<RedisFilesystemListingIndex>.Instance);
             FilesystemObjectDataStorage NewStorage(ISharedFilesystemListingIndex index) => new(Settings, Network,
@@ -336,12 +404,12 @@ public sealed class RedisIncrementalListingIndexTests
         public string BucketPath => Path.Combine(_root, Bucket);
         public IDatabase Database => _left.GetDatabase();
 
-        public static async Task<Environment> CreateAsync()
+        public static async Task<Environment> CreateAsync(FilesystemListingIndexSettings? indexSettings = null)
         {
             var config = ConfigurationOptions.Parse(System.Environment.GetEnvironmentVariable("LAMINA_TEST_REDIS_CONNECTION_STRING")
                 ?? throw new InvalidOperationException("An isolated test Redis must be explicitly configured."));
             var left = await ConnectionMultiplexer.ConnectAsync(config);
-            return new Environment(left, await ConnectionMultiplexer.ConnectAsync(config));
+            return new Environment(left, await ConnectionMultiplexer.ConnectAsync(config), indexSettings);
         }
 
         public Task<ListingCandidates> ListAsync(FilesystemObjectDataStorage storage, ListingQuery query) =>
@@ -394,6 +462,8 @@ public sealed class RedisIncrementalListingIndexTests
         {
             try
             {
+                await ((IAsyncDisposable)A).DisposeAsync();
+                await ((IAsyncDisposable)B).DisposeAsync();
                 var server = _left.GetServer(Assert.Single(_left.GetEndPoints()));
                 await foreach (var key in server.KeysAsync(Database.Database, $"{_prefix}:*"))
                     await Database.KeyDeleteAsync(key);
