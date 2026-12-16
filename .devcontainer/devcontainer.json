@@ -1,6 +1,9 @@
 {
   "name": "Lamina",
-  "image": "quay.io/fedora/fedora:latest",
+  "build": {
+    "dockerfile": "Containerfile",
+    "context": "../"
+  },
   "features": {
     "registry.kolosowscy.pl/tomek/sandboxkit/codex:1": {},
     "registry.kolosowscy.pl/tomek/sandboxkit/common-utils:1": {

@@ -1,0 +1,12 @@
+# Real S3 clients for tests/e2e (AWS CLI v2, rclone, MinIO mc), installed by the same pinned,
+# checksum-verified script CI uses. Built from the repository root (see devcontainer.json).
+FROM quay.io/fedora/fedora:latest AS e2e-clients
+RUN dnf -y install --setopt=install_weak_deps=False unzip && dnf clean all
+COPY tests/e2e/install-clients.sh /tmp/install-clients.sh
+RUN bash /tmp/install-clients.sh /opt/lamina-e2e-clients
+
+# The features of devcontainer.json are layered on top of this image.
+FROM quay.io/fedora/fedora:latest
+COPY --from=e2e-clients /opt/lamina-e2e-clients /opt/lamina-e2e-clients
+RUN ln -s /opt/lamina-e2e-clients/bin/aws /opt/lamina-e2e-clients/bin/aws_completer \
+        /opt/lamina-e2e-clients/bin/rclone /opt/lamina-e2e-clients/bin/mc /usr/local/bin/
