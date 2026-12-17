@@ -141,8 +141,9 @@ spec:
             {{- if has (lower .name | trimPrefix "aspnetcore_" | trimPrefix "dotnet_" | replace "__" ":") (list "storagecoordinator:drivers:redis:connectionstring" "redis:connectionstring") }}
             {{- fail "Configure the Redis connection string through config.StorageCoordinator.Drivers.Redis or secrets.existingSecret, not env" }}
             {{- end }}
-            - name: {{ .name }}
-              value: {{ .value | quote }}
+            {{- end }}
+            {{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
             {{- end }}
           volumeMounts:
             - name: config

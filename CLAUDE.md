@@ -886,6 +886,8 @@ mkdir -p /tmp/laminas/data/test-bucket/new-folder
   `/health/ready` readiness and a pods Role; Kubernetes background leadership adds a leases Role
   (`rbac.create`, test `tests/chart/cluster-coordinator.sh`)
 - **Security**: Automatic secret management
+- **Extra env**: `env` is rendered as given, so `valueFrom` works (e.g. `SqlStorage__ConnectionString` from a
+  Secret instead of the plain-text config ConfigMap); test `tests/chart/env.sh`
 - **Auto-scaling**: HPA support
 
 ## Cleanup Services

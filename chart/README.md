@@ -88,6 +88,24 @@ Key configuration options:
 | `persistentVolume.enabled` | Enable persistent volume for data | `false` |
 | `metadataPersistentVolume.enabled` | Enable persistent volume for metadata | `false` |
 | `config` | Application configuration (JSON object) | `{}` |
+| `env` | Extra container environment variables, rendered as given | `[]` |
+
+`config` is rendered into a ConfigMap as plain text. Keep secrets such as
+`SqlStorage.ConnectionString` out of it and supply them through `env` with
+`valueFrom`; environment variables override `config`:
+
+```yaml
+env:
+  - name: SqlStorage__ConnectionString
+    valueFrom:
+      secretKeyRef:
+        name: lamina-sql
+        key: connection-string
+```
+
+Entries are standard Kubernetes `EnvVar` objects, so `value` must be a string.
+Configure the Redis connection string as described in
+[Storage Coordination via Redis](#storage-coordination-via-redis), not through `env`.
 
 ### Storage Configuration
 

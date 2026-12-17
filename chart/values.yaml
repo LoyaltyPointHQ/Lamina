@@ -206,10 +206,17 @@ readinessProbe:
   timeoutSeconds: 3
   failureThreshold: 3
 
-# Environment variables
+# Environment variables, rendered into the container as given (value or valueFrom).
+# Environment variables override config, so use valueFrom for settings that must
+# stay out of the ConfigMap (config is rendered into it as plain text).
 env: []
   # - name: ASPNETCORE_ENVIRONMENT
   #   value: Production
+  # - name: SqlStorage__ConnectionString
+  #   valueFrom:
+  #     secretKeyRef:
+  #       name: lamina-sql
+  #       key: connection-string
 
 # Extra volume mounts
 volumeMounts: []
